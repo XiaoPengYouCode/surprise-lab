@@ -9,14 +9,16 @@
 - **Check**: `cargo check --locked --workspace --all-targets`
 - **Tests**:
   - Full workspace (CI): `cargo test --locked --workspace`
-  - Fast targeted run: `cargo test -p <crate> --lib <test_filter>` (note `bptt_collector_*` tests take ~90 s in dev profile)
+  - Fast targeted run: `cargo test -p <crate> --lib <test_filter>`
   - Fused Metal parity: `cargo test -p surprise-tasks --lib fused_metal`
 
 ## Repo Layout & Ownership
-- `crates/surprise-tasks`: All concrete RL tasks (`velocity/` locomotion/stairs/jump/standup/RMA presets + `tracking/` motion-tracking plugin, `TrackingEnvCfg`, `mimic::*` MDP terms), unified task registry, evaluation, and rollout recording.
+- `crates/surprise-tasks`: All concrete RL tasks (`velocity/` + `tracking/`, one task per file), task registry (`register`/`get`/`list`), evaluation, and rollout recording.
 - `crates/surprise-rl`: NablaPO Burn actor/critic networks, BPTT action-target regression, Burnpack checkpoints, `OnPolicyRunner`, `BpttRolloutCollector`, and `RunnerCfg`.
 - `crates/surprise-lab`: `ManagerBasedRlEnv`, managers, `TermRegistry`, built-in `lab::*` terms, runtime assembly (`ForestEngine` `PhysicsBackend`), and procedural terrain.
 - `crates/surprise-engine`: CubeCL Metal differentiable physics (`ForestEngine`), kinematic/sparse-Cholesky layout, and scene ray queries.
+- `crates/surprise-kernel`: Custom GPU/CPU kernels organized as one top-level module per kernel family (`random`, `activation`, `clip`, `ops`, `history`, `quat`, `gather`).
+- `crates/surprise-model`: Canonical `EngineModel`, MJCF/URDF importer, capability checks, ONNX loader, and robot profiles.
 - `configs/robots/<id>.toml`: Per-robot actuator/PD/tracked-body profiles.
 
 ## Project-Specific Quirks

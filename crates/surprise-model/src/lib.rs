@@ -1,7 +1,4 @@
-//! Canonical engine model for SurpriseEngine (ported from `sailab-ai/NablaEngine`'s model/export layer).
-//!
-//! Stage A of the native port: this crate owns the model representation and the
-//! MuJoCo import. It intentionally does not depend on Burn, CubeCL or any robot name.
+//! Canonical engine model and asset import layer for SurpriseEngine (CPU-only, no Burn/CubeCL).
 
 mod camera_xml;
 mod capability;

@@ -1,11 +1,6 @@
-//! Strongly-typed motion-tracking environment configuration and plugin registration,
-//! mirroring BeyondMimic's `whole_body_tracking/tasks/tracking/tracking_env_cfg.py`.
-//!
-//! Declares [`TrackingEnvCfg`], [`TrackingRewardsCfg`], and [`TrackingTerminationsCfg`] for
-//! compile-time-checked task composition and field-level customization, registers all `"mimic::*"`
-//! MDP terms and the three `Surprise-Mimic-*` presets into `surprise_lab`, and constructs
-//! [`EnvBuildOptions`] wiring a [`MotionLibrary`] and base controller into
-//! [`surprise_lab::envs::ManagerBasedRlEnv`].
+//! Strongly-typed motion-tracking environment configuration schema ([`TrackingEnvCfg`],
+//! [`TrackingRewardsCfg`], [`TrackingTerminationsCfg`]), `"mimic::*"` MDP term registration,
+//! and [`EnvBuildOptions`] assembly.
 
 use crate::Result;
 use crate::tracking::base_policy::{BeniOnnxBase, BeniOnnxBaseController};

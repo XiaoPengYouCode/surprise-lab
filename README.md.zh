@@ -1,103 +1,19 @@
 # surprise-mimic
 
-在 Apple Silicon 上训练人形机器人动作跟踪策略。这个 NablaMimic 的 Rust 移植版用 Burn 训练策略，用 CubeCL 在 Metal 上运行可微仿真。支持 7 款人形机器人（`g1`、`rp1`、`rpo`、`dr02_std`、`dr02_pro`、`a3`、`pm01`）原生接入，通过独立 TOML 文件管理各机型参数，并统一使用外部 GMR 管线生成参考动作。[项目首页](https://xiaopengyoucode.github.io/surprise-mimic/) · [English](README.md) · [NablaMimic 论文](https://arxiv.org/abs/2610.41654)
-
-## 导出机器人模型
-
-每款机器人在 `configs/robots/<id>.toml` 中维护一份声明式配置，显式定义资产路径、`com_body`、`foot_geoms`、分组 PD 增益（`kp`、`kv`）、力矩与摩擦上限、`action_scale`、`tracked_bodies` 和 `default_pose`。
-
-将厂商 MJCF 或 URDF 资产放到 `assets/robots/`（不入库），然后导出仿真器使用的 `EngineModel` JSON 与 MuJoCo XML 到 `runs/models/`：
-
-```sh
-MUJOCO_DYNAMIC_LINK_DIR=/path/to/mujoco/lib \
-  cargo run --release --features mujoco -p xtask -- \
-  export --robot all --assets assets/robots --output runs/models
-```
-
-该命令会为每台机器人生成 `runs/models/<id>.json` 和 `runs/models/<id>.xml`。
-
-## 用 GMR 准备参考动作
-
-本仓库不收录重定向代码，也不附带预转好的第三方动作数据。统一在外部用 [YanjieZe/GMR](https://github.com/YanjieZe/GMR) 从原始人类动捕数据（例如 [Ubisoft LAFAN1 BVH 数据集](https://github.com/ubisoft/ubisoft-laforge-animation-dataset)）重定向生成 30 Hz CSV。
-
-CSV 格式要求（每条动作一个文件，无表头，采样率 30 Hz，`MotionLibrary` 加载时会在内部重采样到 50 Hz）：
-
-```text
-px, py, pz, qx, qy, qz, qw, j_0, ..., j_{nu-1}
-```
-
-- 根姿态四元数采用 `xyzw` 顺序。
-- 关节列 `j_0 .. j_{nu-1}` 必须严格按 `runs/models/<id>.json` 中的执行器关节顺序排列。
-
-外部 GMR 重定向流程：
-
-1. 在仓库外部新建独立 Python 虚拟环境（如 `uv venv --python 3.12`），安装 `mink`、`mujoco`、`numpy`、`scipy`、`qpsolvers`、`daqp` 及 `YanjieZe/GMR`（`pip install -e . --no-deps`）。
-2. 调用 `general_motion_retargeting.utils.lafan1.load_bvh_file(bvh_path, format="lafan1")` 读取原始 `.bvh` 文件。
-3. 让 GMR 直接加载本仓库导出的 `runs/models/<id>.xml`，保证运动学树、关节限位和 `qpos` 顺序与物理引擎完全一致，避免手工重映射出错。
-4. 按机器人骨架配置 `human_scale_table` 与 `ik_match_table1`/`ik_match_table2`：
-   - 腿部缩放比按机器人站立时骨盆到脚踝的高度除以 LAFAN1 腿长（约 0.848 m）计算，手臂按肩到腕跨度缩放。
-   - 大腿和上臂姿态约束挂在髋/肩 3 自由度链最末端的刚体上（例如 `rpo` 的髋关节顺序为 yaw、roll、pitch，应挂在 `left_thigh_pitch_link`）。
-   - 前臂 `rot_offset` 需根据该机型 `q = 0` 时前臂刚体的世界旋转 `xmat` 确定（前臂朝 `+X` 且局部坐标系为单位阵的机型如 `g1`、`rp1`、`rpo`、`a3` 用 `[0.70710678, 0.70710678, 0, 0]`；前臂沿局部 `-Z` 的机型如 `pm01`、`dr02` 用 `[-0.5, -0.5, 0.5, 0.5]`）。
-5. 第 0 帧先以缩放后的人类根位姿热启动，再用 GMR 两阶段 `mink` + `daqp` 求解全部 30 Hz 帧；随后用 MuJoCo 正向运动学计算 `foot_geoms` 最低脚底高度，将 `root_pos[:, 2]` 平移使支撑脚底贴合 `z = 0`。
-6. 将第 0 帧刚体对齐到 `(x, y) = (0, 0)`、朝向 `+X`（`yaw = 0`），根四元数由 MuJoCo `wxyz` 转为 CSV `xyzw`，输出到 `runs/data_gmr_<id>/<clip>.csv`。
-
-## 训练一轮
-
-在 Apple Silicon Mac 上安装 Rust 稳定版和 Xcode 命令行工具。在仓库根目录执行命令。训练启动时会打印本次运行的目录。
-
-```sh
-cargo x train \
-  --robot g1 \
-  --model runs/models/g1.json \
-  --robot-config configs/robots/g1.toml \
-  --data runs/data_gmr_g1 \
-  --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
-```
-
-训练一轮后，`logs/ckpt/YYYYMMDD_HHMMSS/` 中会生成 `training.jsonl` 和 `model_0.bpk`。目录名取自本次训练启动时的本地时间，可用 `--output DIR` 更改根目录。将 `g1` 替换为 `rp1`、`rpo`、`dr02_std`、`dr02_pro`、`a3` 或 `pm01` 及其对应的模型、TOML 配置和 `runs/data_gmr_<id>` 目录即可训练其他机型。
-
-完整训练可省略 `--worlds`、`--horizon`、`--regression-rows` 和 `--until-update`。默认运行 24,000 轮，每轮并行推进 2,048 个环境，每个环境推进 64 个控制步，策略回归每步使用 16,384 条样本。长时间无人值守训练建议在命令前加 `caffeinate -dims`，防止 macOS 熄屏导致 Metal GPU 降频。[LAFAN1 配置](crates/surprise-tasks/assets/lafan1.toml)
-
-默认启用 `half-width` 和 `linear-frames`。actor 隐藏层宽度为 [1024, 512, 256, 128]。`linear-frames` 在参考序列和传感器历史中保留第 0、3、6、9 帧，将分段线性插值折入首层权重，直接训练四个采样点对应的矩阵。恢复训练、评估或录制轨迹时使用相同的 feature。
-
-默认每 500 轮保存一个完整检查点，正常结束时也保存最后一轮。文件名从 0 编号，例如训练 1,533 轮会在本次运行的目录下得到 `model_0.bpk`、`model_500.bpk`、`model_1000.bpk`、`model_1500.bpk` 和 `model_1532.bpk`。
-
-## 恢复训练
-
-任意 `model_*.bpk` 都能续训。检查点保存训练用的 actor、EMA actor、critic、优化器、重置采样器、种子、训练维度、累计用时和已完成的更新数。续训会重置环境并重新抽取起始帧。以下命令从第一次更新后保存的文件继续，完成第二次更新后退出。
-
-```sh
-# 将下面的时间戳替换为训练启动时打印的值。
-run=logs/ckpt/20261208_093000
-cargo x train --robot g1 --model runs/models/g1.json \
-  --robot-config configs/robots/g1.toml --data runs/data_gmr_g1 \
-  --resume "$run/model_0.bpk" --until-update 2
-```
-
-如果要用保存的 EMA 权重开始新训练，给 `--init-policy` 传入同一个文件即可。
-
-## 评估策略
-
-`evaluate` 和 `record` 从同一个检查点读取 EMA 权重，并以 FP32 运行策略。评估从每条动作的第一帧开始，将跟踪步数和归一化回报写入 JSON。
-
-```sh
-cargo x evaluate --robot g1 --model runs/models/g1.json \
-  --robot-config configs/robots/g1.toml --data runs/data_gmr_g1 \
-  --checkpoint "$run/model_0.bpk" --output "$run/scores.json"
-```
+在 Apple Silicon 上使用 Burn 和 CubeCL Metal 可微物理训练人形及轮足机器人控制策略。[项目首页](https://xiaopengyoucode.github.io/surprise-mimic/) · [English](README.md) · [NablaMimic 论文](https://arxiv.org/abs/2610.41654)
 
 ## 工作区
 
 | Crate | 职责 |
 | --- | --- |
-| [`surprise-tasks`](crates/surprise-tasks) | 所有具体 RL 任务（`LocomotionVelocityEnvCfg` 运动预设与动作跟踪 `TrackingEnvCfg`/`MotionCommand`/`mimic::*` MDP 项/`MotionLibrary`/ONNX 基础控制器）、统一任务注册表、评估与轨迹录制 |
+| [`surprise-tasks`](crates/surprise-tasks) | 所有具体 RL 任务（`velocity/` 运动/楼梯/跳跃/起立/RMA 与 `tracking/` 全身动作跟踪，一任务一文件）、任务注册中心与任务 workflow |
 | [`surprise-rl`](crates/surprise-rl) | NablaPO Burn 策略与价值网络（`MimicDualStream`、`FeedForward`、`Recurrent`）、动作目标回归、Burnpack 权重与通用 `OnPolicyRunner` / `BpttRolloutCollector` |
 | [`surprise-lab`](crates/surprise-lab) | 统一管理器架构 RL 环境（`ManagerBasedRlEnv`）、9 个并行运行时管理器、`TermRegistry`、内置 `mdp::*` 项、运行时装配与程序化地形 |
-| [`surprise-engine`](crates/surprise-engine) | 多机器人可微 CubeCL Metal 物理求解器（`ForestEngine`）、铰接树拓扑/稀疏 Cholesky 布局与静态特性推导、通用运动学 |
+| [`surprise-engine`](crates/surprise-engine) | 多机器人可微 CubeCL Metal 物理求解器（`ForestEngine`）、铰接树拓扑/稀疏 Cholesky 布局与静态特性推导、通用运动学与射线查询 |
 | [`surprise-model`](crates/surprise-model) | 通用 `EngineModel`、MuJoCo MJCF/URDF 导入、能力检查、ONNX 加载器与 TOML 机器人配置 |
 | [`surprise-kernel`](crates/surprise-kernel) | 自定义 GPU/CPU 底层算子库，按顶层模块组织各类 kernel（`random`、`activation`、`clip`、`ops`、`history`、`quat`、`gather`） |
 
-执行 `cargo test --locked --workspace` 运行工作区测试。Rust 源码采用 Apache-2.0 许可。[许可证](LICENSE) · [第三方声明](NOTICE)
+执行 `cargo x tasks` 查看已注册任务，执行 `cargo test --locked --workspace` 运行工作区测试。Rust 源码采用 Apache-2.0 许可。[许可证](LICENSE) · [第三方声明](NOTICE)
 
 ## 来源
 

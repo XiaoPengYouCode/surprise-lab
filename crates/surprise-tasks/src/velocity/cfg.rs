@@ -288,11 +288,7 @@ impl From<LocomotionTerminationsCfg> for TerminationManagerCfg {
     }
 }
 
-/// Strongly-typed Isaac Lab-aligned locomotion environment configuration.
-///
-/// Mirrors upstream `LocomotionVelocityRoughEnvCfg` / `velocity_env_cfg.py` so every built-in
-/// locomotion preset and downstream task override can mutate typed command, reward, and
-/// termination fields directly before lowering to [`ManagerBasedRlEnvCfg`].
+/// Strongly-typed locomotion velocity environment configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LocomotionVelocityEnvCfg {
     pub task_id: String,
@@ -330,13 +326,6 @@ impl LocomotionVelocityEnvCfg {
             curriculum: self.curriculum,
             metrics: self.metrics,
         }
-    }
-
-    /// Lowers into a clean evaluation / playback [`ManagerBasedRlEnvCfg`] (`play = true`),
-    /// stripping interval push events and observation noise.
-    #[must_use]
-    pub fn into_play(self) -> ManagerBasedRlEnvCfg {
-        self.into_env_cfg().into_play()
     }
 }
 

@@ -3,7 +3,7 @@
 //!
 //! During upright phases (standing, approach sprint, and post-landing balance), the pretrained
 //! GRU+MLP policy provides torque-equivalent servo setpoints for the robot's actuators while
-//! `surprise-mimic`'s actor learns residual corrections. During inverted aerial phases (flips),
+//! the tracking actor learns residual corrections. During inverted aerial phases (flips),
 //! the base smoothly blends out to the reference trajectory and resets its GRU hidden state so
 //! it never fights aerial rotations and catches landings cleanly.
 
