@@ -8,7 +8,9 @@
 //! to `None` disables that term), and convert into [`ManagerBasedRlEnvCfg`] via
 //! [`LocomotionVelocityEnvCfg::into_env_cfg`] or [`From`].
 
+use crate::registry;
 use serde::{Deserialize, Serialize};
+use std::sync::Once;
 use surprise_lab::envs::manager_based_rl_env_cfg::{
     CommandManagerCfg, CommandTermCfg, EventManagerCfg, EventMode, EventTerm, EventTermCfg,
     JointMask, ManagerBasedRlEnvCfg, ObsGroupCfg, ObservationManagerCfg, PushGate,
@@ -36,6 +38,31 @@ use surprise_lab::sensors::{
     RayCasterTarget, RayPatternCfg, SensorManagerCfg,
 };
 use surprise_lab::terrains::TerrainCfg;
+use surprise_rl::LrScheduleCfg;
+use surprise_rl::config::RunnerCfg;
+
+/// Zero-mocap body-frame velocity command locomotion on flat ground for any humanoid.
+pub const TASK_VELOCITY_FLAT: &str = "Surprise-Velocity-Flat-v0";
+/// Zero-mocap rough-terrain velocity locomotion for any humanoid.
+pub const TASK_VELOCITY_ROUGH: &str = "Surprise-Velocity-Rough-v0";
+/// Perceptive stairs locomotion with depth camera CNN + GRU.
+pub const TASK_STAIRS_PERCEPTIVE: &str = "Surprise-Stairs-Perceptive-v0";
+/// Zero-mocap wheel-legged velocity command locomotion with 360-degree `sin/cos` wheel encoding.
+pub const TASK_VELOCITY_WHEEL_LEGGED: &str = "Surprise-Velocity-WheelLegged-v0";
+/// Zero-mocap closed-chain SE3 SerialLeg velocity command locomotion (6 motors + 2 gas springs).
+pub const TASK_VELOCITY_SERIALLEG: &str = "Surprise-Velocity-SerialLeg-v0";
+/// Zero-mocap rough-terrain closed-chain SE3 SerialLeg velocity locomotion.
+pub const TASK_VELOCITY_SERIALLEG_ROUGH: &str = "Surprise-Velocity-SerialLeg-Rough-v0";
+/// Zero-TO differentiable standing & running jump for closed-chain SE3 SerialLeg.
+pub const TASK_JUMP_SERIALLEG: &str = "Surprise-Jump-SerialLeg-v0";
+/// Zero-TO rough-terrain running & jumping for closed-chain SE3 SerialLeg.
+pub const TASK_JUMP_SERIALLEG_ROUGH: &str = "Surprise-Jump-SerialLeg-Rough-v0";
+/// Command-free upright stand-up & balance recovery for SE3 SerialLeg (`lab::null` command).
+pub const TASK_STANDUP_SERIALLEG: &str = "Surprise-StandUp-SerialLeg-v0";
+/// Sim-to-real RMA rough locomotion for SE3 SerialLeg.
+pub const TASK_LOCOMOTION_SERIALLEG_RMA: &str = "Surprise-Locomotion-SerialLeg-Rma-v0";
+
+static VELOCITY_INIT: Once = Once::new();
 
 /// Strongly-typed command manager configuration for locomotion tasks.
 ///
@@ -449,7 +476,7 @@ impl LocomotionVelocityEnvCfg {
             },
         ));
         Self {
-            task_id: crate::registry::TASK_VELOCITY_FLAT.into(),
+            task_id: TASK_VELOCITY_FLAT.into(),
             sim,
             scene: InteractiveSceneCfg::default(),
             terrain: TerrainCfg::Plane,
@@ -531,7 +558,7 @@ impl LocomotionVelocityEnvCfg {
     #[must_use]
     pub fn velocity_wheel_legged() -> Self {
         let mut cfg = Self::velocity_flat();
-        cfg.task_id = crate::registry::TASK_VELOCITY_WHEEL_LEGGED.into();
+        cfg.task_id = TASK_VELOCITY_WHEEL_LEGGED.into();
         cfg.commands.base_velocity = Some(VelocityCommandParams {
             lin_vel_x: [-1.5, 1.5],
             lin_vel_y: [0.0, 0.0],
@@ -580,7 +607,7 @@ impl LocomotionVelocityEnvCfg {
             },
         ));
         Self {
-            task_id: crate::registry::TASK_VELOCITY_SERIALLEG.into(),
+            task_id: TASK_VELOCITY_SERIALLEG.into(),
             sim,
             scene: InteractiveSceneCfg::default(),
             terrain: TerrainCfg::Plane,
@@ -646,7 +673,7 @@ impl LocomotionVelocityEnvCfg {
     #[must_use]
     pub fn velocity_rough() -> Self {
         let mut cfg = Self::velocity_flat();
-        cfg.task_id = crate::registry::TASK_VELOCITY_ROUGH.into();
+        cfg.task_id = TASK_VELOCITY_ROUGH.into();
         cfg.terrain = TerrainCfg::rough_locomotion();
         cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
         if let Some(critic) = cfg.observations.group_mut("critic") {
@@ -664,7 +691,7 @@ impl LocomotionVelocityEnvCfg {
     #[must_use]
     pub fn stairs_perceptive() -> Self {
         let mut cfg = Self::velocity_flat();
-        cfg.task_id = crate::registry::TASK_STAIRS_PERCEPTIVE.into();
+        cfg.task_id = TASK_STAIRS_PERCEPTIVE.into();
         cfg.terrain = TerrainCfg::stairs_locomotion();
         cfg.curriculum = CurriculumManagerCfg::stairs_locomotion();
         cfg.commands.base_velocity = Some(VelocityCommandParams {
@@ -899,7 +926,7 @@ impl LocomotionVelocityEnvCfg {
     #[must_use]
     pub fn velocity_serialleg_rough() -> Self {
         let mut cfg = Self::velocity_serialleg();
-        cfg.task_id = crate::registry::TASK_VELOCITY_SERIALLEG_ROUGH.into();
+        cfg.task_id = TASK_VELOCITY_SERIALLEG_ROUGH.into();
         cfg.terrain = TerrainCfg::serialleg_rough();
         cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
         cfg.rewards.action_smoothness = Some(-0.15);
@@ -919,7 +946,7 @@ impl LocomotionVelocityEnvCfg {
     #[must_use]
     pub fn jump_serialleg() -> Self {
         let mut cfg = Self::velocity_serialleg();
-        cfg.task_id = crate::registry::TASK_JUMP_SERIALLEG.into();
+        cfg.task_id = TASK_JUMP_SERIALLEG.into();
         cfg.commands.base_velocity = Some(VelocityCommandParams {
             lin_vel_x: [-0.9, 1.0],
             lin_vel_y: [0.0, 0.0],
@@ -959,7 +986,7 @@ impl LocomotionVelocityEnvCfg {
     #[must_use]
     pub fn jump_serialleg_rough() -> Self {
         let mut cfg = Self::jump_serialleg();
-        cfg.task_id = crate::registry::TASK_JUMP_SERIALLEG_ROUGH.into();
+        cfg.task_id = TASK_JUMP_SERIALLEG_ROUGH.into();
         cfg.terrain = TerrainCfg::serialleg_rough();
         cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
         cfg.metrics.upsert(MetricTermCfg {
@@ -1013,7 +1040,7 @@ impl LocomotionVelocityEnvCfg {
             },
         ));
         Self {
-            task_id: crate::registry::TASK_STANDUP_SERIALLEG.into(),
+            task_id: TASK_STANDUP_SERIALLEG.into(),
             sim,
             scene: InteractiveSceneCfg::default(),
             terrain: TerrainCfg::Plane,
@@ -1059,7 +1086,7 @@ impl LocomotionVelocityEnvCfg {
     #[must_use]
     pub fn locomotion_serialleg_rma() -> Self {
         let mut cfg = Self::velocity_serialleg_rough();
-        cfg.task_id = crate::registry::TASK_LOCOMOTION_SERIALLEG_RMA.into();
+        cfg.task_id = TASK_LOCOMOTION_SERIALLEG_RMA.into();
         cfg.sensors = SensorManagerCfg::standard_locomotion().with_illegal_contact(1.0);
         cfg.actions.delay = ActionDelayCfg::fixed(1);
         cfg.events.upsert(EventTermCfg::new(
@@ -1099,6 +1126,200 @@ impl From<LocomotionVelocityEnvCfg> for ManagerBasedRlEnvCfg {
     fn from(cfg: LocomotionVelocityEnvCfg) -> Self {
         cfg.into_env_cfg()
     }
+}
+
+pub fn runner_velocity_flat() -> RunnerCfg {
+    RunnerCfg {
+        worlds: 512,
+        horizon: 32,
+        regression_rows: 4096,
+        chunk_rows: 16384,
+        updates: 2000,
+        lr_schedule: LrScheduleCfg::from_scratch(),
+        obs_normalization: false,
+        actor_hidden: None,
+        critic_hidden: None,
+        recurrent_hidden: None,
+        depth_latent_dim: None,
+        experiment_name: Some("g1_velocity_flat".into()),
+        default_data: None,
+    }
+}
+
+fn runner_velocity_rough() -> RunnerCfg {
+    RunnerCfg {
+        experiment_name: Some("g1_velocity_rough".into()),
+        ..runner_velocity_flat()
+    }
+}
+
+fn runner_stairs_perceptive() -> RunnerCfg {
+    RunnerCfg {
+        updates: 5000,
+        lr_schedule: LrScheduleCfg::from_scratch_for(5000),
+        obs_normalization: true,
+        recurrent_hidden: Some(256),
+        depth_latent_dim: Some(64),
+        experiment_name: Some("g1_stairs_perceptive".into()),
+        ..runner_velocity_flat()
+    }
+}
+
+fn runner_velocity_wheel_legged(exp: &str) -> RunnerCfg {
+    RunnerCfg {
+        worlds: 256,
+        horizon: 32,
+        regression_rows: 2048,
+        chunk_rows: 16384,
+        updates: 2000,
+        lr_schedule: LrScheduleCfg::from_scratch(),
+        obs_normalization: false,
+        actor_hidden: None,
+        critic_hidden: None,
+        recurrent_hidden: None,
+        depth_latent_dim: None,
+        experiment_name: Some(exp.into()),
+        default_data: None,
+    }
+}
+
+fn runner_jump_serialleg(exp: &str) -> RunnerCfg {
+    RunnerCfg {
+        worlds: 256,
+        horizon: 56,
+        regression_rows: 2048,
+        chunk_rows: 16384,
+        updates: 2000,
+        lr_schedule: LrScheduleCfg::from_scratch(),
+        obs_normalization: false,
+        actor_hidden: None,
+        critic_hidden: None,
+        recurrent_hidden: None,
+        depth_latent_dim: None,
+        experiment_name: Some(exp.into()),
+        default_data: None,
+    }
+}
+
+fn runner_standup_serialleg() -> RunnerCfg {
+    RunnerCfg {
+        worlds: 256,
+        horizon: 32,
+        regression_rows: 2048,
+        chunk_rows: 16384,
+        updates: 1500,
+        lr_schedule: LrScheduleCfg::from_scratch(),
+        obs_normalization: true,
+        actor_hidden: Some([256, 128, 64]),
+        critic_hidden: Some([256, 128, 0]),
+        recurrent_hidden: None,
+        depth_latent_dim: None,
+        experiment_name: Some("serialleg_standup".into()),
+        default_data: None,
+    }
+}
+
+pub fn runner_locomotion_serialleg_rma() -> RunnerCfg {
+    RunnerCfg {
+        worlds: 256,
+        horizon: 32,
+        regression_rows: 2048,
+        chunk_rows: 16384,
+        updates: 2000,
+        lr_schedule: LrScheduleCfg::from_scratch(),
+        obs_normalization: true,
+        actor_hidden: Some([512, 256, 128]),
+        critic_hidden: Some([512, 256, 128]),
+        recurrent_hidden: None,
+        depth_latent_dim: None,
+        experiment_name: Some("serialleg_rma".into()),
+        default_data: None,
+    }
+}
+
+/// Mounts all velocity / stairs / jump / stand-up / RMA locomotion tasks into [`crate::registry`].
+/// Idempotent and thread-safe.
+pub fn register_tasks() {
+    VELOCITY_INIT.call_once(|| {
+        let entries: [(&str, &str, &str, RunnerCfg, fn() -> LocomotionVelocityEnvCfg); 10] = [
+            (
+                TASK_VELOCITY_FLAT,
+                "Zero-mocap body-frame 2D velocity locomotion on flat ground (ObsManager + FeedForward BPTT)",
+                "g1",
+                runner_velocity_flat(),
+                LocomotionVelocityEnvCfg::velocity_flat,
+            ),
+            (
+                TASK_VELOCITY_ROUGH,
+                "Zero-mocap rough-terrain 2D velocity locomotion (curriculum heightfield + HeightScan critic)",
+                "g1",
+                runner_velocity_rough(),
+                LocomotionVelocityEnvCfg::velocity_rough,
+            ),
+            (
+                TASK_STAIRS_PERCEPTIVE,
+                "Zero-mocap perceptive stairs locomotion (48x32 depth CNN + GRU actor, BoxTerrain stairs)",
+                "g1",
+                runner_stairs_perceptive(),
+                LocomotionVelocityEnvCfg::stairs_perceptive,
+            ),
+            (
+                TASK_VELOCITY_WHEEL_LEGGED,
+                "Zero-mocap wheel-legged velocity locomotion (360-deg wheel sin/cos obs + grouped Position/Velocity actions)",
+                "beni",
+                runner_velocity_wheel_legged("beni_velocity"),
+                LocomotionVelocityEnvCfg::velocity_wheel_legged,
+            ),
+            (
+                TASK_VELOCITY_SERIALLEG,
+                "Zero-mocap closed-chain SE3 SerialLeg velocity locomotion (6 motors + 2 gas springs, actuated encoder policy)",
+                "serialleg",
+                runner_velocity_wheel_legged("serialleg_velocity_flat"),
+                LocomotionVelocityEnvCfg::velocity_serialleg,
+            ),
+            (
+                TASK_VELOCITY_SERIALLEG_ROUGH,
+                "Zero-mocap rough-terrain closed-chain SE3 SerialLeg velocity locomotion (blind actor + HeightScan critic)",
+                "serialleg",
+                runner_velocity_wheel_legged("serialleg_velocity_rough"),
+                LocomotionVelocityEnvCfg::velocity_serialleg_rough,
+            ),
+            (
+                TASK_JUMP_SERIALLEG,
+                "Zero-TO differentiable standing & running jump for closed-chain SE3 SerialLeg (horizon=56 BPTT)",
+                "serialleg",
+                runner_jump_serialleg("serialleg_jump_flat"),
+                LocomotionVelocityEnvCfg::jump_serialleg,
+            ),
+            (
+                TASK_JUMP_SERIALLEG_ROUGH,
+                "Zero-TO rough-terrain running & jumping for closed-chain SE3 SerialLeg (blind actor + HeightScan critic)",
+                "serialleg",
+                runner_jump_serialleg("serialleg_jump_rough"),
+                LocomotionVelocityEnvCfg::jump_serialleg_rough,
+            ),
+            (
+                TASK_STANDUP_SERIALLEG,
+                "Command-free upright stand-up & balance recovery for closed-chain SE3 SerialLeg (EmpiricalNormalization)",
+                "serialleg",
+                runner_standup_serialleg(),
+                LocomotionVelocityEnvCfg::standup_serialleg,
+            ),
+            (
+                TASK_LOCOMOTION_SERIALLEG_RMA,
+                "Sim-to-real RMA rough locomotion for SE3 SerialLeg (history=5, 6-dim DR, action delay, illegal_contact)",
+                "serialleg",
+                runner_locomotion_serialleg_rma(),
+                LocomotionVelocityEnvCfg::locomotion_serialleg_rma,
+            ),
+        ];
+        for (id, desc, robot, runner, make_cfg) in entries {
+            let _ = registry::register(id, desc, robot, runner, move |play| {
+                let cfg = make_cfg().into_env_cfg();
+                Ok(if play { cfg.into_play() } else { cfg })
+            });
+        }
+    });
 }
 
 #[cfg(test)]

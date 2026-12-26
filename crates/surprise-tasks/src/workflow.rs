@@ -2,7 +2,7 @@
 //! [`surprise_lab::runtime`], [`surprise_rl::runner::OnPolicyRunner`], and task-specific hooks
 //! or evaluation schedules.
 
-use crate::registry::{ResolvedTask, ensure_terms_registered, resolve_task};
+use crate::registry;
 use crate::tracking::base_policy::BeniOnnxBase;
 use crate::tracking::hooks::{
     TrackingHooks, disable_timeout_for_clip_eval, is_motion_tracking_cfg,
@@ -32,11 +32,41 @@ use surprise_lab::terrains::TerrainCfg;
 use surprise_lab::utils::geometry::{Kinematics, conjugate, part, rotate, unit_root, yaw};
 use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt};
 use surprise_rl::config::{
-    Dimensions, RunnerOverrides, TrainSchedule, policy_arch_label, policy_spec_for_env,
+    Dimensions, RunnerCfg, RunnerOverrides, TrainSchedule, policy_arch_label, policy_spec_for_env,
 };
 use surprise_rl::io::put_json;
 use surprise_rl::runner::{BackendInfo, NoopHooks, OnPolicyRunner, TrainingHooks};
-use surprise_rl::{Checkpoint, Learner, RobotMetadata};
+use surprise_rl::{Checkpoint, Learner, LrScheduleCfg, RobotMetadata};
+
+/// Resolved task bundle consumed by `train`, `evaluate`, and `record`.
+#[derive(Clone, Debug)]
+pub struct ResolvedTask {
+    pub task_id: String,
+    pub default_robot: String,
+    pub env_cfg: ManagerBasedRlEnvCfg,
+    pub runner_cfg: RunnerCfg,
+}
+
+fn resolve_task(
+    task_id: &str,
+    play: bool,
+    finetune: bool,
+    until_update: Option<usize>,
+) -> Result<ResolvedTask> {
+    let entry = registry::get(task_id).ok_or_else(|| Error::UnknownTask(task_id.to_owned()))?;
+    let env_cfg = entry.build(play)?;
+    let mut runner_cfg = entry.runner_cfg();
+    if finetune {
+        let total = until_update.unwrap_or(runner_cfg.updates);
+        runner_cfg.lr_schedule = LrScheduleCfg::finetune(total);
+    }
+    Ok(ResolvedTask {
+        task_id: entry.id,
+        default_robot: entry.default_robot,
+        env_cfg,
+        runner_cfg,
+    })
+}
 
 /// Robot and task selection for training, evaluation, and recording.
 #[derive(Clone, Copy, Debug, Default)]
@@ -179,7 +209,7 @@ fn load_motion_eval_runtime(
     robot: RobotConfig<'_>,
     env_cfg: ManagerBasedRlEnvCfg,
 ) -> Result<MotionEvalRuntime> {
-    ensure_terms_registered();
+    crate::register_all_tasks();
     let shared = build_shared_runtime(robot.load_spec(), env_cfg, true, |cfg| {
         apply_mirror_override(&robot.runner_overrides, cfg)
             .map_err(|e| surprise_lab::Error::Invalid(e.to_string()))
@@ -227,7 +257,7 @@ fn build_env_runtime_with_base(
     ManagerBasedRlEnv<Arc<ForestEngine>>,
     Option<Arc<BeniOnnxBase>>,
 )> {
-    ensure_terms_registered();
+    crate::register_all_tasks();
     let play = mode == Mode::Eval;
     let shared = build_shared_runtime(robot.load_spec(), env_cfg, play, |cfg| {
         apply_mirror_override(&robot.runner_overrides, cfg)
@@ -370,6 +400,7 @@ pub fn train_task(
     output_root: Option<&Path>,
     schedule: Schedule<'_>,
 ) -> Result<()> {
+    crate::register_all_tasks();
     let resolved = resolve_task(
         schedule.robot.task,
         false,
@@ -404,6 +435,7 @@ pub fn train_with_custom_task(
     resolved: ResolvedTask,
     custom: CustomTerms,
 ) -> Result<()> {
+    crate::register_all_tasks();
     train_impl(None, output_root, schedule, resolved, custom)
 }
 
@@ -542,6 +574,7 @@ pub fn evaluate_task(
     output: &Path,
     robot: RobotConfig<'_>,
 ) -> Result<()> {
+    crate::register_all_tasks();
     let resolved = resolve_task(robot.task, true, false, None)?;
     let default_robot = resolved.default_robot.clone();
     let resolved_data = resolved.runner_cfg.resolve_data_dir(data);
@@ -1019,6 +1052,7 @@ pub fn record_task(
     follow: bool,
     robot: RobotConfig<'_>,
 ) -> Result<()> {
+    crate::register_all_tasks();
     let resolved = resolve_task(robot.task, true, false, None)?;
     let default_robot = resolved.default_robot.clone();
     let resolved_data = resolved.runner_cfg.resolve_data_dir(data);

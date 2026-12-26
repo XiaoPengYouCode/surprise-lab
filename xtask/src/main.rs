@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
     str::FromStr,
 };
-use surprise_tasks::registry::list_all_tasks;
+use surprise_tasks::registry;
 use surprise_tasks::workflow::{RobotConfig, Schedule, evaluate_task, record_task, train_task};
 
 const HELP: &str = "Usage: cargo x <tasks|export|train|evaluate|record>
@@ -362,7 +362,7 @@ impl Task<'_> {
             Self::Help(text) => println!("{text}"),
             Self::Version => println!("cargo x {}", env!("CARGO_PKG_VERSION")),
             Self::ListTasks => {
-                for t in list_all_tasks() {
+                for t in registry::list() {
                     let runner = t.runner_cfg();
                     let exp_name = runner.experiment_name.as_deref().unwrap_or(t.id.as_str());
                     let data_suffix = runner
@@ -418,6 +418,7 @@ impl Task<'_> {
 }
 
 fn main() -> ExitCode {
+    surprise_tasks::register_all_tasks();
     let _signal_guard = surprise_rl::signal::install();
     let argv: Vec<_> = env::args_os().skip(1).collect();
     let task = match parse(&argv) {

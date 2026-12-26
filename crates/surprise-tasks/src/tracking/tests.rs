@@ -1,4 +1,4 @@
-use crate::registry::{find_registered_task, load_env_cfg};
+use crate::registry;
 use crate::tracking::fixture::fixture;
 use crate::tracking::mdp::commands::MotionCommand;
 use crate::tracking::motion::MotionLibrary;
@@ -340,21 +340,21 @@ fn plugin_registration_and_all_mimic_presets_validate_and_clean_play() -> TestRe
         "Surprise-Mimic-Humanoid-Push-v0",
     ] {
         assert!(
-            find_registered_task(removed).is_none(),
+            registry::get(removed).is_none(),
             "removed preset `{removed}` must not be registered"
         );
     }
 
     for (id, robot) in &expected {
-        let entry = find_registered_task(id).ok_or_else(|| format!("missing task `{id}`"))?;
+        let entry = registry::get(id).ok_or_else(|| format!("missing task `{id}`"))?;
         assert_eq!(entry.id, *id);
         assert_eq!(entry.default_robot, *robot);
 
-        let train_cfg = load_env_cfg(id, false)?;
+        let train_cfg = entry.build(false)?;
         train_cfg.validate()?;
         assert!(train_cfg.observations.enable_corruption);
 
-        let play_cfg = load_env_cfg(id, true)?;
+        let play_cfg = entry.build(true)?;
         play_cfg.validate()?;
         assert!(!play_cfg.observations.enable_corruption);
         assert!(play_cfg.events.interval_pushes().is_empty());

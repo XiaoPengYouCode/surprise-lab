@@ -20,3 +20,5 @@ pub mod tracking_env_cfg;
 
 #[cfg(test)]
 mod tests;
+
+pub use tracking_env_cfg::register_tasks;
