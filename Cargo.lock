@@ -5681,6 +5681,9 @@ name = "surprise-tasks"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "burn-cubecl",
+ "burn-dispatch",
+ "cubecl",
  "nalgebra",
  "serde",
  "serde_json",

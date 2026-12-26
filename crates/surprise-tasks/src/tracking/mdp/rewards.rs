@@ -826,7 +826,12 @@ struct FusedTrackingReward {
     torso_tracked: usize,
     pelvis_tracked: Option<usize>,
     device: Device,
-    meta_f32_cache: Mutex<Option<([u32; surprise_engine::TRACKING_REWARD_SLOTS], Tensor<1>)>>,
+    meta_f32_cache: Mutex<
+        Option<(
+            [u32; crate::tracking::fused_reward::TRACKING_REWARD_SLOTS],
+            Tensor<1>,
+        )>,
+    >,
 }
 
 impl FusedTrackingReward {
@@ -835,7 +840,7 @@ impl FusedTrackingReward {
         dt: f64,
         curriculum_scales: Option<&BTreeMap<String, f64>>,
     ) -> LabResult<Tensor<1>> {
-        let mut fac = [0.0f32; surprise_engine::TRACKING_REWARD_SLOTS];
+        let mut fac = [0.0f32; crate::tracking::fused_reward::TRACKING_REWARD_SLOTS];
         for (name, slot, weight) in &self.terms {
             let scale = curriculum_scales
                 .and_then(|scales| scales.get(name).copied())
@@ -850,14 +855,16 @@ impl FusedTrackingReward {
             if effective_weight == 0.0 {
                 continue;
             }
-            if *slot == surprise_engine::SLOT_PELVIS_ORI && self.pelvis_tracked.is_none() {
+            if *slot == crate::tracking::fused_reward::SLOT_PELVIS_ORI
+                && self.pelvis_tracked.is_none()
+            {
                 continue;
             }
             if matches!(
                 *slot,
-                surprise_engine::SLOT_FOOT_POS
-                    | surprise_engine::SLOT_FOOT_ORI
-                    | surprise_engine::SLOT_FOOT_LANDING_IMPACT
+                crate::tracking::fused_reward::SLOT_FOOT_POS
+                    | crate::tracking::fused_reward::SLOT_FOOT_ORI
+                    | crate::tracking::fused_reward::SLOT_FOOT_LANDING_IMPACT
             ) && self.num_feet == 0
             {
                 continue;
@@ -878,7 +885,7 @@ impl FusedTrackingReward {
             }
         }
 
-        let total_len = surprise_engine::TRACKING_REWARD_HEADER_LEN
+        let total_len = crate::tracking::fused_reward::TRACKING_REWARD_HEADER_LEN
             + self.foot_sole_offsets.len()
             + self.soft_lo.len()
             + self.soft_hi.len();
@@ -888,7 +895,10 @@ impl FusedTrackingReward {
         data.extend_from_slice(&self.fli_params);
         data.extend_from_slice(&self.tb_params);
         data.extend_from_slice(&[0.0f32; 3]);
-        debug_assert_eq!(data.len(), surprise_engine::TRACKING_REWARD_HEADER_LEN);
+        debug_assert_eq!(
+            data.len(),
+            crate::tracking::fused_reward::TRACKING_REWARD_HEADER_LEN
+        );
         data.extend_from_slice(&self.foot_sole_offsets);
         data.extend_from_slice(&self.soft_lo);
         data.extend_from_slice(&self.soft_hi);
@@ -902,8 +912,8 @@ impl FusedTrackingReward {
         Ok(tensor)
     }
 
-    fn dims(&self, is_post_step: bool) -> surprise_engine::TrackingRewardDims {
-        surprise_engine::TrackingRewardDims {
+    fn dims(&self, is_post_step: bool) -> crate::tracking::fused_reward::TrackingRewardDims {
+        crate::tracking::fused_reward::TrackingRewardDims {
             num_tracked: self.num_tracked,
             num_feet: self.num_feet,
             torso_tracked: self.torso_tracked,
@@ -925,7 +935,7 @@ impl FusedRewardEvaluator for FusedTrackingReward {
         };
         let cmd = resolve_motion_cmd(view, "fused_tracking_reward")?;
         let meta_f32 = self.meta_f32_for_step(view.dt, curriculum_scales)?;
-        let inputs = surprise_engine::TrackingRewardInputs {
+        let inputs = crate::tracking::fused_reward::TrackingRewardInputs {
             xpos: &fk.xpos,
             xquat: &fk.xquat,
             cvel: &fk.cvel,
@@ -941,7 +951,7 @@ impl FusedRewardEvaluator for FusedTrackingReward {
             meta_i32: &self.meta_i32,
             meta_f32: &meta_f32,
         };
-        let Some(out) = surprise_engine::tracking_reward_forward(
+        let Some(out) = crate::tracking::fused_reward::tracking_reward_forward(
             &inputs,
             &self.dims(view.is_post_step),
             collect_breakdown,
@@ -982,7 +992,7 @@ impl FusedRewardEvaluator for FusedTrackingReward {
         };
         let cmd = resolve_motion_cmd(view, "fused_tracking_reward")?;
         let meta_f32 = self.meta_f32_for_step(view.dt, curriculum_scales)?;
-        let inputs = surprise_engine::TrackingRewardInputs {
+        let inputs = crate::tracking::fused_reward::TrackingRewardInputs {
             xpos: &fk.xpos,
             xquat: &fk.xquat,
             cvel: &fk.cvel,
@@ -998,9 +1008,11 @@ impl FusedRewardEvaluator for FusedTrackingReward {
             meta_i32: &self.meta_i32,
             meta_f32: &meta_f32,
         };
-        let Some(out) =
-            surprise_engine::tracking_reward_vjp(&inputs, &self.dims(view.is_post_step), d_reward)
-        else {
+        let Some(out) = crate::tracking::fused_reward::tracking_reward_vjp(
+            &inputs,
+            &self.dims(view.is_post_step),
+            d_reward,
+        ) else {
             return Ok(None);
         };
 
@@ -1035,7 +1047,7 @@ fn try_compile_fused_tracking_reward(
         return Ok(None);
     }
 
-    let mut seen = [false; surprise_engine::TRACKING_REWARD_SLOTS];
+    let mut seen = [false; crate::tracking::fused_reward::TRACKING_REWARD_SLOTS];
     let mut terms = Vec::with_capacity(entries.len());
     let mut inv_std2 = [0.0f32; 9];
     let mut fli_params = [0.0f32; 3];
@@ -1047,49 +1059,49 @@ fn try_compile_fused_tracking_reward(
                 let p: StdParams = parse_params(FUNC_BODY_POS, &entry.params)?;
                 let pos_std = p.std * ctx.model.height_scale.sqrt().max(0.35);
                 inv_std2[0] = (1.0 / (pos_std * pos_std)) as f32;
-                surprise_engine::SLOT_BODY_POS
+                crate::tracking::fused_reward::SLOT_BODY_POS
             }
             FUNC_BODY_ORI => {
                 let p: StdParams = parse_params(FUNC_BODY_ORI, &entry.params)?;
                 inv_std2[1] = (1.0 / (p.std * p.std)) as f32;
-                surprise_engine::SLOT_BODY_ORI
+                crate::tracking::fused_reward::SLOT_BODY_ORI
             }
             FUNC_BODY_LIN_VEL => {
                 let p: StdParams = parse_params(FUNC_BODY_LIN_VEL, &entry.params)?;
                 let vel_std = p.std * ctx.model.height_scale.sqrt().max(0.45);
                 inv_std2[2] = (1.0 / (vel_std * vel_std)) as f32;
-                surprise_engine::SLOT_BODY_LIN_VEL
+                crate::tracking::fused_reward::SLOT_BODY_LIN_VEL
             }
             FUNC_BODY_ANG_VEL => {
                 let p: StdParams = parse_params(FUNC_BODY_ANG_VEL, &entry.params)?;
                 inv_std2[3] = (1.0 / (p.std * p.std)) as f32;
-                surprise_engine::SLOT_BODY_ANG_VEL
+                crate::tracking::fused_reward::SLOT_BODY_ANG_VEL
             }
             FUNC_ROOT_POS => {
                 let p: StdParams = parse_params(FUNC_ROOT_POS, &entry.params)?;
                 inv_std2[4] = (1.0 / (p.std * p.std)) as f32;
-                surprise_engine::SLOT_ROOT_POS
+                crate::tracking::fused_reward::SLOT_ROOT_POS
             }
             FUNC_ROOT_ORI => {
                 let p: StdParams = parse_params(FUNC_ROOT_ORI, &entry.params)?;
                 inv_std2[5] = (1.0 / (p.std * p.std)) as f32;
-                surprise_engine::SLOT_ROOT_ORI
+                crate::tracking::fused_reward::SLOT_ROOT_ORI
             }
             FUNC_PELVIS_ORI => {
                 let p: StdParams = parse_params(FUNC_PELVIS_ORI, &entry.params)?;
                 inv_std2[6] = (1.0 / (p.std * p.std)) as f32;
-                surprise_engine::SLOT_PELVIS_ORI
+                crate::tracking::fused_reward::SLOT_PELVIS_ORI
             }
             FUNC_FOOT_POS => {
                 let p: StdParams = parse_params(FUNC_FOOT_POS, &entry.params)?;
                 let f_std = p.std * ctx.model.height_scale.sqrt().max(0.35);
                 inv_std2[7] = (1.0 / (f_std * f_std)) as f32;
-                surprise_engine::SLOT_FOOT_POS
+                crate::tracking::fused_reward::SLOT_FOOT_POS
             }
             FUNC_FOOT_ORI => {
                 let p: StdParams = parse_params(FUNC_FOOT_ORI, &entry.params)?;
                 inv_std2[8] = (1.0 / (p.std * p.std)) as f32;
-                surprise_engine::SLOT_FOOT_ORI
+                crate::tracking::fused_reward::SLOT_FOOT_ORI
             }
             FUNC_FOOT_LANDING_IMPACT => {
                 let p: FootLandingImpactParams =
@@ -1099,7 +1111,7 @@ fn try_compile_fused_tracking_reward(
                     (1.0 / p.height_scale) as f32,
                     p.vel_tol as f32,
                 ];
-                surprise_engine::SLOT_FOOT_LANDING_IMPACT
+                crate::tracking::fused_reward::SLOT_FOOT_LANDING_IMPACT
             }
             FUNC_TERM_BARRIER => {
                 let p: TermBarrierParams = parse_params(FUNC_TERM_BARRIER, &entry.params)?;
@@ -1109,10 +1121,14 @@ fn try_compile_fused_tracking_reward(
                     p.tilt_margin as f32,
                     (1.0 / p.tilt_scale) as f32,
                 ];
-                surprise_engine::SLOT_TERM_BARRIER
+                crate::tracking::fused_reward::SLOT_TERM_BARRIER
             }
-            lab_rewards::FUNC_ACTION_RATE_SUM_L2 => surprise_engine::SLOT_ACTION_RATE_SUM_L2,
-            lab_rewards::FUNC_JOINT_POS_LIMITS => surprise_engine::SLOT_JOINT_POS_LIMITS,
+            lab_rewards::FUNC_ACTION_RATE_SUM_L2 => {
+                crate::tracking::fused_reward::SLOT_ACTION_RATE_SUM_L2
+            }
+            lab_rewards::FUNC_JOINT_POS_LIMITS => {
+                crate::tracking::fused_reward::SLOT_JOINT_POS_LIMITS
+            }
             _ => return Ok(None),
         };
         if seen[slot] {

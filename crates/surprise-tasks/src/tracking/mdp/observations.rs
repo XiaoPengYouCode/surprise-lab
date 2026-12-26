@@ -328,7 +328,7 @@ impl FusedObsEvaluator for FusedTrackingObs {
         let mirror_tables = cmd.mirror_tables();
         let torso_mirror_tracked =
             mirror_tables.map_or(self.torso_tracked, |t| t.torso_mirror_tracked());
-        let inputs = surprise_engine::TrackingObsInputs {
+        let inputs = crate::tracking::fused_obs::TrackingObsInputs {
             qpos: &view.next.qpos,
             qvel: &view.next.qvel,
             previous: &view.next.previous,
@@ -349,7 +349,7 @@ impl FusedObsEvaluator for FusedTrackingObs {
             mirror_goal_sign: mirror_tables.map(|t| t.goal_sign()),
             mirror_goal_bias: mirror_tables.map(|t| t.goal_bias()),
         };
-        let cfg = surprise_engine::TrackingObsConfig {
+        let cfg = crate::tracking::fused_obs::TrackingObsConfig {
             nj: self.nj,
             torso_body_id: self.torso_body_id,
             torso_tracked: self.torso_tracked,
@@ -367,7 +367,7 @@ impl FusedObsEvaluator for FusedTrackingObs {
             want_goal,
             want_critic,
         };
-        let Some(out) = surprise_engine::tracking_obs_forward(&inputs, &cfg) else {
+        let Some(out) = crate::tracking::fused_obs::tracking_obs_forward(&inputs, &cfg) else {
             return Ok(None);
         };
 
@@ -411,7 +411,7 @@ impl FusedObsEvaluator for FusedTrackingObs {
         let torso_mirror_tracked = cmd
             .mirror_tables()
             .map_or(self.torso_tracked, |t| t.torso_mirror_tracked());
-        let inputs = surprise_engine::TrackingObsVjpInputs {
+        let inputs = crate::tracking::fused_obs::TrackingObsVjpInputs {
             qpos: &view.next.qpos,
             torso_chain: self.torso_chain.as_ref(),
             ref_bodies_lib: &cmd.library().bodies,
@@ -423,7 +423,7 @@ impl FusedObsEvaluator for FusedTrackingObs {
             torso_tracked: self.torso_tracked,
             torso_mirror_tracked,
         };
-        let Some(out) = surprise_engine::tracking_obs_vjp(&inputs) else {
+        let Some(out) = crate::tracking::fused_obs::tracking_obs_vjp(&inputs) else {
             return Ok(None);
         };
         Ok(Some(FusedObsVjp {

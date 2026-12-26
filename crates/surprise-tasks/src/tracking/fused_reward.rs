@@ -123,7 +123,7 @@ pub struct TrackingRewardVjpOut {
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
-    use crate::math::{Quat, Vec3};
+    use crate::tracking::fused_math::{Quat, Vec3};
 
     #[derive(CubeType, Clone, Copy)]
     #[expand(derive(Clone, Copy))]

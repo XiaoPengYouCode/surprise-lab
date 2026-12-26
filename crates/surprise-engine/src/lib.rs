@@ -23,24 +23,10 @@ mod ray;
 mod ray_burn;
 #[cfg(target_os = "macos")]
 mod ray_metal;
-mod tracking_obs;
-mod tracking_reward;
 
 pub use ray::{
     RayFilter, RayGeom, RayOutput, RayPose, RenderContext, RenderContextCfg, SingleRayOutput,
     create_render_context, geom_poses, get_depth, ray, rays, refit_bvh, render, transform_rays,
-};
-
-pub use tracking_obs::{
-    TrackingObsConfig, TrackingObsForwardOut, TrackingObsInputs, TrackingObsVjpInputs,
-    TrackingObsVjpOut, tracking_obs_forward, tracking_obs_vjp,
-};
-pub use tracking_reward::{
-    SLOT_ACTION_RATE_SUM_L2, SLOT_BODY_ANG_VEL, SLOT_BODY_LIN_VEL, SLOT_BODY_ORI, SLOT_BODY_POS,
-    SLOT_FOOT_LANDING_IMPACT, SLOT_FOOT_ORI, SLOT_FOOT_POS, SLOT_JOINT_POS_LIMITS, SLOT_PELVIS_ORI,
-    SLOT_ROOT_ORI, SLOT_ROOT_POS, SLOT_TERM_BARRIER, TRACKING_REWARD_HEADER_LEN,
-    TRACKING_REWARD_SLOTS, TrackingRewardDims, TrackingRewardForwardOut, TrackingRewardInputs,
-    TrackingRewardVjpOut, tracking_reward_forward, tracking_reward_vjp,
 };
 
 /// Batched generalized positions, velocities, and solver warm-start values.

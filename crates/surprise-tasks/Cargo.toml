@@ -31,6 +31,10 @@ surprise-rl.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+burn = { workspace = true, features = ["extension", "metal"] }
+burn-cubecl.workspace = true
+burn-dispatch.workspace = true
+cubecl = { workspace = true, features = ["std", "metal-native"] }
 surprise-lab = { workspace = true, features = ["metal"] }
 surprise-rl = { workspace = true, features = ["metal"] }
 
