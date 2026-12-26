@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
     str::FromStr,
 };
-use surprise_tasks::registry::list_tasks;
+use surprise_tasks::registry::list_all_tasks;
 use surprise_tasks::workflow::{RobotConfig, Schedule, evaluate_task, record_task, train_task};
 
 const HELP: &str = "Usage: cargo x <tasks|export|train|evaluate|record>
@@ -27,7 +27,7 @@ fn usage(task: &str) -> Option<&'static str> {
             "Usage: cargo x export --robot ID|all [--assets DIR] [--output DIR]\n\nDefaults: assets assets/robots, output runs/models."
         }
         "evaluate" => {
-            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
+            "Usage: cargo x evaluate --task ID --checkpoint FILE --output FILE [--data DIR] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
   [--mirror | --mirror-prob P]
   [--recurrent-hidden N] [--depth-latent N] [--obs-norm | --no-obs-norm]
   [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
@@ -35,7 +35,7 @@ fn usage(task: &str) -> Option<&'static str> {
 --data is optional/unused for zero-mocap tasks. --mirror evaluates 100% sagittal-mirrored clips."
         }
         "record" => {
-            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
+            "Usage: cargo x record --task ID --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
   [--mirror | --mirror-prob P]
   [--recurrent-hidden N] [--depth-latent N] [--obs-norm | --no-obs-norm]
   [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
@@ -43,7 +43,7 @@ fn usage(task: &str) -> Option<&'static str> {
 --mirror records 100% sagittal-mirrored reference and actual trajectories."
         }
         "train" => {
-            "Usage: cargo x train [--task ID] [--output DIR] [--data DIR]
+            "Usage: cargo x train --task ID [--output DIR] [--data DIR]
   [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
   [--seed N] [--chunk-rows N] [--resume FILE | --init-policy FILE]
   [--until-update N]
@@ -171,6 +171,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
     let mut checkpoint = None;
     let mut clips = None;
     let mut follow = false;
+    let mut task_id: Option<&str> = None;
     let mut robot = RobotConfig::default();
     let mut schedule = Schedule {
         seed: 0,
@@ -262,7 +263,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
                 robot.robot = Some(value.to_str().ok_or("--robot requires UTF-8 text")?);
             }
             ("train" | "evaluate" | "record", "--task") => {
-                robot.task = Some(value.to_str().ok_or("--task requires UTF-8 text")?);
+                task_id = Some(value.to_str().ok_or("--task requires UTF-8 text")?);
             }
             ("train" | "evaluate" | "record", "--model") => {
                 robot.model_json = Some(Path::new(value));
@@ -312,7 +313,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             _ => return Err(format!("unexpected {key} for {command}")),
         }
     }
-    schedule.robot = robot;
     match command {
         "tasks" => Ok(Task::ListTasks),
         "export" => Ok(Task::Export {
@@ -320,21 +320,29 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             assets,
             output: output.unwrap_or(Path::new("runs/models")),
         }),
-        "evaluate" => Ok(Task::Evaluate {
-            data,
-            checkpoint: checkpoint.ok_or("missing --checkpoint")?,
-            output: output.ok_or("missing --output")?,
-            robot,
-        }),
-        "record" => Ok(Task::Record {
-            data,
-            checkpoint: checkpoint.ok_or("missing --checkpoint")?,
-            clips: clips.ok_or("missing --clips")?,
-            output: output.ok_or("missing --output")?,
-            follow,
-            robot,
-        }),
+        "evaluate" => {
+            robot.task = task_id.ok_or("missing --task")?;
+            Ok(Task::Evaluate {
+                data,
+                checkpoint: checkpoint.ok_or("missing --checkpoint")?,
+                output: output.ok_or("missing --output")?,
+                robot,
+            })
+        }
+        "record" => {
+            robot.task = task_id.ok_or("missing --task")?;
+            Ok(Task::Record {
+                data,
+                checkpoint: checkpoint.ok_or("missing --checkpoint")?,
+                clips: clips.ok_or("missing --clips")?,
+                output: output.ok_or("missing --output")?,
+                follow,
+                robot,
+            })
+        }
         "train" => {
+            robot.task = task_id.ok_or("missing --task")?;
+            schedule.robot = robot;
             if schedule.resume.is_some() && schedule.init_policy.is_some() {
                 return Err("--resume conflicts with --init-policy".into());
             }
@@ -354,49 +362,23 @@ impl Task<'_> {
             Self::Help(text) => println!("{text}"),
             Self::Version => println!("cargo x {}", env!("CARGO_PKG_VERSION")),
             Self::ListTasks => {
-                for t in list_tasks() {
-                    let commands = if t.commands.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        t.commands.join(", ")
-                    };
-                    let pushes = if t.interval_events.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        t.interval_events.join(", ")
-                    };
-                    let rewards = if t.extra_rewards.is_empty() {
-                        "standard".to_owned()
-                    } else {
-                        format!("standard + {}", t.extra_rewards.join(", "))
-                    };
-                    let recurrent_hidden = match t.runner.recurrent_hidden {
-                        Some(h) if h > 0 => h.to_string(),
-                        _ => "none".to_owned(),
-                    };
-                    let depth_latent = match t.runner.depth_latent_dim {
-                        Some(d) if d > 0 => d.to_string(),
-                        _ => "none".to_owned(),
-                    };
-                    let exp_name = t.runner.experiment_name.as_deref().unwrap_or(t.id.as_str());
-                    let data_suffix = t
-                        .runner
+                for t in list_all_tasks() {
+                    let runner = t.runner_cfg();
+                    let exp_name = runner.experiment_name.as_deref().unwrap_or(t.id.as_str());
+                    let data_suffix = runner
                         .default_data
                         .as_deref()
                         .map(|d| format!(" | data={d}"))
                         .unwrap_or_default();
                     println!(
-                        "{}  [commands: {commands}]\n  robot: {} | updates={} worlds={} horizon={} reg_rows={} obs_norm={} recurrent_hidden={recurrent_hidden} depth_latent={depth_latent} | exp={exp_name}{data_suffix}\n  obs: {} | events(interval): {} | rewards: {}\n  {}\n",
+                        "{}\n  robot: {} | updates={} worlds={} horizon={} reg_rows={} obs_norm={} | exp={exp_name}{data_suffix}\n  {}\n",
                         t.id,
                         t.default_robot,
-                        t.runner.updates,
-                        t.runner.worlds,
-                        t.runner.horizon,
-                        t.runner.regression_rows,
-                        t.runner.obs_normalization,
-                        t.obs_groups.join(", "),
-                        pushes,
-                        rewards,
+                        runner.updates,
+                        runner.worlds,
+                        runner.horizon,
+                        runner.regression_rows,
+                        runner.obs_normalization,
                         t.description,
                     );
                 }
@@ -473,14 +455,66 @@ mod tests {
             })
         };
 
-        let ov = parse_args(&["train", "--actor-hidden", "256,128"]).expect("2-layer hidden");
+        let ov = parse_args(&[
+            "train",
+            "--task",
+            "Surprise-Mimic-Unitree-G1-Grounded-v0",
+            "--actor-hidden",
+            "256,128",
+        ])
+        .expect("2-layer hidden");
         assert_eq!(ov.actor_hidden, Some([256, 128, 0]));
 
-        assert!(parse_args(&["train", "--obs-norm", "--no-obs-norm"]).is_err());
-        assert!(parse_args(&["train", "--obs-norm=true"]).is_err());
-        assert!(parse_args(&["train", "--actor-hidden", "1,2,3,4"]).is_err());
-        assert!(parse_args(&["train", "--actor-hidden", "0,128"]).is_err());
-        assert!(parse_args(&["train", "--actor-hidden", "128,0,64"]).is_err());
+        assert!(parse_args(&["train"]).is_err());
+        assert!(
+            parse_args(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--obs-norm",
+                "--no-obs-norm",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--obs-norm=true",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--actor-hidden",
+                "1,2,3,4",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--actor-hidden",
+                "0,128",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--actor-hidden",
+                "128,0,64",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -498,12 +532,20 @@ mod tests {
 
         // `--mirror` defaults to 0.5 for train (mixed) vs 1.0 for evaluate/record (fully mirrored).
         assert_eq!(
-            parse_mirror(&["train", "--mirror"]).expect("train mirror"),
+            parse_mirror(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--mirror",
+            ])
+            .expect("train mirror"),
             Some(0.5)
         );
         assert_eq!(
             parse_mirror(&[
                 "evaluate",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
                 "--checkpoint",
                 "m.bpk",
                 "--output",
@@ -516,6 +558,8 @@ mod tests {
         assert_eq!(
             parse_mirror(&[
                 "record",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
                 "--checkpoint",
                 "m.bpk",
                 "--clips",
@@ -527,9 +571,45 @@ mod tests {
             .expect("record mirror"),
             Some(1.0)
         );
-        assert!(parse_mirror(&["train", "--mirror", "--mirror-prob", "0.5"]).is_err());
-        assert!(parse_mirror(&["train", "--mirror=true"]).is_err());
-        assert!(parse_mirror(&["train", "--mirror-prob", "-0.1"]).is_err());
-        assert!(parse_mirror(&["train", "--mirror-prob", "1.5"]).is_err());
+        assert!(
+            parse_mirror(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--mirror",
+                "--mirror-prob",
+                "0.5",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_mirror(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--mirror=true",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_mirror(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--mirror-prob",
+                "-0.1",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_mirror(&[
+                "train",
+                "--task",
+                "Surprise-Mimic-Unitree-G1-Grounded-v0",
+                "--mirror-prob",
+                "1.5",
+            ])
+            .is_err()
+        );
     }
 }

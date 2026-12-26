@@ -350,12 +350,6 @@ fn plugin_registration_and_all_mimic_presets_validate_and_clean_play() -> TestRe
         assert_eq!(entry.id, *id);
         assert_eq!(entry.default_robot, *robot);
 
-        // Legacy Nabla-Mimic-* alias must resolve to canonical Surprise-Mimic-* task.
-        let legacy = id.replacen("Surprise-", "Nabla-", 1);
-        let alias = find_registered_task(&legacy)
-            .ok_or_else(|| format!("missing legacy alias `{legacy}`"))?;
-        assert_eq!(alias.id, *id);
-
         let train_cfg = load_env_cfg(id, false)?;
         train_cfg.validate()?;
         assert!(train_cfg.observations.enable_corruption);

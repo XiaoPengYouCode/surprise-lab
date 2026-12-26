@@ -2,17 +2,15 @@
 //! and RL runner hyperparameters ([`RunnerCfg`]) across all built-in and dynamically registered
 //! tasks.
 
-use crate::tracking::mdp::rewards as mimic_rewards;
 use crate::tracking::tracking_env_cfg::{
     TASK_BENI_STUNTS, TASK_ROBO_PARTY_RP1_GROUNDED, TASK_UNITREE_G1_GROUNDED, TrackingEnvCfg,
     register_plugin,
 };
 use crate::velocity::LocomotionVelocityEnvCfg;
 use crate::{Error, Result};
-use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock};
-use surprise_lab::envs::{EventMode, ManagerBasedRlEnvCfg};
+use surprise_lab::envs::ManagerBasedRlEnvCfg;
 use surprise_rl::LrScheduleCfg;
 use surprise_rl::config::RunnerCfg;
 
@@ -40,40 +38,6 @@ pub const TASK_LOCOMOTION_SERIALLEG_RMA: &str = "Surprise-Locomotion-SerialLeg-R
 /// Ensures `"mimic::*"` MDP terms are registered in `surprise_lab::managers::TermRegistry`.
 pub fn ensure_terms_registered() {
     register_plugin();
-}
-
-/// Normalizes legacy `Nabla-*` task ID prefixes to canonical `Surprise-*` IDs.
-#[must_use]
-pub fn canonical_task_id(id: &str) -> Cow<'_, str> {
-    if let Some(rest) = id
-        .strip_prefix("Nabla-")
-        .or_else(|| id.strip_prefix("nabla-"))
-    {
-        Cow::Owned(format!("Surprise-{rest}"))
-    } else {
-        Cow::Borrowed(id)
-    }
-}
-
-/// Default task ID selected when `--task` is omitted for CLI compatibility.
-#[must_use]
-pub fn default_task_id_for_robot(robot_id: &str) -> &'static str {
-    if robot_id.eq_ignore_ascii_case("beni")
-        || robot_id.eq_ignore_ascii_case("open_beni")
-        || robot_id.eq_ignore_ascii_case("open-beni")
-    {
-        TASK_BENI_STUNTS
-    } else if robot_id.eq_ignore_ascii_case("serialleg")
-        || robot_id.eq_ignore_ascii_case("se3")
-        || robot_id.eq_ignore_ascii_case("se3_rl")
-        || robot_id.eq_ignore_ascii_case("se3-rl")
-    {
-        TASK_VELOCITY_SERIALLEG
-    } else if robot_id.eq_ignore_ascii_case("rp1") {
-        TASK_ROBO_PARTY_RP1_GROUNDED
-    } else {
-        TASK_UNITREE_G1_GROUNDED
-    }
 }
 
 // Per-task RunnerCfg builders paired directly with each task blueprint.
@@ -458,11 +422,7 @@ where
     F: Fn(bool) -> Result<ManagerBasedRlEnvCfg> + Send + Sync + 'static,
 {
     let id = id.into();
-    let canonical = canonical_task_id(&id);
-    if BUILTIN_TASKS
-        .iter()
-        .any(|t| t.id.eq_ignore_ascii_case(&canonical))
-    {
+    if BUILTIN_TASKS.iter().any(|t| t.id.eq_ignore_ascii_case(&id)) {
         return Err(Error::Invalid(format!(
             "cannot override built-in task `{id}`"
         )));
@@ -470,10 +430,7 @@ where
     let mut guard = dynamic_tasks()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard
-        .iter()
-        .any(|t| canonical_task_id(&t.id).eq_ignore_ascii_case(&canonical))
-    {
+    if guard.iter().any(|t| t.id.eq_ignore_ascii_case(&id)) {
         return Err(Error::Invalid(format!("duplicate task `{id}`")));
     }
     guard.push(RegisteredTask {
@@ -486,22 +443,17 @@ where
     Ok(())
 }
 
-/// Looks up any built-in or dynamically registered task by ID (case-insensitive; accepts legacy
-/// `Nabla-*` prefix aliases).
+/// Looks up any built-in or dynamically registered task by ID (case-insensitive).
 #[must_use]
 pub fn find_registered_task(id: &str) -> Option<RegisteredTask> {
-    let canonical = canonical_task_id(id);
-    if let Some(entry) = BUILTIN_TASKS
-        .iter()
-        .find(|t| t.id.eq_ignore_ascii_case(&canonical))
-    {
+    if let Some(entry) = BUILTIN_TASKS.iter().find(|t| t.id.eq_ignore_ascii_case(id)) {
         return Some(RegisteredTask::from_builtin(entry));
     }
     dynamic_tasks()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .find(|t| canonical_task_id(&t.id).eq_ignore_ascii_case(&canonical))
+        .find(|t| t.id.eq_ignore_ascii_case(id))
         .cloned()
 }
 
@@ -538,114 +490,17 @@ pub struct ResolvedTask {
     pub runner_cfg: RunnerCfg,
 }
 
-/// Human-readable summary of a registered task for `cargo x tasks`.
-#[derive(Clone, Debug)]
-pub struct TaskSummary {
-    pub id: String,
-    pub description: String,
-    pub default_robot: String,
-    pub runner: RunnerCfg,
-    pub commands: Vec<String>,
-    pub obs_groups: Vec<String>,
-    pub interval_events: Vec<String>,
-    pub extra_rewards: Vec<String>,
-}
-
-fn is_extra_reward_func(func: &str) -> bool {
-    matches!(
-        func,
-        mimic_rewards::FUNC_PELVIS_ORI
-            | mimic_rewards::FUNC_FOOT_POS
-            | mimic_rewards::FUNC_FOOT_ORI
-            | mimic_rewards::FUNC_FOOT_LANDING_IMPACT
-            | mimic_rewards::FUNC_SOFT_LANDING_ABSORPTION
-            | surprise_lab::envs::mdp::rewards::FUNC_TORSO_CLEARANCE_PENALTY
-            | surprise_lab::envs::mdp::rewards::FUNC_JUMP_APEX_HEIGHT
-            | surprise_lab::envs::mdp::rewards::FUNC_FEET_AIR_TIME
-            | surprise_lab::envs::mdp::rewards::FUNC_FEET_SLIDE
-            | surprise_lab::envs::mdp::rewards::FUNC_FOOT_CLEARANCE
-            | surprise_lab::envs::mdp::rewards::FUNC_FOOT_UNSAFE_EDGE
-            | surprise_lab::envs::mdp::rewards::FUNC_FOOT_ALTERNATION
-            | surprise_lab::envs::mdp::rewards::FUNC_GAIT_PHASE_CLEARANCE
-            | surprise_lab::envs::mdp::rewards::FUNC_GAIT_PHASE_CONTACT
-            | surprise_lab::envs::mdp::rewards::FUNC_BASE_HEIGHT_ABOVE_SUPPORT
-            | surprise_lab::envs::mdp::rewards::FUNC_IDLE_PENALTY
-            | surprise_lab::envs::mdp::rewards::FUNC_FEET_TOO_NEAR
-            | surprise_lab::envs::mdp::rewards::FUNC_FEET_ORIENTATION_L2
-            | surprise_lab::envs::mdp::rewards::FUNC_STAND_STILL
-            | surprise_lab::envs::mdp::rewards::FUNC_TORSO_ORIENTATION_L2
-            | surprise_lab::envs::mdp::rewards::FUNC_TORSO_ANG_VEL_XY_L2
-            | surprise_lab::envs::mdp::rewards::FUNC_ACTION_ACC_L2
-            | surprise_lab::envs::mdp::rewards::FUNC_JOINT_VEL_L2
-            | surprise_lab::envs::mdp::rewards::FUNC_UNDESIRED_CONTACTS
-            | surprise_lab::envs::mdp::rewards::FUNC_LIMB_TERRAIN_CLEARANCE
-            | surprise_lab::envs::mdp::rewards::FUNC_TORQUE_L2
-            | surprise_lab::envs::mdp::rewards::FUNC_JOINT_DEVIATION_L1
-    )
-}
-
-/// Enumerates all registered tasks along with their runner specs and manager summaries.
-#[must_use]
-pub fn list_tasks() -> Vec<TaskSummary> {
-    ensure_terms_registered();
-    list_all_tasks()
-        .into_iter()
-        .filter_map(|entry| {
-            let cfg = entry.build(false).ok()?;
-            let commands = cfg
-                .commands
-                .terms
-                .iter()
-                .map(|c| format!("{} ({})", c.name, c.func))
-                .collect();
-            let obs_groups = cfg
-                .observations
-                .groups
-                .iter()
-                .map(|g| format!("{}({}t,h={})", g.name, g.terms.len(), g.history_len))
-                .collect();
-            let interval_events = cfg
-                .events
-                .terms
-                .iter()
-                .filter(|e| matches!(e.mode, EventMode::Interval { .. }))
-                .map(|e| e.name.clone())
-                .collect();
-            let extra_rewards = cfg
-                .rewards
-                .terms
-                .iter()
-                .filter(|r| is_extra_reward_func(&r.func))
-                .map(|r| format!("{}={:+.2}", r.name, r.weight))
-                .collect();
-            Some(TaskSummary {
-                id: entry.id.clone(),
-                description: entry.description.clone(),
-                default_robot: entry.default_robot.clone(),
-                runner: entry.runner_cfg(),
-                commands,
-                obs_groups,
-                interval_events,
-                extra_rewards,
-            })
-        })
-        .collect()
-}
-
-/// Resolves a task ID (falling back to the robot's default task when omitted) into its validated
-/// [`ManagerBasedRlEnvCfg`] and [`RunnerCfg`], automatically applying a finetune LR schedule when
-/// `finetune == true`.
+/// Resolves a registered task ID into its validated [`ManagerBasedRlEnvCfg`] and [`RunnerCfg`],
+/// automatically applying a finetune LR schedule when `finetune == true`.
 pub fn resolve_task(
-    task_id: Option<&str>,
-    robot_id: &str,
+    task_id: &str,
     play: bool,
     finetune: bool,
     until_update: Option<usize>,
 ) -> Result<ResolvedTask> {
     ensure_terms_registered();
-    let requested = task_id.unwrap_or_else(|| default_task_id_for_robot(robot_id));
     let entry =
-        find_registered_task(requested).ok_or_else(|| Error::UnknownTask(requested.to_owned()))?;
+        find_registered_task(task_id).ok_or_else(|| Error::UnknownTask(task_id.to_owned()))?;
     let env_cfg = entry.build(play)?;
     let mut runner_cfg = entry.runner_cfg();
     if finetune {
@@ -687,12 +542,5 @@ mod tests {
             assert!(!play_cfg.observations.enable_corruption);
             assert!(play_cfg.events.interval_pushes().is_empty());
         }
-    }
-
-    #[test]
-    fn legacy_nabla_prefix_aliases_resolve_canonically() {
-        let resolved = resolve_task(Some("Nabla-Velocity-Flat-v0"), "g1", false, false, None)
-            .expect("legacy alias should resolve");
-        assert_eq!(resolved.task_id, TASK_VELOCITY_FLAT);
     }
 }

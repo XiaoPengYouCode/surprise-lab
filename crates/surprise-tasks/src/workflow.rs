@@ -41,7 +41,7 @@ use surprise_rl::{Checkpoint, Learner, RobotMetadata};
 /// Robot and task selection for training, evaluation, and recording.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RobotConfig<'a> {
-    pub task: Option<&'a str>,
+    pub task: &'a str,
     pub robot: Option<&'a str>,
     pub model_json: Option<&'a Path>,
     pub robot_config: Option<&'a Path>,
@@ -50,11 +50,6 @@ pub struct RobotConfig<'a> {
 }
 
 impl RobotConfig<'_> {
-    #[must_use]
-    pub fn robot_name(&self) -> &str {
-        self.robot.unwrap_or("g1")
-    }
-
     #[must_use]
     pub fn load_spec(&self) -> RobotLoadSpec<'_> {
         RobotLoadSpec {
@@ -377,7 +372,6 @@ pub fn train_task(
 ) -> Result<()> {
     let resolved = resolve_task(
         schedule.robot.task,
-        schedule.robot.robot_name(),
         false,
         schedule.init_policy.is_some(),
         schedule.until_update,
@@ -548,7 +542,7 @@ pub fn evaluate_task(
     output: &Path,
     robot: RobotConfig<'_>,
 ) -> Result<()> {
-    let resolved = resolve_task(robot.task, robot.robot_name(), true, false, None)?;
+    let resolved = resolve_task(robot.task, true, false, None)?;
     let default_robot = resolved.default_robot.clone();
     let resolved_data = resolved.runner_cfg.resolve_data_dir(data);
     let robot = RobotConfig {
@@ -1025,7 +1019,7 @@ pub fn record_task(
     follow: bool,
     robot: RobotConfig<'_>,
 ) -> Result<()> {
-    let resolved = resolve_task(robot.task, robot.robot_name(), true, false, None)?;
+    let resolved = resolve_task(robot.task, true, false, None)?;
     let default_robot = resolved.default_robot.clone();
     let resolved_data = resolved.runner_cfg.resolve_data_dir(data);
     let robot = RobotConfig {
