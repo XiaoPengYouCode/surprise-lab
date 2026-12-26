@@ -1,5 +1,5 @@
 use crate::{
-    PolicyArch, PolicySpec, Result,
+    ActorArch, PolicySpec, Result,
     random::{Key, Keys},
 };
 use burn::tensor::{DType, Device, Tensor, activation, module::conv2d, ops::ConvOptions};
@@ -24,10 +24,10 @@ const fn actor_dims(input: usize, output: usize) -> [usize; 6] {
     let [a, b, c, d] = ACTOR_HIDDEN;
     [input, a, b, c, d, output]
 }
-pub(crate) const fn encoder_dims(spec: PolicySpec) -> [usize; 6] {
+pub(crate) const fn encoder_dims(spec: &PolicySpec) -> [usize; 6] {
     actor_dims(spec.static_goal_dim(), LATENT)
 }
-pub(crate) const fn decoder_dims(spec: PolicySpec) -> [usize; 6] {
+pub(crate) const fn decoder_dims(spec: &PolicySpec) -> [usize; 6] {
     actor_dims(LATENT + FRAMES * spec.hist_channels() + TAIL, spec.joints)
 }
 
@@ -653,11 +653,11 @@ pub(crate) struct Actor {
 impl Actor {
     pub(crate) fn with_spec(spec: PolicySpec, key: Key, device: &Device) -> Result<Self> {
         spec.validate()?;
-        let core = match spec.arch() {
-            PolicyArch::MimicDualStream => {
-                let enc_dims = encoder_dims(spec);
-                let mut dec_dims = decoder_dims(spec);
-                dec_dims[0] = LATENT + spec.history_dim + TAIL;
+        let (core, norm_dim) = match &spec.actor {
+            ActorArch::DualStream { history_dim, .. } => {
+                let enc_dims = encoder_dims(&spec);
+                let mut dec_dims = decoder_dims(&spec);
+                dec_dims[0] = LATENT + *history_dim + TAIL;
                 let encoder = Mlp::new("['enc']", &enc_dims, 1., true, key.child(0), device)?;
                 let mut decoder = Mlp::new("['dec']", &dec_dims, 0., true, key.child(1), device)?;
                 #[cfg(feature = "linear-frames")]
@@ -665,53 +665,64 @@ impl Actor {
                     let w = &mut decoder.0[0].weight.value;
                     *w = fold_interpolation(w, LATENT, spec.hist_channels(), TAIL);
                 }
-                ActorCore::DualStream { encoder, decoder }
+                (ActorCore::DualStream { encoder, decoder }, None)
             }
-            PolicyArch::FeedForward => {
-                let dims = spec.actor_mlp_dims(spec.history_dim);
+            ActorArch::FeedForward {
+                obs_dim,
+                hidden,
+                obs_norm,
+                ..
+            } => {
+                let dims = spec.actor_mlp_dims(*obs_dim, *hidden);
                 let net = Mlp::new("['net']", &dims, 0., true, key.child(0), device)?;
-                ActorCore::FeedForward { net }
+                (ActorCore::FeedForward { net }, obs_norm.then_some(*obs_dim))
             }
-            PolicyArch::Recurrent => {
-                let (gru_in_dim, depth_cnn) = if spec.has_depth_cnn() {
-                    let cnn = DepthCnnEncoder::new(
-                        spec.depth_shape[0],
-                        spec.depth_shape[1],
-                        spec.depth_latent_dim,
-                        key.child(2),
-                        device,
-                    )?;
-                    (
-                        spec.proprio_dim() + spec.depth_latent_dim,
-                        Some(Box::new(cnn)),
-                    )
-                } else {
-                    (spec.history_dim, None)
+            ActorArch::Recurrent {
+                obs_dim,
+                hidden,
+                recurrent_hidden,
+                obs_norm,
+                visual,
+                ..
+            } => {
+                let (gru_in_dim, depth_cnn) = match visual {
+                    Some(vis) => {
+                        let cnn = DepthCnnEncoder::new(
+                            vis.shape[0],
+                            vis.shape[1],
+                            vis.latent_dim,
+                            key.child(2),
+                            device,
+                        )?;
+                        (*obs_dim + vis.latent_dim, Some(Box::new(cnn)))
+                    }
+                    None => (*obs_dim, None),
                 };
-                let gru = GruCell::new(gru_in_dim, spec.recurrent_hidden, key.child(0), device)?;
+                let gru = GruCell::new(gru_in_dim, *recurrent_hidden, key.child(0), device)?;
                 let head = Mlp::new(
                     "['head']",
-                    &spec.actor_mlp_dims(spec.recurrent_hidden),
+                    &spec.actor_mlp_dims(*recurrent_hidden, *hidden),
                     0.,
                     true,
                     key.child(1),
                     device,
                 )?;
-                ActorCore::Recurrent {
-                    depth_cnn,
-                    gru: Box::new(gru),
-                    head,
-                }
+                (
+                    ActorCore::Recurrent {
+                        depth_cnn,
+                        gru: Box::new(gru),
+                        head,
+                    },
+                    obs_norm.then_some(*obs_dim),
+                )
             }
         };
-        let (obs_mean, obs_var) = if spec.obs_norm && spec.arch() != PolicyArch::MimicDualStream {
-            let norm_dim = spec.proprio_dim();
-            (
-                Some(Tensor::zeros([norm_dim], (device, DType::F32))),
-                Some(Tensor::ones([norm_dim], (device, DType::F32))),
-            )
-        } else {
-            (None, None)
+        let (obs_mean, obs_var) = match norm_dim {
+            Some(dim) => (
+                Some(Tensor::zeros([dim], (device, DType::F32))),
+                Some(Tensor::ones([dim], (device, DType::F32))),
+            ),
+            None => (None, None),
         };
         Ok(Self {
             spec,
@@ -781,7 +792,7 @@ impl Actor {
             },
         };
         Self {
-            spec: self.spec,
+            spec: self.spec.clone(),
             core,
             obs_mean: self.obs_mean.clone(),
             obs_var: self.obs_var.clone(),
@@ -908,11 +919,12 @@ impl Actor {
         precision: DType,
     ) -> Tensor<2> {
         let static_dim = self.spec.static_goal_dim();
+        let goal_dim = goal.dims()[1];
         let latent = self.encode_frames(&goal.clone().slice_dim(1, 0..static_dim), precision);
         self.decode_frames(
             &latent,
             hist_frames,
-            &goal.clone().slice_dim(1, static_dim..self.spec.goal_dim),
+            &goal.clone().slice_dim(1, static_dim..goal_dim),
             precision,
         )
     }
@@ -924,11 +936,12 @@ impl Actor {
         precision: DType,
     ) -> Tensor<2> {
         let static_dim = self.spec.static_goal_dim();
+        let goal_dim = goal.dims()[1];
         let latent = self.encode(&goal.clone().slice_dim(1, 0..static_dim), precision);
         self.decode(
             &latent,
             history,
-            &goal.clone().slice_dim(1, static_dim..self.spec.goal_dim),
+            &goal.clone().slice_dim(1, static_dim..goal_dim),
             precision,
         )
     }
@@ -948,16 +961,19 @@ impl Actor {
     pub(crate) fn apply_recurrent(
         &self,
         obs: &Tensor<2>,
+        visual: Option<&Tensor<2>>,
         hidden: &Tensor<2>,
         precision: DType,
     ) -> (Tensor<2>, Tensor<2>) {
-        let (action, next_hidden, _) = self.apply_recurrent_with_visual(obs, hidden, precision);
+        let (action, next_hidden, _) =
+            self.apply_recurrent_with_visual(obs, visual, hidden, precision);
         (action, next_hidden)
     }
 
     pub(crate) fn apply_recurrent_with_visual(
         &self,
         obs: &Tensor<2>,
+        visual: Option<&Tensor<2>>,
         hidden: &Tensor<2>,
         precision: DType,
     ) -> (Tensor<2>, Tensor<2>, Option<Tensor<2>>) {
@@ -967,11 +983,9 @@ impl Actor {
                 gru,
                 head,
             } => {
-                let p = self.spec.proprio_dim();
-                let proprio = obs.clone().slice_dim(1, 0..p);
-                let depth = obs.clone().slice_dim(1, p..self.spec.history_dim);
-                let norm_proprio = cast_if_needed(self.normalize_proprio(&proprio), DType::F32);
-                let z = cnn.forward(&depth);
+                let depth = visual.expect("visual input required when depth CNN is enabled");
+                let norm_proprio = cast_if_needed(self.normalize_proprio(obs), DType::F32);
+                let z = cnn.forward(depth);
                 let gru_in = Tensor::cat(vec![norm_proprio, z.clone()], 1);
                 let h_next = gru.step(&gru_in, hidden, precision);
                 (head.apply(&h_next, precision), h_next, Some(z))
@@ -1012,7 +1026,11 @@ impl Actor {
         self.step_recurrent_encoded(&gru_in, hidden, precision)
     }
 
-    pub(crate) fn encode_recurrent_sequence(&self, obs_seq: &Tensor<3>) -> Tensor<3> {
+    pub(crate) fn encode_recurrent_sequence(
+        &self,
+        obs_seq: &Tensor<3>,
+        visual_seq: Option<&Tensor<3>>,
+    ) -> Tensor<3> {
         let [horizon, batch, obs_dim] = obs_seq.dims();
         let flat = obs_seq.clone().reshape([horizon * batch, obs_dim]);
         match &self.core {
@@ -1020,13 +1038,17 @@ impl Actor {
                 depth_cnn: Some(cnn),
                 ..
             } => {
-                let p = self.spec.proprio_dim();
-                let proprio = flat.clone().slice_dim(1, 0..p);
-                let depth = flat.slice_dim(1, p..obs_dim);
-                let norm_proprio = cast_if_needed(self.normalize_proprio(&proprio), DType::F32);
-                let z = cnn.forward(&depth);
-                let out_dim = p + self.spec.depth_latent_dim;
-                Tensor::cat(vec![norm_proprio, z], 1).reshape([horizon, batch, out_dim])
+                let vis = visual_seq.expect("visual sequence required when depth CNN is enabled");
+                let vis_dim = vis.dims()[2];
+                let flat_vis = vis.clone().reshape([horizon * batch, vis_dim]);
+                let norm_proprio = cast_if_needed(self.normalize_proprio(&flat), DType::F32);
+                let z = cnn.forward(&flat_vis);
+                let latent_dim = z.dims()[1];
+                Tensor::cat(vec![norm_proprio, z], 1).reshape([
+                    horizon,
+                    batch,
+                    obs_dim + latent_dim,
+                ])
             }
             ActorCore::Recurrent {
                 depth_cnn: None, ..
@@ -1063,13 +1085,13 @@ pub(crate) struct Critic {
 }
 
 impl Critic {
-    pub(crate) fn with_spec(spec: PolicySpec, key: Key, device: &Device) -> Result<Self> {
+    pub(crate) fn with_spec(spec: &PolicySpec, key: Key, device: &Device) -> Result<Self> {
         spec.validate()?;
-        let dims = spec.critic_mlp_dims();
+        let dims = spec.critic.mlp_dims();
         Ok(Self {
             net: Mlp::new("", &dims, 0., false, key, device)?,
-            mean: Tensor::zeros([spec.critic_dim], (device, DType::F32)),
-            var: Tensor::ones([spec.critic_dim], (device, DType::F32)),
+            mean: Tensor::zeros([spec.critic.obs_dim], (device, DType::F32)),
+            var: Tensor::ones([spec.critic.obs_dim], (device, DType::F32)),
         })
     }
 
@@ -1103,8 +1125,9 @@ impl Actor {
         key: Key,
         device: &Device,
     ) -> Result<Self> {
-        let enc = encoder_dims(spec);
-        let dec = decoder_dims(spec);
+        let enc = encoder_dims(&spec);
+        let dec = decoder_dims(&spec);
+        let joints = spec.joints;
         Ok(Self {
             spec,
             core: ActorCore::DualStream {
@@ -1118,7 +1141,7 @@ impl Actor {
                 )?,
                 decoder: Mlp::new(
                     "['dec']",
-                    &[dec[0], 8, 8, spec.joints],
+                    &[dec[0], 8, 8, joints],
                     0.,
                     true,
                     key.child(1),

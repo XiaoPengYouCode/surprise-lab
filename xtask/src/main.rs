@@ -29,16 +29,14 @@ fn usage(task: &str) -> Option<&'static str> {
         "evaluate" => {
             "Usage: cargo x evaluate --task ID --checkpoint FILE --output FILE [--data DIR] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
   [--mirror | --mirror-prob P]
-  [--recurrent-hidden N] [--depth-latent N] [--obs-norm | --no-obs-norm]
-  [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
+  [--obs-norm | --no-obs-norm] [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
 
 --data is optional/unused for zero-mocap tasks. --mirror evaluates 100% sagittal-mirrored clips."
         }
         "record" => {
             "Usage: cargo x record --task ID --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
   [--mirror | --mirror-prob P]
-  [--recurrent-hidden N] [--depth-latent N] [--obs-norm | --no-obs-norm]
-  [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
+  [--obs-norm | --no-obs-norm] [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
 
 --mirror records 100% sagittal-mirrored reference and actual trajectories."
         }
@@ -49,8 +47,7 @@ fn usage(task: &str) -> Option<&'static str> {
   [--until-update N]
   [--worlds N] [--horizon N] [--regression-rows N]
   [--mirror | --mirror-prob P]
-  [--recurrent-hidden N] [--depth-latent N] [--obs-norm | --no-obs-norm]
-  [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
+  [--obs-norm | --no-obs-norm] [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
 
 Defaults: robot, data directory, output root (logs/<experiment_name>), updates, and batch dims all come from the task's RunnerCfg; CLI flags override them.
 --mirror enables 50% on-the-fly sagittal-plane trajectory mirroring (1x MotionLibrary VRAM, robot-agnostic); --mirror-prob sets an explicit probability in [0, 1].
@@ -286,12 +283,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
                 }
                 robot.runner_overrides.mirror_prob = Some(p);
             }
-            ("train" | "evaluate" | "record", "--recurrent-hidden") => {
-                robot.runner_overrides.recurrent_hidden = Some(number(key, value)?);
-            }
-            ("train" | "evaluate" | "record", "--depth-latent") => {
-                robot.runner_overrides.depth_latent_dim = Some(number(key, value)?);
-            }
             ("train" | "evaluate" | "record", "--actor-hidden") => {
                 robot.runner_overrides.actor_hidden = Some(hidden_widths(key, value)?);
             }
@@ -371,14 +362,15 @@ impl Task<'_> {
                         .map(|d| format!(" | data={d}"))
                         .unwrap_or_default();
                     println!(
-                        "{}\n  robot: {} | updates={} worlds={} horizon={} reg_rows={} obs_norm={} | exp={exp_name}{data_suffix}\n  {}\n",
+                        "{}\n  robot: {} | arch={} updates={} worlds={} horizon={} reg_rows={} obs_norm={} | exp={exp_name}{data_suffix}\n  {}\n",
                         t.id,
                         t.default_robot,
+                        runner.arch.label(),
                         runner.updates,
                         runner.worlds,
                         runner.horizon,
                         runner.regression_rows,
-                        runner.obs_normalization,
+                        runner.arch.obs_norm(),
                         t.description,
                     );
                 }

@@ -8,14 +8,14 @@
 //! and periodic evaluation) are injected through [`TrainingHooks`].
 
 use crate::collector::{BpttRolloutCollector, RolloutBatch, init_hidden_opt};
-use crate::config::{Dimensions, action_groups_json, policy_arch_label};
+use crate::config::{Dimensions, action_groups_json};
 use crate::io::put_json;
 use crate::tracker::{
     CurriculumMetrics, TrackerConfig, TrackerMode, TrainingTracker, UpdateMetrics,
 };
 use crate::{
-    ActionKind, ActionLayout, Checkpoint, Error, Learner, LrScheduleCfg, PolicySpec, Result,
-    RobotMetadata, UPDATES, Update,
+    ActionKind, ActionLayout, ActorArch, Checkpoint, Error, Learner, LrScheduleCfg, PolicySpec,
+    Result, RobotMetadata, UPDATES, Update,
 };
 use burn::store::burn_pack::Tensor as PackTensor;
 use burn::tensor::Device;
@@ -410,14 +410,13 @@ impl OnPolicyRunner {
             });
         }
 
-        let policy_spec = cfg.policy_spec;
+        let policy_spec = &cfg.policy_spec;
         let action_layout = &cfg.action_layout;
-        let policy_arch = policy_arch_label(policy_spec.arch());
+        let policy_arch = policy_spec.actor.label();
         let num_actuators = cfg.num_actuators.unwrap_or(env.action_spec().dim);
         let policy_history_len = env
             .obs_spec()
-            .get("policy")
-            .or_else(|| env.obs_spec().get("history"))
+            .get(policy_spec.actor.primary_obs_group())
             .map_or(1, |g| g.history_len);
 
         let (mut learner, mut cumulative_seconds) = match &cfg.start_mode {
@@ -434,7 +433,7 @@ impl OnPolicyRunner {
                 (learner, secs)
             }
             StartMode::WarmStart(policy) => {
-                let mut learner = Learner::with_spec(cfg.seed, policy_spec, device)?;
+                let mut learner = Learner::with_spec(cfg.seed, policy_spec.clone(), device)?;
                 if let Some(meta) = &cfg.backend.robot_metadata {
                     learner.set_robot_metadata(meta.clone());
                 }
@@ -444,7 +443,7 @@ impl OnPolicyRunner {
                 (learner, 0.0)
             }
             StartMode::Fresh => {
-                let mut learner = Learner::with_spec(cfg.seed, policy_spec, device)?;
+                let mut learner = Learner::with_spec(cfg.seed, policy_spec.clone(), device)?;
                 if let Some(meta) = &cfg.backend.robot_metadata {
                     learner.set_robot_metadata(meta.clone());
                 }
@@ -472,26 +471,31 @@ impl OnPolicyRunner {
         fs::create_dir(&out)
             .map_err(|source| Error::file("creating training run", &out, source))?;
 
-        let depth_banner = if policy_spec.has_depth_cnn() {
-            format!(
-                ", depth_cnn: {}x{}->{}",
-                policy_spec.depth_shape[0],
-                policy_spec.depth_shape[1],
-                policy_spec.depth_latent_dim
-            )
-        } else {
-            String::new()
+        let depth_banner = match policy_spec.actor.visual() {
+            Some(vis) => format!(
+                ", visual({}): {}x{}->{}",
+                vis.obs_group, vis.shape[0], vis.shape[1], vis.latent_dim
+            ),
+            None => String::new(),
+        };
+        let obs_banner = match &policy_spec.actor {
+            ActorArch::FeedForward { obs_dim, .. } | ActorArch::Recurrent { obs_dim, .. } => {
+                format!("{obs_dim}/{}", policy_spec.critic.obs_dim)
+            }
+            ActorArch::DualStream {
+                history_dim,
+                goal_dim,
+                ..
+            } => format!("{history_dim}/{goal_dim}/{}", policy_spec.critic.obs_dim),
         };
         eprintln!(
-            "Training run: {} (task: {}, commands: {:?}, policy_arch: {}, obs_norm: {}, obs: {}/{}/{}, actions={}/{}{})",
+            "Training run: {} (task: {}, commands: {:?}, policy_arch: {}, obs_norm: {}, obs: {}, actions={}/{}{})",
             out.display(),
             cfg.task_id,
             cfg.commands,
             policy_arch,
-            policy_spec.obs_norm,
-            policy_spec.history_dim,
-            policy_spec.goal_dim,
-            policy_spec.critic_dim,
+            policy_spec.actor.obs_norm(),
+            obs_banner,
             policy_spec.joints,
             num_actuators,
             depth_banner,
@@ -546,21 +550,14 @@ impl OnPolicyRunner {
             "task_id": cfg.task_id,
             "commands": cfg.commands,
             "policy_arch": policy_arch,
-            "obs_normalization": policy_spec.obs_norm,
-            "actor_hidden": policy_spec.actor_hidden,
-            "critic_hidden": policy_spec.critic_hidden,
-            "recurrent_hidden": policy_spec.recurrent_hidden,
-            "depth_shape": policy_spec.depth_shape,
-            "depth_latent_dim": policy_spec.depth_latent_dim,
+            "policy_spec": policy_spec,
             "policy_history_len": policy_history_len,
             "robot_id": robot_id,
             "model_hash": model_hash,
             "layout_hash": layout_hash,
             "substeps": substeps,
             "joints": policy_spec.joints,
-            "history_dim": policy_spec.history_dim,
-            "goal_dim": policy_spec.goal_dim,
-            "critic_dim": policy_spec.critic_dim,
+            "critic_dim": policy_spec.critic.obs_dim,
             "nominal_z": cfg.nominal_z,
             "training_physics": cfg.backend.label,
             "learner": "Burn",
@@ -845,7 +842,8 @@ impl OnPolicyRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RunnerCfg;
+    use crate::OBS_DEPTH;
+    use crate::config::{ArchCfg, CriticCfg, RunnerCfg};
     use burn::tensor::{Bool, Tensor};
     use surprise_lab::Result as LabResult;
     use surprise_lab::envs::{
@@ -866,13 +864,11 @@ mod tests {
     impl ToyPointEnv {
         fn new(num_envs: usize, device: &Device) -> Self {
             let obs_spec = ObsGroupsSpec::new()
+                .with_group(ObsGroupSpec::vector("policy", 2))
                 .with_group(ObsGroupSpec::from_terms(
-                    "policy",
+                    OBS_DEPTH,
                     1,
-                    vec![
-                        ObsTermSpec::vector("pos", 2),
-                        ObsTermSpec::depth_image("depth", 4, 4),
-                    ],
+                    vec![ObsTermSpec::depth_image("depth", 4, 4)],
                 ))
                 .with_group(ObsGroupSpec::vector("critic", 2));
             Self {
@@ -886,9 +882,9 @@ mod tests {
 
         fn observe(&self) -> ObsBatch {
             let depth = Tensor::zeros([self.num_envs, 16], &self.device);
-            let policy = Tensor::cat(vec![self.state.clone(), depth], 1);
             BTreeMap::from([
-                ("policy".into(), policy),
+                ("policy".into(), self.state.clone()),
+                (OBS_DEPTH.into(), depth),
                 ("critic".into(), self.state.clone()),
             ])
         }
@@ -985,19 +981,19 @@ mod tests {
             chunk_rows: 4,
             updates: 1,
             lr_schedule: LrScheduleCfg::from_scratch(),
-            obs_normalization: true,
-            actor_hidden: Some([8, 0, 0]),
-            critic_hidden: Some([8, 0, 0]),
-            recurrent_hidden: Some(8),
-            depth_latent_dim: Some(4),
+            arch: ArchCfg::recurrent(8)
+                .with_hidden([8, 0, 0])
+                .with_obs_norm(true)
+                .with_visual(OBS_DEPTH, 4),
+            critic: CriticCfg::default().with_hidden([8, 0, 0]),
             experiment_name: Some("toy_custom_env".into()),
             default_data: None,
         };
         let policy_spec = runner_cfg.policy_spec_for_env(&env)?;
-        assert!(policy_spec.has_depth_cnn());
-        assert_eq!(policy_spec.depth_shape, [4, 4]);
-        assert_eq!(policy_spec.depth_latent_dim, 4);
-        assert_eq!(policy_spec.proprio_dim(), 2);
+        let vis = policy_spec.actor.visual().expect("visual spec");
+        assert_eq!(vis.obs_group, OBS_DEPTH);
+        assert_eq!(vis.shape, [4, 4]);
+        assert_eq!(vis.latent_dim, 4);
 
         let dir = tempfile::tempdir()?;
         let run_cfg = RunConfig::new(

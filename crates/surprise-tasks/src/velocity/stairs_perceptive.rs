@@ -27,8 +27,8 @@ use surprise_lab::sensors::{
     RayCasterTarget, RayPatternCfg, SensorManagerCfg,
 };
 use surprise_lab::terrains::TerrainCfg;
-use surprise_rl::LrScheduleCfg;
-use surprise_rl::config::RunnerCfg;
+use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
+use surprise_rl::{LrScheduleCfg, OBS_DEPTH};
 
 pub const TASK_ID: &str = "Surprise-Stairs-Perceptive-v0";
 
@@ -43,6 +43,8 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
         mdp::observations::last_action("last_action"),
         mdp::observations::velocity_command("velocity_command", None),
         mdp::observations::gait_phase("gait_phase", None, None),
+    ];
+    let depth_terms = vec![
         mdp::observations::ray_caster_camera_depth(
             "depth_front",
             false,
@@ -172,6 +174,12 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                     history_len: 1,
                     enable_corruption: true,
                     terms: policy_terms,
+                },
+                ObsGroupCfg {
+                    name: OBS_DEPTH.into(),
+                    history_len: 1,
+                    enable_corruption: true,
+                    terms: depth_terms,
                 },
                 ObsGroupCfg {
                     name: "critic".into(),
@@ -332,11 +340,10 @@ pub fn runner_cfg() -> RunnerCfg {
         chunk_rows: 16384,
         updates: 5000,
         lr_schedule: LrScheduleCfg::from_scratch_for(5000),
-        obs_normalization: true,
-        actor_hidden: None,
-        critic_hidden: None,
-        recurrent_hidden: Some(256),
-        depth_latent_dim: Some(64),
+        arch: ArchCfg::recurrent(256)
+            .with_obs_norm(true)
+            .with_visual(OBS_DEPTH, 64),
+        critic: CriticCfg::default(),
         experiment_name: Some("g1_stairs_perceptive".into()),
         default_data: None,
     }
@@ -345,7 +352,7 @@ pub fn runner_cfg() -> RunnerCfg {
 pub fn register() {
     let _ = registry::register(
         TASK_ID,
-        "Zero-mocap perceptive stairs locomotion (48x32 depth CNN + GRU actor, BoxTerrain stairs)",
+        "Zero-mocap perceptive stairs locomotion (48x64 depth CNN + GRU actor, BoxTerrain stairs)",
         "g1",
         runner_cfg(),
         || Ok(env_cfg().into_env_cfg()),

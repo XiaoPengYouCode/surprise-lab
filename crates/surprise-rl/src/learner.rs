@@ -6,7 +6,7 @@ use crate::network::{
 };
 use crate::optim::{Accumulator, LrScheduleCfg, Optimizer, ema};
 use crate::window::{ActionLayout, action_targets_grouped, indices};
-use crate::{Error, PolicyArch, PolicySpec, Result, RobotMetadata, td_lambda};
+use crate::{ActorArch, Error, PolicySpec, Result, RobotMetadata, td_lambda};
 
 const REGRESSION_ROWS: u32 = 8192;
 const ACTOR_STEPS: u32 = 8;
@@ -68,19 +68,24 @@ fn validate_window_dims(
 }
 
 impl WindowBatch {
-    fn shape(&self, spec: PolicySpec) -> Result<(usize, usize, u32)> {
-        if spec.arch() != PolicyArch::MimicDualStream {
+    fn shape(&self, spec: &PolicySpec) -> Result<(usize, usize, u32)> {
+        let ActorArch::DualStream {
+            history_dim,
+            goal_dim,
+            ..
+        } = &spec.actor
+        else {
             return Err(Error::UnsupportedArch {
-                expected: "MimicDualStream",
-                actual: format!("{:?}", spec.arch()),
+                expected: "DualStream",
+                actual: spec.actor.label().into(),
             });
-        }
+        };
         let compact_hist = FRAMES * spec.hist_channels();
         let hist_w = self.history.dims()[2];
         let expected_hist = if hist_w == compact_hist {
             compact_hist
         } else {
-            spec.history_dim
+            *history_dim
         };
         validate_window_dims(
             &self.reward,
@@ -89,15 +94,15 @@ impl WindowBatch {
             &self.next_value,
             &[
                 ("window history", &self.history, expected_hist),
-                ("window goal", &self.goal, spec.goal_dim),
+                ("window goal", &self.goal, *goal_dim),
                 ("window action", &self.action, spec.joints),
                 (
                     "window raw_loss_action_grad",
                     &self.raw_loss_action_grad,
                     spec.joints,
                 ),
-                ("window critic_pre", &self.critic_pre, spec.critic_dim),
-                ("window critic_post", &self.critic_post, spec.critic_dim),
+                ("window critic_pre", &self.critic_pre, spec.critic.obs_dim),
+                ("window critic_post", &self.critic_post, spec.critic.obs_dim),
             ],
         )
     }
@@ -134,28 +139,28 @@ pub struct FeedForwardBatch {
 }
 
 impl FeedForwardBatch {
-    fn shape(&self, spec: PolicySpec) -> Result<(usize, usize, u32)> {
-        if spec.arch() != PolicyArch::FeedForward {
+    fn shape(&self, spec: &PolicySpec) -> Result<(usize, usize, u32)> {
+        let ActorArch::FeedForward { obs_dim, .. } = &spec.actor else {
             return Err(Error::UnsupportedArch {
                 expected: "FeedForward",
-                actual: format!("{:?}", spec.arch()),
+                actual: spec.actor.label().into(),
             });
-        }
+        };
         validate_window_dims(
             &self.reward,
             &self.terminal,
             &self.done,
             &self.next_value,
             &[
-                ("window obs", &self.obs, spec.history_dim),
+                ("window obs", &self.obs, *obs_dim),
                 ("window action", &self.action, spec.joints),
                 (
                     "window raw_loss_action_grad",
                     &self.raw_loss_action_grad,
                     spec.joints,
                 ),
-                ("window critic_pre", &self.critic_pre, spec.critic_dim),
-                ("window critic_post", &self.critic_post, spec.critic_dim),
+                ("window critic_pre", &self.critic_pre, spec.critic.obs_dim),
+                ("window critic_post", &self.critic_post, spec.critic.obs_dim),
             ],
         )
     }
@@ -164,6 +169,8 @@ impl FeedForwardBatch {
 /// A time-major rollout consumed by one recurrent GRU learner update.
 pub struct RecurrentBatch {
     pub obs: Tensor<3>,
+    /// Optional independent visual stream `[H, N, height * width]` (stored in rollout precision).
+    pub visual: Option<Tensor<3>>,
     pub initial_hidden: Tensor<2>,
     pub action: Tensor<3>,
     pub raw_loss_action_grad: Tensor<3>,
@@ -176,34 +183,62 @@ pub struct RecurrentBatch {
 }
 
 impl RecurrentBatch {
-    fn shape(&self, spec: PolicySpec) -> Result<(usize, usize, u32)> {
-        if spec.arch() != PolicyArch::Recurrent {
+    fn shape(&self, spec: &PolicySpec) -> Result<(usize, usize, u32)> {
+        let ActorArch::Recurrent {
+            obs_dim,
+            recurrent_hidden,
+            visual,
+            ..
+        } = &spec.actor
+        else {
             return Err(Error::UnsupportedArch {
                 expected: "Recurrent",
-                actual: format!("{:?}", spec.arch()),
+                actual: spec.actor.label().into(),
             });
-        }
+        };
         let (h, n, rows) = validate_window_dims(
             &self.reward,
             &self.terminal,
             &self.done,
             &self.next_value,
             &[
-                ("window obs", &self.obs, spec.history_dim),
+                ("window obs", &self.obs, *obs_dim),
                 ("window action", &self.action, spec.joints),
                 (
                     "window raw_loss_action_grad",
                     &self.raw_loss_action_grad,
                     spec.joints,
                 ),
-                ("window critic_pre", &self.critic_pre, spec.critic_dim),
-                ("window critic_post", &self.critic_post, spec.critic_dim),
+                ("window critic_pre", &self.critic_pre, spec.critic.obs_dim),
+                ("window critic_post", &self.critic_post, spec.critic.obs_dim),
             ],
         )?;
-        if self.initial_hidden.dims() != [n, spec.recurrent_hidden] {
+        match (visual, &self.visual) {
+            (Some(vis_spec), Some(vis_t)) => {
+                if vis_t.dims() != [h, n, vis_spec.dim()] {
+                    return Err(Error::ShapeMismatch {
+                        context: "window visual",
+                        expected: format!("[{h}, {n}, {}]", vis_spec.dim()),
+                        actual: format!("{:?}", vis_t.dims()),
+                    });
+                }
+            }
+            (Some(_), None) => {
+                return Err(Error::Invalid(
+                    "missing visual tensor batch for visual recurrent policy".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(Error::Invalid(
+                    "unexpected visual tensor batch for non-visual recurrent policy".into(),
+                ));
+            }
+            (None, None) => {}
+        }
+        if self.initial_hidden.dims() != [n, *recurrent_hidden] {
             return Err(Error::ShapeMismatch {
                 context: "initial_hidden",
-                expected: format!("[{n}, {}]", spec.recurrent_hidden),
+                expected: format!("[{n}, {recurrent_hidden}]"),
                 actual: format!("{:?}", self.initial_hidden.dims()),
             });
         }
@@ -259,8 +294,8 @@ impl Learner {
         let device = device.clone().without_autodiff();
         let precision = rollout_precision(&device);
         let root = Key::seed(seed);
-        let actor = Actor::with_spec(spec, root.child(1), &device)?;
-        let critic = Critic::with_spec(spec, root.child(2), &device)?;
+        let actor = Actor::with_spec(spec.clone(), root.child(1), &device)?;
+        let critic = Critic::with_spec(&spec, root.child(2), &device)?;
         let ema = actor.clone();
         let actor_opt = Optimizer::new(actor.params(), true);
         let critic_opt = Optimizer::new(critic.net.params(), false);
@@ -333,8 +368,9 @@ impl Learner {
         &self.lr_schedule
     }
 
-    pub fn spec(&self) -> PolicySpec {
-        self.spec
+    #[must_use]
+    pub fn spec(&self) -> &PolicySpec {
+        &self.spec
     }
 
     /// Width of the static 10-frame reference portion of the actor goal.
@@ -367,105 +403,141 @@ impl Learner {
         self.env_steps
     }
 
-    fn check_obs_input_for(spec: PolicySpec, obs: &Tensor<2>) -> Result<()> {
-        if spec.arch() != PolicyArch::FeedForward {
+    fn check_obs_input_for(spec: &PolicySpec, obs: &Tensor<2>) -> Result<()> {
+        let ActorArch::FeedForward { obs_dim, .. } = &spec.actor else {
             return Err(Error::UnsupportedArch {
                 expected: "FeedForward",
-                actual: format!("{:?}", spec.arch()),
+                actual: spec.actor.label().into(),
             });
-        }
-        if obs.dims()[1] != spec.history_dim {
+        };
+        if obs.dims()[1] != *obs_dim {
             return Err(Error::ShapeMismatch {
                 context: "actor obs",
-                expected: format!("[B, {}]", spec.history_dim),
+                expected: format!("[B, {obs_dim}]"),
                 actual: format!("{:?}", obs.dims()),
             });
         }
         Ok(())
     }
 
-    /// Forward pass for a single-stream [`PolicyArch::FeedForward`] actor (training / BPTT).
+    /// Forward pass for a single-stream [`ActorArch::FeedForward`] actor (training / BPTT).
     pub fn act_obs(&self, obs: &Tensor<2>) -> Result<Tensor<2>> {
-        Self::check_obs_input_for(self.spec, obs)?;
+        Self::check_obs_input_for(&self.spec, obs)?;
         Ok(self.actor.apply_obs(obs, self.precision))
     }
 
-    /// Evaluation forward pass for a single-stream [`PolicyArch::FeedForward`] EMA actor.
+    /// Evaluation forward pass for a single-stream [`ActorArch::FeedForward`] EMA actor.
     pub fn eval_act_obs(&self, obs: &Tensor<2>) -> Result<Tensor<2>> {
-        Self::check_obs_input_for(self.spec, obs)?;
+        Self::check_obs_input_for(&self.spec, obs)?;
         Ok(self.ema.apply_obs(obs, DType::F32))
     }
 
     /// Returns whether EMA actor observation normalization is enabled on this learner.
     #[must_use]
     pub fn obs_normalization_enabled(&self) -> bool {
-        self.spec.obs_norm
+        self.spec.actor.obs_norm()
     }
 
     /// Allocates a zero-initialized GRU hidden state `[batch, recurrent_hidden]`.
     pub fn init_hidden(&self, batch: usize, device: &Device) -> Result<Tensor<2>> {
-        if self.spec.arch() != PolicyArch::Recurrent {
+        let ActorArch::Recurrent {
+            recurrent_hidden, ..
+        } = &self.spec.actor
+        else {
             return Err(Error::UnsupportedArch {
                 expected: "Recurrent",
-                actual: format!("{:?}", self.spec.arch()),
+                actual: self.spec.actor.label().into(),
             });
-        }
+        };
         Ok(Tensor::zeros(
-            [batch, self.spec.recurrent_hidden],
+            [batch, *recurrent_hidden],
             (device, DType::F32),
         ))
     }
 
     fn check_recurrent_inputs_for(
-        spec: PolicySpec,
+        spec: &PolicySpec,
         obs: &Tensor<2>,
+        visual: Option<&Tensor<2>>,
         hidden: &Tensor<2>,
-    ) -> Result<()> {
-        if spec.arch() != PolicyArch::Recurrent {
+    ) -> Result<usize> {
+        let ActorArch::Recurrent {
+            obs_dim,
+            recurrent_hidden,
+            visual: vis_spec,
+            ..
+        } = &spec.actor
+        else {
             return Err(Error::UnsupportedArch {
                 expected: "Recurrent",
-                actual: format!("{:?}", spec.arch()),
+                actual: spec.actor.label().into(),
             });
-        }
-        let [batch, obs_dim] = obs.dims();
-        if obs_dim != spec.history_dim {
+        };
+        let [batch, got_obs_dim] = obs.dims();
+        if got_obs_dim != *obs_dim {
             return Err(Error::ShapeMismatch {
                 context: "recurrent obs",
-                expected: format!("[{batch}, {}]", spec.history_dim),
+                expected: format!("[{batch}, {obs_dim}]"),
                 actual: format!("{:?}", obs.dims()),
             });
         }
-        if hidden.dims() != [batch, spec.recurrent_hidden] {
+        match (vis_spec, visual) {
+            (Some(vs), Some(vt)) => {
+                if vt.dims() != [batch, vs.dim()] {
+                    return Err(Error::ShapeMismatch {
+                        context: "recurrent visual",
+                        expected: format!("[{batch}, {}]", vs.dim()),
+                        actual: format!("{:?}", vt.dims()),
+                    });
+                }
+            }
+            (Some(_), None) => {
+                return Err(Error::Invalid(
+                    "missing visual input tensor for visual recurrent actor".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(Error::Invalid(
+                    "unexpected visual input tensor for non-visual recurrent actor".into(),
+                ));
+            }
+            (None, None) => {}
+        }
+        if hidden.dims() != [batch, *recurrent_hidden] {
             return Err(Error::ShapeMismatch {
                 context: "recurrent hidden",
-                expected: format!("[{batch}, {}]", spec.recurrent_hidden),
+                expected: format!("[{batch}, {recurrent_hidden}]"),
                 actual: format!("{:?}", hidden.dims()),
             });
         }
-        Ok(())
+        Ok(*recurrent_hidden)
     }
 
-    /// Training / BPTT forward pass for a [`PolicyArch::Recurrent`] actor returning `(action, next_hidden)`.
+    /// Training / BPTT forward pass for a [`ActorArch::Recurrent`] actor returning `(action, next_hidden)`.
     pub fn act_recurrent(
         &self,
         obs: &Tensor<2>,
+        visual: Option<&Tensor<2>>,
         hidden: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>)> {
-        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
-        Ok(self.actor.apply_recurrent(obs, hidden, self.precision))
+        Self::check_recurrent_inputs_for(&self.spec, obs, visual, hidden)?;
+        Ok(self
+            .actor
+            .apply_recurrent(obs, visual, hidden, self.precision))
     }
 
-    /// Training / BPTT forward pass for a [`PolicyArch::Recurrent`] actor returning action,
-    /// next hidden state, and detached visual encoder latent (when depth CNN is enabled).
+    /// Training / BPTT forward pass for a [`ActorArch::Recurrent`] actor returning action,
+    /// next hidden state, and detached visual encoder latent (when visual CNN is enabled).
     pub fn act_recurrent_with_visual_cache(
         &self,
         obs: &Tensor<2>,
+        visual: Option<&Tensor<2>>,
         hidden: &Tensor<2>,
     ) -> Result<RecurrentActorStep> {
-        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
+        Self::check_recurrent_inputs_for(&self.spec, obs, visual, hidden)?;
         let (action, next_hidden, visual_latent) =
             self.actor
-                .apply_recurrent_with_visual(obs, hidden, self.precision);
+                .apply_recurrent_with_visual(obs, visual, hidden, self.precision);
         Ok(RecurrentActorStep {
             action,
             next_hidden,
@@ -473,14 +545,15 @@ impl Learner {
         })
     }
 
-    /// Evaluation FP32 forward pass for a [`PolicyArch::Recurrent`] EMA actor returning `(action, next_hidden)`.
+    /// Evaluation FP32 forward pass for a [`ActorArch::Recurrent`] EMA actor returning `(action, next_hidden)`.
     pub fn eval_act_recurrent(
         &self,
         obs: &Tensor<2>,
+        visual: Option<&Tensor<2>>,
         hidden: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>)> {
-        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
-        Ok(self.ema.apply_recurrent(obs, hidden, DType::F32))
+        Self::check_recurrent_inputs_for(&self.spec, obs, visual, hidden)?;
+        Ok(self.ema.apply_recurrent(obs, visual, hidden, DType::F32))
     }
 
     /// Performs one Muon/Adam actor + TD(λ) critic update for a [`PolicyArch::Recurrent`] learner.
@@ -499,36 +572,41 @@ impl Learner {
     }
 
     fn check_actor_inputs_for(
-        spec: PolicySpec,
+        spec: &PolicySpec,
         history: &Tensor<2>,
         goal: &Tensor<2>,
-    ) -> Result<()> {
-        if spec.arch() != PolicyArch::MimicDualStream {
+    ) -> Result<(usize, usize)> {
+        let ActorArch::DualStream {
+            history_dim,
+            goal_dim,
+            ..
+        } = &spec.actor
+        else {
             return Err(Error::UnsupportedArch {
-                expected: "MimicDualStream",
-                actual: format!("{:?}", spec.arch()),
+                expected: "DualStream",
+                actual: spec.actor.label().into(),
             });
-        }
+        };
         let [rows, width] = history.dims();
-        if width != spec.history_dim {
+        if width != *history_dim {
             return Err(Error::ShapeMismatch {
                 context: "actor history",
-                expected: format!("[{rows}, {}]", spec.history_dim),
+                expected: format!("[{rows}, {history_dim}]"),
                 actual: format!("{:?}", history.dims()),
             });
         }
-        if goal.dims() != [rows, spec.goal_dim] {
+        if goal.dims() != [rows, *goal_dim] {
             return Err(Error::ShapeMismatch {
                 context: "actor goal",
-                expected: format!("[{rows}, {}]", spec.goal_dim),
+                expected: format!("[{rows}, {goal_dim}]"),
                 actual: format!("{:?}", goal.dims()),
             });
         }
-        Ok(())
+        Ok((*history_dim, *goal_dim))
     }
 
-    fn check_actor_inputs(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<()> {
-        Self::check_actor_inputs_for(self.spec, history, goal)
+    fn check_actor_inputs(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<(usize, usize)> {
+        Self::check_actor_inputs_for(&self.spec, history, goal)
     }
 
     /// Runs the live actor at rollout precision.
@@ -546,11 +624,11 @@ impl Learner {
         goal: &Tensor<2>,
         save_decoder_prods: bool,
     ) -> Result<CompactActorStep> {
-        self.check_actor_inputs(history, goal)?;
+        let (_, goal_dim) = self.check_actor_inputs(history, goal)?;
         let static_dim = self.spec.static_goal_dim();
         let history_frames = policy_frames(history, self.spec.hist_channels());
         let static_goal = goal.clone().slice_dim(1, 0..static_dim).without_autodiff();
-        let dynamic_goal = goal.clone().slice_dim(1, static_dim..self.spec.goal_dim);
+        let dynamic_goal = goal.clone().slice_dim(1, static_dim..goal_dim);
         let latent = self
             .actor
             .encode_frames(&static_goal, self.precision)
@@ -600,10 +678,10 @@ impl Learner {
 
     /// Estimates values for critic observations.
     pub fn value(&self, obs: &Tensor<2>) -> Result<Tensor<1>> {
-        if obs.dims()[1] != self.spec.critic_dim {
+        if obs.dims()[1] != self.spec.critic.obs_dim {
             return Err(Error::ShapeMismatch {
                 context: "critic obs",
-                expected: format!("[B, {}]", self.spec.critic_dim),
+                expected: format!("[B, {}]", self.spec.critic.obs_dim),
                 actual: format!("{:?}", obs.dims()),
             });
         }
@@ -617,10 +695,10 @@ impl Learner {
     /// row with non-finite inputs, predictions, cotangents, or gradients is zeroed out.
     pub fn value_vjp(&self, obs: &Tensor<2>, cotangent: &Tensor<1>) -> Result<Tensor<2>> {
         let batch = obs.dims()[0];
-        if obs.dims()[1] != self.spec.critic_dim {
+        if obs.dims()[1] != self.spec.critic.obs_dim {
             return Err(Error::ShapeMismatch {
                 context: "critic obs",
-                expected: format!("[{batch}, {}]", self.spec.critic_dim),
+                expected: format!("[{batch}, {}]", self.spec.critic.obs_dim),
                 actual: format!("{:?}", obs.dims()),
             });
         }
@@ -651,10 +729,10 @@ impl Learner {
 
     /// Encodes the static portion of an actor goal at rollout precision.
     pub fn encode(&self, static_goal: &Tensor<2>) -> Result<Tensor<2>> {
-        if self.spec.arch() != PolicyArch::MimicDualStream {
+        if !matches!(self.spec.actor, ActorArch::DualStream { .. }) {
             return Err(Error::UnsupportedArch {
-                expected: "MimicDualStream",
-                actual: format!("{:?}", self.spec.arch()),
+                expected: "DualStream",
+                actual: self.spec.actor.label().into(),
             });
         }
         let expected = self.spec.static_goal_dim();
@@ -675,17 +753,17 @@ impl Learner {
         history: &Tensor<2>,
         tail: &Tensor<2>,
     ) -> Result<Tensor<2>> {
-        if self.spec.arch() != PolicyArch::MimicDualStream {
+        let ActorArch::DualStream { history_dim, .. } = &self.spec.actor else {
             return Err(Error::UnsupportedArch {
-                expected: "MimicDualStream",
-                actual: format!("{:?}", self.spec.arch()),
+                expected: "DualStream",
+                actual: self.spec.actor.label().into(),
             });
-        }
+        };
         let [rows, width] = history.dims();
-        if width != self.spec.history_dim {
+        if width != *history_dim {
             return Err(Error::ShapeMismatch {
                 context: "decoder history",
-                expected: format!("[{rows}, {}]", self.spec.history_dim),
+                expected: format!("[{rows}, {history_dim}]"),
                 actual: format!("{:?}", history.dims()),
             });
         }
@@ -707,10 +785,10 @@ impl Learner {
     }
 
     /// Returns the action cotangent projected into the observation input for a
-    /// [`PolicyArch::FeedForward`] actor, zeroing rows with non-finite inputs, outputs, or
+    /// [`ActorArch::FeedForward`] actor, zeroing rows with non-finite inputs, outputs, or
     /// cotangents via double-where sanitization.
     pub fn actor_vjp_obs(&self, obs: &Tensor<2>, cotangent: &Tensor<2>) -> Result<Tensor<2>> {
-        Self::check_obs_input_for(self.spec, obs)?;
+        Self::check_obs_input_for(&self.spec, obs)?;
         if cotangent.dims() != [obs.dims()[0], self.spec.joints] {
             return Err(Error::ShapeMismatch {
                 context: "actor cotangent",
@@ -745,8 +823,8 @@ impl Learner {
     }
 
     /// Returns action and next-hidden cotangents projected into `(obs, hidden)` for a
-    /// [`PolicyArch::Recurrent`] actor, zeroing rows with non-finite inputs, outputs, or
-    /// cotangents via double-where sanitization.
+    /// [`ActorArch::Recurrent`] actor without visual encoder input, zeroing rows with non-finite
+    /// inputs, outputs, or cotangents via double-where sanitization.
     pub fn actor_vjp_recurrent(
         &self,
         obs: &Tensor<2>,
@@ -754,7 +832,7 @@ impl Learner {
         d_action: &Tensor<2>,
         d_next_hidden: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>)> {
-        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
+        let recurrent_hidden = Self::check_recurrent_inputs_for(&self.spec, obs, None, hidden)?;
         let batch = obs.dims()[0];
         if d_action.dims() != [batch, self.spec.joints] {
             return Err(Error::ShapeMismatch {
@@ -763,10 +841,10 @@ impl Learner {
                 actual: format!("{:?}", d_action.dims()),
             });
         }
-        if d_next_hidden.dims() != [batch, self.spec.recurrent_hidden] {
+        if d_next_hidden.dims() != [batch, recurrent_hidden] {
             return Err(Error::ShapeMismatch {
                 context: "d_next_hidden",
-                expected: format!("[{batch}, {}]", self.spec.recurrent_hidden),
+                expected: format!("[{batch}, {recurrent_hidden}]"),
                 actual: format!("{:?}", d_next_hidden.dims()),
             });
         }
@@ -776,7 +854,7 @@ impl Learner {
         let (dh_safe, bad_dh) = sanitize_2d(d_next_hidden.clone().without_autodiff());
         let x = obs_safe.autodiff().require_grad();
         let h = h_safe.autodiff().require_grad();
-        let (action, next_hidden) = self.act_recurrent(&x, &h)?;
+        let (action, next_hidden) = self.act_recurrent(&x, None, &h)?;
         let bad_act = action
             .clone()
             .inner()
@@ -823,8 +901,8 @@ impl Learner {
     }
 
     /// Returns action and next-hidden cotangents projected into `(obs, hidden)` for a
-    /// [`PolicyArch::Recurrent`] actor, reusing a cached detached `visual_latent` to skip CNN
-    /// backprop during BPTT (zeroing the trailing depth gradient slice).
+    /// [`ActorArch::Recurrent`] actor, reusing a cached detached `visual_latent` to skip CNN
+    /// backprop during BPTT.
     pub fn actor_vjp_recurrent_from_visual(
         &self,
         obs: &Tensor<2>,
@@ -833,15 +911,43 @@ impl Learner {
         d_action: &Tensor<2>,
         d_next_hidden: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>)> {
-        let Some(z) = visual_latent.filter(|_| self.spec.has_depth_cnn()) else {
+        let ActorArch::Recurrent {
+            obs_dim,
+            recurrent_hidden,
+            visual: vis_spec,
+            ..
+        } = &self.spec.actor
+        else {
+            return Err(Error::UnsupportedArch {
+                expected: "Recurrent",
+                actual: self.spec.actor.label().into(),
+            });
+        };
+        let Some(vis_spec) = vis_spec else {
             return self.actor_vjp_recurrent(obs, hidden, d_action, d_next_hidden);
         };
-        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
+        let z = visual_latent.ok_or_else(|| {
+            Error::Invalid("missing cached visual_latent for visual recurrent actor VJP".into())
+        })?;
         let batch = obs.dims()[0];
-        if z.dims() != [batch, self.spec.depth_latent_dim] {
+        if obs.dims()[1] != *obs_dim {
+            return Err(Error::ShapeMismatch {
+                context: "recurrent obs",
+                expected: format!("[{batch}, {obs_dim}]"),
+                actual: format!("{:?}", obs.dims()),
+            });
+        }
+        if hidden.dims() != [batch, *recurrent_hidden] {
+            return Err(Error::ShapeMismatch {
+                context: "recurrent hidden",
+                expected: format!("[{batch}, {recurrent_hidden}]"),
+                actual: format!("{:?}", hidden.dims()),
+            });
+        }
+        if z.dims() != [batch, vis_spec.latent_dim] {
             return Err(Error::ShapeMismatch {
                 context: "visual_latent",
-                expected: format!("[{batch}, {}]", self.spec.depth_latent_dim),
+                expected: format!("[{batch}, {}]", vis_spec.latent_dim),
                 actual: format!("{:?}", z.dims()),
             });
         }
@@ -852,10 +958,10 @@ impl Learner {
                 actual: format!("{:?}", d_action.dims()),
             });
         }
-        if d_next_hidden.dims() != [batch, self.spec.recurrent_hidden] {
+        if d_next_hidden.dims() != [batch, *recurrent_hidden] {
             return Err(Error::ShapeMismatch {
                 context: "d_next_hidden",
-                expected: format!("[{batch}, {}]", self.spec.recurrent_hidden),
+                expected: format!("[{batch}, {recurrent_hidden}]"),
                 actual: format!("{:?}", d_next_hidden.dims()),
             });
         }
@@ -864,8 +970,7 @@ impl Learner {
         let (h_safe, bad_h) = sanitize_2d(hidden.clone().without_autodiff());
         let (da_safe, bad_da) = sanitize_2d(d_action.clone().without_autodiff());
         let (dh_safe, bad_dh) = sanitize_2d(d_next_hidden.clone().without_autodiff());
-        let p = self.spec.proprio_dim();
-        let proprio = obs_safe.slice_dim(1, 0..p).autodiff().require_grad();
+        let proprio = obs_safe.autodiff().require_grad();
         let h_ad = h_safe.autodiff().require_grad();
         let z_ad = z_safe.autodiff();
         let (action, next_hidden) =
@@ -905,7 +1010,7 @@ impl Learner {
         let loss = (action.mask_fill(act_mask, 0.0) * da_safe.autodiff()).sum()
             + (next_hidden.mask_fill(nh_mask, 0.0) * dh_safe.autodiff()).sum();
         let mut grads = loss.backward();
-        let grad_proprio = sanitize_grad_2d(
+        let grad_obs = sanitize_grad_2d(
             proprio
                 .grad_remove(&mut grads)
                 .ok_or(Error::MissingGradient("actor proprio"))?,
@@ -916,12 +1021,6 @@ impl Learner {
                 .ok_or(Error::MissingGradient("actor hidden"))?,
             &bad_row,
         );
-        let device = grad_proprio.device();
-        let depth_zeros = Tensor::zeros(
-            [batch, self.spec.depth_dim()],
-            (&device, grad_proprio.dtype()),
-        );
-        let grad_obs = Tensor::cat(vec![grad_proprio, depth_zeros], 1);
         Ok((grad_obs, grad_h))
     }
 
@@ -967,10 +1066,10 @@ impl Learner {
         cotangent: &Tensor<2>,
         zeros_gap: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>)> {
-        if self.spec.arch() != PolicyArch::MimicDualStream {
+        if !matches!(self.spec.actor, ActorArch::DualStream { .. }) {
             return Err(Error::UnsupportedArch {
-                expected: "MimicDualStream",
-                actual: format!("{:?}", self.spec.arch()),
+                expected: "DualStream",
+                actual: self.spec.actor.label().into(),
             });
         }
         let batch = history_frames.dims()[0];
@@ -1116,18 +1215,11 @@ impl Learner {
     }
 
     fn update_obs_normalizer(&mut self, obs_f32: &Tensor<2>, chunk_rows: usize) {
-        if self.spec.obs_norm
+        if self.spec.actor.obs_norm()
             && let (Some(actor_mean), Some(actor_var)) =
                 (&mut self.actor.obs_mean, &mut self.actor.obs_var)
         {
-            let proprio;
-            let data = if self.spec.has_depth_cnn() {
-                proprio = obs_f32.clone().slice_dim(1, 0..self.spec.proprio_dim());
-                &proprio
-            } else {
-                obs_f32
-            };
-            let (mean, var) = compute_batch_mean_var(data, chunk_rows, actor_mean, actor_var);
+            let (mean, var) = compute_batch_mean_var(obs_f32, chunk_rows, actor_mean, actor_var);
             *actor_mean = ema(actor_mean, &mean, 0.99);
             *actor_var = ema(actor_var, &var, 0.99);
             self.ema.obs_mean = Some(actor_mean.clone());
@@ -1164,14 +1256,14 @@ impl Learner {
             critic_pre
                 .clone()
                 .without_autodiff()
-                .reshape([m, self.spec.critic_dim]),
+                .reshape([m, self.spec.critic.obs_dim]),
         );
         let valid_critic = pre_bad.bool_or(y_bad).bool_not().float();
         let pre_norm = self.critic.normalize(&pre_safe).cast(self.precision);
         let post = critic_post
             .clone()
             .without_autodiff()
-            .reshape([m, self.spec.critic_dim]);
+            .reshape([m, self.spec.critic.obs_dim]);
         let critic_key = self.key.child(2);
         let mini = m / CRITIC_MINIBATCHES;
         let mut losses = Vec::new();
@@ -1235,8 +1327,17 @@ impl Learner {
         chunk_rows: usize,
         regression_rows: u32,
     ) -> Result<Update> {
-        let spec = self.spec;
-        let (history, worlds, rows) = batch.shape(spec)?;
+        let (history, worlds, rows) = batch.shape(&self.spec)?;
+        let ActorArch::FeedForward {
+            obs_dim, obs_norm, ..
+        } = self.spec.actor
+        else {
+            return Err(Error::UnsupportedArch {
+                expected: "FeedForward",
+                actual: self.spec.actor.label().into(),
+            });
+        };
+        let joints = self.spec.joints;
         if regression_rows == 0 {
             return Err(Error::Invalid(
                 "optimizer chunk and regression rows must be positive".into(),
@@ -1251,16 +1352,12 @@ impl Learner {
         let device = batch.action.device().without_autodiff();
         let scale = action_scale.clone().without_autodiff();
         let (target, live) = action_targets_grouped(
-            &batch
-                .action
-                .clone()
-                .without_autodiff()
-                .reshape([m, spec.joints]),
+            &batch.action.clone().without_autodiff().reshape([m, joints]),
             &batch
                 .raw_loss_action_grad
                 .clone()
                 .without_autodiff()
-                .reshape([m, spec.joints]),
+                .reshape([m, joints]),
             &scale,
             self.iteration,
             &self.action_layout,
@@ -1271,11 +1368,11 @@ impl Learner {
             .obs
             .clone()
             .without_autodiff()
-            .reshape([m, spec.history_dim])
+            .reshape([m, obs_dim])
             .cast(DType::F32);
         let (obs_f32, bad_obs) = sanitize_2d(obs_raw.clone());
         let live = live.mask_fill(bad_obs, 0.0);
-        let obs = if self.spec.obs_norm {
+        let obs = if obs_norm {
             obs_f32.clone()
         } else {
             obs_f32.clone().cast(self.precision)
@@ -1339,8 +1436,22 @@ impl Learner {
         chunk_rows: usize,
         regression_rows: u32,
     ) -> Result<Update> {
-        let spec = self.spec;
-        let (history, worlds, rows) = batch.shape(spec)?;
+        let (history, worlds, rows) = batch.shape(&self.spec)?;
+        let ActorArch::Recurrent {
+            obs_dim,
+            recurrent_hidden,
+            obs_norm,
+            ref visual,
+            ..
+        } = self.spec.actor
+        else {
+            return Err(Error::UnsupportedArch {
+                expected: "Recurrent",
+                actual: self.spec.actor.label().into(),
+            });
+        };
+        let visual_dim = visual.as_ref().map(|v| v.dim());
+        let joints = self.spec.joints;
         if regression_rows == 0 {
             return Err(Error::Invalid(
                 "optimizer chunk and regression rows must be positive".into(),
@@ -1351,29 +1462,25 @@ impl Learner {
         let device = batch.action.device().without_autodiff();
         let scale = action_scale.clone().without_autodiff();
         let (target, live) = action_targets_grouped(
-            &batch
-                .action
-                .clone()
-                .without_autodiff()
-                .reshape([m, spec.joints]),
+            &batch.action.clone().without_autodiff().reshape([m, joints]),
             &batch
                 .raw_loss_action_grad
                 .clone()
                 .without_autodiff()
-                .reshape([m, spec.joints]),
+                .reshape([m, joints]),
             &scale,
             self.iteration,
             &self.action_layout,
             &self.lr_schedule,
         )?;
-        let target = target.reshape([history, worlds, spec.joints]);
+        let target = target.reshape([history, worlds, joints]);
         let live = live.reshape([history, worlds]);
         let reg_weight = self.regression_weight(&scale, &device);
         let obs_flat_raw = batch
             .obs
             .clone()
             .without_autodiff()
-            .reshape([m, spec.history_dim])
+            .reshape([m, obs_dim])
             .cast(DType::F32);
         let (obs_flat_safe, bad_obs) = sanitize_2d(obs_flat_raw.clone());
         let (initial_hidden, bad_init_h) = sanitize_2d(
@@ -1383,12 +1490,23 @@ impl Learner {
                 .without_autodiff()
                 .cast(DType::F32),
         );
-        let obs = obs_flat_safe
-            .clone()
-            .reshape([history, worlds, spec.history_dim]);
+        let obs = obs_flat_safe.clone().reshape([history, worlds, obs_dim]);
+        let visual_storage = batch.visual.as_ref().map(|v| v.clone().without_autodiff());
         let bad_obs_hw = bad_obs.reshape([history, worlds]);
         let bad_init_hw = bad_init_h.unsqueeze_dim::<2>(0).expand([history, worlds]);
-        let live = live.mask_fill(bad_obs_hw.bool_or(bad_init_hw), 0.0);
+        let mut bad_hw = bad_obs_hw.bool_or(bad_init_hw);
+        // Check non-finite visual pixels directly on storage precision (BF16) so we never
+        // materialize a full-window FP32 visual copy.
+        if let Some(vis) = &visual_storage {
+            let bad_vis = vis
+                .clone()
+                .is_finite()
+                .bool_not()
+                .any_dim(2)
+                .squeeze_dim::<2>(2);
+            bad_hw = bad_hw.bool_or(bad_vis);
+        }
+        let live = live.mask_fill(bad_hw, 0.0);
         let done = batch.done.clone().without_autodiff();
         let full_divisor = live.clone().sum().clamp_min(1.0);
         let mb_worlds = (regression_rows as usize / history.max(1)).clamp(1, worlds);
@@ -1399,57 +1517,73 @@ impl Learner {
         let reg_key = self.key.child(1).child(2);
         let mut cached_epoch: Option<(usize, Vec<u32>)> = None;
         let mut world_chunk = chunk_rows.max(1);
-        if spec.has_depth_cnn() {
-            let max_worlds =
-                (20_000_000usize / history.saturating_mul(spec.depth_dim()).max(1)).max(1);
+        if let Some(vdim) = visual_dim {
+            let max_worlds = (20_000_000usize / history.saturating_mul(vdim).max(1)).max(1);
             world_chunk = world_chunk.min(max_worlds);
         }
         let mut losses = Vec::new();
         for step in 0..ACTOR_STEPS {
-            let (obs_step, target_step, live_step, done_step, init_h_step, step_worlds, divisor) =
-                if use_minibatch {
-                    let step_idx = step as usize;
-                    let epoch = step_idx / batches_per_epoch;
-                    let slot = step_idx % batches_per_epoch;
-                    if cached_epoch.as_ref().is_none_or(|(e, _)| *e != epoch) {
-                        let epoch_u32 = u32::try_from(epoch)
-                            .map_err(|_| Error::Invalid("too many regression epochs".into()))?;
-                        cached_epoch =
-                            Some((epoch, reg_key.child(epoch_u32).permutation(worlds_u32)));
-                    }
-                    let perm = &cached_epoch.as_ref().unwrap().1;
-                    let start = slot * mb_worlds;
-                    let end = (start + mb_worlds).min(worlds);
-                    let mb_ids = indices(&perm[start..end], &device);
-                    let live_mb = live.clone().select(1, mb_ids.clone());
-                    let mb_divisor = live_mb.clone().sum().clamp_min(1.0);
-                    (
-                        obs.clone().select(1, mb_ids.clone()),
-                        target.clone().select(1, mb_ids.clone()),
-                        live_mb,
-                        done.clone().select(1, mb_ids.clone()),
-                        initial_hidden.clone().select(0, mb_ids),
-                        end - start,
-                        mb_divisor,
-                    )
-                } else {
-                    (
-                        obs.clone(),
-                        target.clone(),
-                        live.clone(),
-                        done.clone(),
-                        initial_hidden.clone(),
-                        worlds,
-                        full_divisor.clone(),
-                    )
-                };
+            let (
+                obs_step,
+                visual_step,
+                target_step,
+                live_step,
+                done_step,
+                init_h_step,
+                step_worlds,
+                divisor,
+            ) = if use_minibatch {
+                let step_idx = step as usize;
+                let epoch = step_idx / batches_per_epoch;
+                let slot = step_idx % batches_per_epoch;
+                if cached_epoch.as_ref().is_none_or(|(e, _)| *e != epoch) {
+                    let epoch_u32 = u32::try_from(epoch)
+                        .map_err(|_| Error::Invalid("too many regression epochs".into()))?;
+                    cached_epoch = Some((epoch, reg_key.child(epoch_u32).permutation(worlds_u32)));
+                }
+                let perm = &cached_epoch.as_ref().unwrap().1;
+                let start = slot * mb_worlds;
+                let end = (start + mb_worlds).min(worlds);
+                let mb_ids = indices(&perm[start..end], &device);
+                let live_mb = live.clone().select(1, mb_ids.clone());
+                let mb_divisor = live_mb.clone().sum().clamp_min(1.0);
+                (
+                    obs.clone().select(1, mb_ids.clone()),
+                    visual_storage
+                        .as_ref()
+                        .map(|v| v.clone().select(1, mb_ids.clone())),
+                    target.clone().select(1, mb_ids.clone()),
+                    live_mb,
+                    done.clone().select(1, mb_ids.clone()),
+                    initial_hidden.clone().select(0, mb_ids),
+                    end - start,
+                    mb_divisor,
+                )
+            } else {
+                (
+                    obs.clone(),
+                    visual_storage.clone(),
+                    target.clone(),
+                    live.clone(),
+                    done.clone(),
+                    initial_hidden.clone(),
+                    worlds,
+                    full_divisor.clone(),
+                )
+            };
             let model = self.actor.trainable(self.precision);
             let mut gradients = Accumulator::default();
             for w0 in (0..step_worlds).step_by(world_chunk) {
                 let w1 = (w0 + world_chunk).min(step_worlds);
                 let cw = w1 - w0;
                 let obs_chunk = obs_step.clone().slice_dim(1, w0..w1);
-                let gru_in_chunk = model.encode_recurrent_sequence(&obs_chunk);
+                let visual_chunk = visual_step.as_ref().map(|v| {
+                    let chunk = v.clone().slice_dim(1, w0..w1).cast(DType::F32);
+                    let bad = chunk.clone().is_finite().bool_not();
+                    chunk.mask_fill(bad, 0.0)
+                });
+                let gru_in_chunk =
+                    model.encode_recurrent_sequence(&obs_chunk, visual_chunk.as_ref());
                 let target_chunk = target_step.clone().slice_dim(1, w0..w1);
                 let live_chunk = live_step.clone().slice_dim(1, w0..w1);
                 let done_chunk = done_step.clone().slice_dim(1, w0..w1);
@@ -1461,7 +1595,7 @@ impl Learner {
                             .clone()
                             .slice_dim(0, (t - 1)..t)
                             .transpose()
-                            .expand([cw, spec.recurrent_hidden]);
+                            .expand([cw, recurrent_hidden]);
                         h = h.mask_fill(done_prev, 0.0);
                     }
                     let gru_in_t = gru_in_chunk
@@ -1503,7 +1637,7 @@ impl Learner {
         }
         let actor_loss = mean_loss_tensor(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
-        if self.spec.obs_norm {
+        if obs_norm {
             self.update_obs_normalizer(&obs_flat_raw, chunk_rows);
         }
         self.finish_critic_and_step(
@@ -1543,8 +1677,15 @@ impl Learner {
         chunk_rows: usize,
         regression_rows: u32,
     ) -> Result<Update> {
-        let spec = self.spec;
-        let (history, worlds, rows) = batch.shape(spec)?;
+        let (history, worlds, rows) = batch.shape(&self.spec)?;
+        let ActorArch::DualStream { goal_dim, .. } = self.spec.actor else {
+            return Err(Error::UnsupportedArch {
+                expected: "DualStream",
+                actual: self.spec.actor.label().into(),
+            });
+        };
+        let joints = self.spec.joints;
+        let hist_channels = self.spec.hist_channels();
         if regression_rows == 0 {
             return Err(Error::Invalid(
                 "optimizer chunk and regression rows must be positive".into(),
@@ -1559,23 +1700,19 @@ impl Learner {
         let device = batch.action.device().without_autodiff();
         let scale = action_scale.clone().without_autodiff();
         let (target, live) = action_targets_grouped(
-            &batch
-                .action
-                .clone()
-                .without_autodiff()
-                .reshape([m, spec.joints]),
+            &batch.action.clone().without_autodiff().reshape([m, joints]),
             &batch
                 .raw_loss_action_grad
                 .clone()
                 .without_autodiff()
-                .reshape([m, spec.joints]),
+                .reshape([m, joints]),
             &scale,
             self.iteration,
             &self.action_layout,
             &self.lr_schedule,
         )?;
         let reg_weight = self.regression_weight(&scale, &device);
-        let compact_hist = FRAMES * spec.hist_channels();
+        let compact_hist = FRAMES * hist_channels;
         let hist_w = batch.history.dims()[2];
         let history_raw = batch
             .history
@@ -1586,7 +1723,7 @@ impl Learner {
         let history_compact = if hist_w == compact_hist {
             history_raw
         } else {
-            policy_frames(&history_raw, spec.hist_channels())
+            policy_frames(&history_raw, hist_channels)
         };
         let (history, bad_hist) = sanitize_2d(history_compact);
         let (goal, bad_goal) = sanitize_2d(
@@ -1594,7 +1731,7 @@ impl Learner {
                 .goal
                 .clone()
                 .without_autodiff()
-                .reshape([m, spec.goal_dim])
+                .reshape([m, goal_dim])
                 .cast(self.precision),
         );
         let live = live.mask_fill(bad_hist.bool_or(bad_goal), 0.0);
@@ -1729,15 +1866,25 @@ mod tests {
     }
 
     fn exercise_update_for_spec(spec: PolicySpec, d: &Device) -> Result<()> {
+        let ActorArch::DualStream {
+            history_dim,
+            goal_dim,
+            ..
+        } = spec.actor
+        else {
+            unreachable!()
+        };
+        let critic_dim = spec.critic.obs_dim;
+        let joints = spec.joints;
         let root = Key::seed(1);
-        let actor = Actor::small_for_test_with_spec(spec, root.child(1), d)?;
+        let actor = Actor::small_for_test_with_spec(spec.clone(), root.child(1), d)?;
         let ema = actor.clone();
-        let critic = Critic::with_spec(spec, root.child(2), d)?;
+        let critic = Critic::with_spec(&spec, root.child(2), d)?;
         let actor_opt = Optimizer::new(actor.params(), true);
         let critic_opt = Optimizer::new(critic.net.params(), false);
         let mut learner = Learner {
-            spec,
-            action_layout: ActionLayout::uniform_position(spec.joints)?,
+            spec: spec.clone(),
+            action_layout: ActionLayout::uniform_position(joints)?,
             lr_schedule: LrScheduleCfg::from_scratch(),
             robot: None,
             actor,
@@ -1752,18 +1899,18 @@ mod tests {
             precision: DType::BF16,
         };
         let batch = WindowBatch {
-            history: Tensor::ones([2, 2, spec.history_dim], d) * 0.1,
-            goal: Tensor::ones([2, 2, spec.goal_dim], d) * 0.2,
-            action: Tensor::zeros([2, 2, spec.joints], d),
-            raw_loss_action_grad: Tensor::ones([2, 2, spec.joints], d),
-            critic_pre: Tensor::ones([2, 2, spec.critic_dim], d) * 0.1,
-            critic_post: Tensor::ones([2, 2, spec.critic_dim], d) * 0.2,
+            history: Tensor::ones([2, 2, history_dim], d) * 0.1,
+            goal: Tensor::ones([2, 2, goal_dim], d) * 0.2,
+            action: Tensor::zeros([2, 2, joints], d),
+            raw_loss_action_grad: Tensor::ones([2, 2, joints], d),
+            critic_pre: Tensor::ones([2, 2, critic_dim], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, critic_dim], d) * 0.2,
             reward: Tensor::ones([2, 2], d),
             terminal: Tensor::zeros([2, 2], d),
             done: Tensor::zeros([2, 2], d),
             next_value: Tensor::zeros([2, 2], d),
         };
-        let scale = Tensor::ones([spec.joints], d);
+        let scale = Tensor::ones([joints], d);
         let update = learner.update_with_regression_rows(&batch, &scale, 2, 4)?;
         assert!(update.actor_loss > 0. && update.actor_loss.is_finite());
         assert!(update.critic_loss > 0. && update.critic_loss.is_finite());
@@ -1774,14 +1921,14 @@ mod tests {
             CRITIC_EPOCHS * u32::try_from(CRITIC_MINIBATCHES).unwrap()
         );
         assert_eq!(learner.env_steps, 4);
-        let h = batch.history.reshape([4, spec.history_dim]);
-        let g = batch.goal.reshape([4, spec.goal_dim]);
-        let cotangent = Tensor::ones([4, spec.joints], d);
+        let h = batch.history.reshape([4, history_dim]);
+        let g = batch.goal.reshape([4, goal_dim]);
+        let cotangent = Tensor::ones([4, joints], d);
         let action = learner.act(&h, &g)?;
         let eval = learner.eval_act(&h, &g)?;
         let static_dim = spec.static_goal_dim();
         let latent = learner.encode(&g.clone().slice_dim(1, 0..static_dim))?;
-        let tail = g.clone().slice_dim(1, static_dim..spec.goal_dim);
+        let tail = g.clone().slice_dim(1, static_dim..goal_dim);
         let decoded = learner.decode(&latent, &h, &tail)?;
         assert!((action.clone() - decoded).abs().max().into_scalar::<f32>() < 1e-6);
         assert!(action.clone().abs().max().into_scalar::<f32>() > 0.);
@@ -1849,7 +1996,7 @@ mod tests {
             .with_actor_hidden([16, 8, 0])
             .with_critic_hidden([12, 6, 0])
             .with_obs_norm(true);
-        let mut learner = Learner::with_spec(21, spec, d)?;
+        let mut learner = Learner::with_spec(21, spec.clone(), d)?;
         assert!(learner.obs_normalization_enabled());
 
         // Observations with non-zero mean (10.0) and non-unit variance.
@@ -1924,7 +2071,7 @@ mod tests {
         // Full learner checkpoint round-trip.
         learner.save(&path)?;
         let restored = Learner::load(&path, d)?;
-        assert_eq!(restored.spec(), spec);
+        assert_eq!(restored.spec(), &spec);
         assert_eq!(restored.eval_act_obs(&probe)?.into_data(), out_normed);
 
         // Warm-start into different critic_dim + critic_hidden succeeds and preserves obs_norm stats.
@@ -1955,6 +2102,7 @@ mod tests {
                     ),
                     d,
                 ),
+                visual: None,
                 initial_hidden: Tensor::from_data(
                     TensorData::new(
                         (0..10).map(|i| (i as f32 * 0.29).cos() * 0.5).collect(),
@@ -2029,7 +2177,7 @@ mod tests {
             let eval_objective = |o: &[f32], h: &[f32]| -> Result<f32> {
                 let o_t = Tensor::from_data(TensorData::new(o.to_vec(), [2, 4]), d);
                 let h_t = Tensor::from_data(TensorData::new(h.to_vec(), [2, 5]), d);
-                let (a, hn) = learner.act_recurrent(&o_t, &h_t)?;
+                let (a, hn) = learner.act_recurrent(&o_t, None, &h_t)?;
                 let obj = (a * d_act.clone()).sum() + (hn * d_hid.clone()).sum();
                 Ok(obj.into_scalar())
             };
@@ -2086,9 +2234,9 @@ mod tests {
             .with_actor_hidden([12, 6, 0])
             .with_critic_hidden([16, 8, 0])
             .with_obs_norm(true);
-        assert_eq!(spec.arch(), PolicyArch::Recurrent);
+        assert!(matches!(spec.actor, ActorArch::Recurrent { .. }));
 
-        let mut base = Learner::with_spec(51, spec, d)?;
+        let mut base = Learner::with_spec(51, spec.clone(), d)?;
         // First do one step so head weights are non-zero.
         let warmup_batch = RecurrentBatch {
             obs: Tensor::from_data(
@@ -2098,6 +2246,7 @@ mod tests {
                 ),
                 d,
             ),
+            visual: None,
             initial_hidden: Tensor::from_data(
                 TensorData::new((0..10).map(|i| (i as f32 * 0.13).cos()).collect(), [2, 5]),
                 d,
@@ -2122,8 +2271,8 @@ mod tests {
         // Keep t=0 gradient zero for world 0 and set done[0, 0] = true; then varying
         // initial_hidden[0] and obs[0, 0] (with obs_norm=false so obs_norm doesn't see obs[0,0])
         // must yield identical actor_loss and actor weights!
-        let no_norm_spec = spec.with_obs_norm(false);
-        let mut l_a = Learner::with_spec(51, no_norm_spec, d)?;
+        let no_norm_spec = spec.clone().with_obs_norm(false);
+        let mut l_a = Learner::with_spec(51, no_norm_spec.clone(), d)?;
         l_a.update_recurrent(&warmup_batch, &scale, 1, 4)?;
         let mut l_b = l_a.clone();
 
@@ -2163,6 +2312,7 @@ mod tests {
 
         let batch_a = RecurrentBatch {
             obs: obs_a,
+            visual: None,
             initial_hidden: hid_a,
             action: Tensor::zeros([2, 2, 3], d),
             raw_loss_action_grad: Tensor::from_data(
@@ -2178,6 +2328,7 @@ mod tests {
         };
         let batch_b = RecurrentBatch {
             obs: obs_b,
+            visual: None,
             initial_hidden: hid_b,
             action: Tensor::zeros([2, 2, 3], d),
             raw_loss_action_grad: Tensor::from_data(
@@ -2208,11 +2359,11 @@ mod tests {
         // Save/load round-trip on the obs_norm=true recurrent learner preserves exact FP32 outputs.
         base.save(&path)?;
         let restored = Learner::load(&path, d)?;
-        assert_eq!(restored.spec(), spec);
+        assert_eq!(restored.spec(), &spec);
         let probe_x = Tensor::from_data([[0.3f32, -0.4, 0.5, -0.6, 0.7, -0.8]], d);
         let probe_h = base.init_hidden(1, d)?;
-        let (exp_a, exp_h) = base.eval_act_recurrent(&probe_x, &probe_h)?;
-        let (got_a, got_h) = restored.eval_act_recurrent(&probe_x, &probe_h)?;
+        let (exp_a, exp_h) = base.eval_act_recurrent(&probe_x, None, &probe_h)?;
+        let (got_a, got_h) = restored.eval_act_recurrent(&probe_x, None, &probe_h)?;
         assert_eq!(got_a.into_data(), exp_a.clone().into_data());
         assert_eq!(got_h.into_data(), exp_h.clone().into_data());
 
@@ -2223,7 +2374,7 @@ mod tests {
             .with_obs_norm(true);
         let mut rough = Learner::with_spec(88, rough_spec, d)?;
         rough.load_policy(&path)?;
-        let (warm_a, warm_h) = rough.eval_act_recurrent(&probe_x, &probe_h)?;
+        let (warm_a, warm_h) = rough.eval_act_recurrent(&probe_x, None, &probe_h)?;
         assert_eq!(warm_a.into_data(), exp_a.into_data());
         assert_eq!(warm_h.into_data(), exp_h.into_data());
         Ok(())
@@ -2354,15 +2505,25 @@ mod tests {
 
     fn check_latent_vjp_parity(d: &Device) -> Result<()> {
         let spec = PolicySpec::g1();
+        let ActorArch::DualStream {
+            history_dim,
+            goal_dim,
+            ..
+        } = spec.actor
+        else {
+            unreachable!()
+        };
+        let critic_dim = spec.critic.obs_dim;
+        let joints = spec.joints;
         let root = Key::seed(13);
-        let actor = Actor::small_for_test_with_spec(spec, root.child(1), d)?;
+        let actor = Actor::small_for_test_with_spec(spec.clone(), root.child(1), d)?;
         let ema = actor.clone();
-        let critic = Critic::with_spec(spec, root.child(2), d)?;
+        let critic = Critic::with_spec(&spec, root.child(2), d)?;
         let actor_opt = Optimizer::new(actor.params(), true);
         let critic_opt = Optimizer::new(critic.net.params(), false);
         let mut learner = Learner {
-            spec,
-            action_layout: ActionLayout::uniform_position(spec.joints)?,
+            spec: spec.clone(),
+            action_layout: ActionLayout::uniform_position(joints)?,
             lr_schedule: LrScheduleCfg::from_scratch(),
             robot: None,
             actor,
@@ -2377,39 +2538,39 @@ mod tests {
             precision: rollout_precision(d),
         };
         assert_eq!(learner.static_goal_dim(), spec.static_goal_dim());
-        assert_eq!(spec.goal_dim - learner.static_goal_dim(), TAIL);
+        assert_eq!(goal_dim - learner.static_goal_dim(), TAIL);
 
         // Run one update so decoder output weights are non-zero.
         let batch = WindowBatch {
-            history: Tensor::ones([2, 2, spec.history_dim], d) * 0.1,
-            goal: Tensor::ones([2, 2, spec.goal_dim], d) * 0.2,
-            action: Tensor::zeros([2, 2, spec.joints], d),
-            raw_loss_action_grad: Tensor::ones([2, 2, spec.joints], d),
-            critic_pre: Tensor::ones([2, 2, spec.critic_dim], d) * 0.1,
-            critic_post: Tensor::ones([2, 2, spec.critic_dim], d) * 0.2,
+            history: Tensor::ones([2, 2, history_dim], d) * 0.1,
+            goal: Tensor::ones([2, 2, goal_dim], d) * 0.2,
+            action: Tensor::zeros([2, 2, joints], d),
+            raw_loss_action_grad: Tensor::ones([2, 2, joints], d),
+            critic_pre: Tensor::ones([2, 2, critic_dim], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, critic_dim], d) * 0.2,
             reward: Tensor::ones([2, 2], d),
             terminal: Tensor::zeros([2, 2], d),
             done: Tensor::zeros([2, 2], d),
             next_value: Tensor::zeros([2, 2], d),
         };
-        let scale = Tensor::ones([spec.joints], d);
+        let scale = Tensor::ones([joints], d);
         learner.update_with_regression_rows(&batch, &scale, 2, 4)?;
 
         let n = 4;
-        let h_vals: Vec<f32> = (0..n * spec.history_dim)
+        let h_vals: Vec<f32> = (0..n * history_dim)
             .map(|i| (i as f32 * 0.031).sin() * 0.5)
             .collect();
-        let g_vals: Vec<f32> = (0..n * spec.goal_dim)
+        let g_vals: Vec<f32> = (0..n * goal_dim)
             .map(|i| (i as f32 * 0.019).cos() * 0.4)
             .collect();
-        let cot_vals: Vec<f32> = (0..n * spec.joints)
+        let cot_vals: Vec<f32> = (0..n * joints)
             .map(|i| (i as f32 * 0.17).sin() * 0.7)
             .collect();
-        let h = Tensor::from_data(TensorData::new(h_vals, [n, spec.history_dim]), d);
-        let g = Tensor::from_data(TensorData::new(g_vals, [n, spec.goal_dim]), d);
-        let cotangent = Tensor::from_data(TensorData::new(cot_vals, [n, spec.joints]), d);
+        let h = Tensor::from_data(TensorData::new(h_vals, [n, history_dim]), d);
+        let g = Tensor::from_data(TensorData::new(g_vals, [n, goal_dim]), d);
+        let cotangent = Tensor::from_data(TensorData::new(cot_vals, [n, joints]), d);
         let static_dim = learner.static_goal_dim();
-        let dyn_goal = g.clone().slice_dim(1, static_dim..spec.goal_dim);
+        let dyn_goal = g.clone().slice_dim(1, static_dim..goal_dim);
 
         let gap_zeros = learner.history_gap_zeros(n, d);
 
@@ -2417,7 +2578,7 @@ mod tests {
             learner.precision = precision;
             let expected_action = learner.act(&h, &g)?;
             let (expected_dh, expected_dg) = learner.actor_vjp(&h, &g, &cotangent)?;
-            let expected_ddyn = expected_dg.slice_dim(1, static_dim..spec.goal_dim);
+            let expected_ddyn = expected_dg.slice_dim(1, static_dim..goal_dim);
 
             let compact = learner.act_with_latent_compact_with_cache(&h, &g, false)?;
             assert!(!compact.latent.is_autodiff());
@@ -2431,8 +2592,8 @@ mod tests {
                 &cotangent,
                 &gap_zeros,
             )?;
-            assert_eq!(compact_dh.dims(), [n, spec.history_dim]);
-            assert_eq!(compact_ddyn.dims(), [n, spec.goal_dim - static_dim]);
+            assert_eq!(compact_dh.dims(), [n, history_dim]);
+            assert_eq!(compact_ddyn.dims(), [n, goal_dim - static_dim]);
             assert!(compact_dh.clone().abs().max().into_scalar::<f32>() > 1e-6);
             assert!(compact_ddyn.clone().abs().max().into_scalar::<f32>() > 1e-6);
             let c_act_err = (compact.action - expected_action.clone())

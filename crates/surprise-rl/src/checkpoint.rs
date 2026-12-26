@@ -11,6 +11,26 @@ use crate::optim::{Moment, Optimizer};
 use crate::{Error, Learner, PolicySpec, Result, RobotMetadata};
 
 const ROBOT_META_TENSOR: &str = "meta/robot_metadata";
+const POLICY_SPEC_TENSOR: &str = "meta/policy_spec";
+
+fn pack_policy_spec(spec: &PolicySpec) -> PackTensor {
+    let bytes = serde_json::to_vec(spec).expect("PolicySpec serialization is infallible");
+    let len = bytes.len();
+    bridge::from_data(
+        TensorData::new(bytes, [len]),
+        POLICY_SPEC_TENSOR.into(),
+        None,
+    )
+}
+
+fn unpack_policy_spec(files: &BTreeMap<String, PackTensor>) -> Result<PolicySpec> {
+    let tensor = entry(files, POLICY_SPEC_TENSOR)?;
+    let bytes = bridge::to_data(tensor)?.try_into_vec::<u8>()?;
+    let spec: PolicySpec = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Invalid(format!("invalid {POLICY_SPEC_TENSOR}: {e}")))?;
+    spec.validate()?;
+    Ok(spec)
+}
 
 fn pack_robot_metadata(meta: &RobotMetadata) -> PackTensor {
     let payload = format!(
@@ -127,65 +147,9 @@ impl Checkpoint {
             .map_err(|_| Error::Invalid(format!("invalid checkpoint scalar {name}")))
     }
 
-    /// Reads the recorded [`PolicySpec`], falling back to G1 dimensions for legacy checkpoints.
+    /// Reads the validated [`PolicySpec`] stored in this checkpoint.
     pub fn policy_spec(&self) -> Result<PolicySpec> {
-        let Some(joints) = self.optional_scalar::<u64>("policy.joints")? else {
-            return Ok(PolicySpec::g1());
-        };
-        let history_dim: u64 = self.scalar("policy.history_dim")?;
-        let goal_dim: u64 = self.scalar("policy.goal_dim")?;
-        let critic_dim: u64 = self.scalar("policy.critic_dim")?;
-        let read_usize_or = |name: &str, default: usize| -> Result<usize> {
-            match self.optional_scalar::<u64>(name)? {
-                Some(v) => {
-                    usize::try_from(v).map_err(|_| Error::Invalid(format!("{name} overflow")))
-                }
-                None => Ok(default),
-            }
-        };
-        let actor_hidden = [
-            read_usize_or("policy.actor_hidden_0", crate::DEFAULT_FF_ACTOR_HIDDEN[0])?,
-            read_usize_or("policy.actor_hidden_1", crate::DEFAULT_FF_ACTOR_HIDDEN[1])?,
-            read_usize_or("policy.actor_hidden_2", crate::DEFAULT_FF_ACTOR_HIDDEN[2])?,
-        ];
-        let critic_hidden = [
-            read_usize_or("policy.critic_hidden_0", crate::DEFAULT_CRITIC_HIDDEN[0])?,
-            read_usize_or("policy.critic_hidden_1", crate::DEFAULT_CRITIC_HIDDEN[1])?,
-            read_usize_or("policy.critic_hidden_2", crate::DEFAULT_CRITIC_HIDDEN[2])?,
-        ];
-        let recurrent_hidden = read_usize_or("policy.recurrent_hidden", 0)?;
-        let depth_shape = [
-            read_usize_or("policy.depth_height", 0)?,
-            read_usize_or("policy.depth_width", 0)?,
-        ];
-        let depth_latent_dim = read_usize_or("policy.depth_latent_dim", 0)?;
-        let obs_norm = match self.optional_scalar::<u64>("policy.obs_norm")? {
-            Some(0) | None => false,
-            Some(1) => true,
-            Some(other) => {
-                return Err(Error::Invalid(format!(
-                    "invalid policy.obs_norm scalar: {other}"
-                )));
-            }
-        };
-        let spec = PolicySpec {
-            history_dim: usize::try_from(history_dim)
-                .map_err(|_| Error::Invalid("policy.history_dim overflow".into()))?,
-            goal_dim: usize::try_from(goal_dim)
-                .map_err(|_| Error::Invalid("policy.goal_dim overflow".into()))?,
-            critic_dim: usize::try_from(critic_dim)
-                .map_err(|_| Error::Invalid("policy.critic_dim overflow".into()))?,
-            joints: usize::try_from(joints)
-                .map_err(|_| Error::Invalid("policy.joints overflow".into()))?,
-            actor_hidden,
-            critic_hidden,
-            recurrent_hidden,
-            obs_norm,
-            depth_shape,
-            depth_latent_dim,
-        };
-        spec.validate()?;
-        Ok(spec)
+        unpack_policy_spec(&self.tensors)
     }
 
     /// Reads optional robot/model/layout metadata recorded in this checkpoint.
@@ -253,22 +217,13 @@ fn restore_optimizer<'a>(
 impl Learner {
     /// Initializes both actors from the EMA in a training checkpoint.
     ///
-    /// Actor architecture dimensions (`history_dim`, `goal_dim`, `joints`, `actor_hidden`,
-    /// `recurrent_hidden`, `obs_norm`, `depth_shape`, `depth_latent_dim`) and `robot_id` must
-    /// match, while `critic_dim` and `critic_hidden` may differ (allowing flat-ground blind actors
-    /// to warm-start asymmetric rough-terrain critics).
+    /// Actor network parameter shapes and `robot_id` must match, while critic dimensions and
+    /// observation group bindings may differ (allowing flat-ground actors to warm-start
+    /// asymmetric rough-terrain critics).
     pub fn load_policy(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let checkpoint = Checkpoint::open(path)?;
         let ckpt_spec = checkpoint.policy_spec()?;
-        if ckpt_spec.history_dim != self.spec.history_dim
-            || ckpt_spec.goal_dim != self.spec.goal_dim
-            || ckpt_spec.joints != self.spec.joints
-            || ckpt_spec.actor_hidden != self.spec.actor_hidden
-            || ckpt_spec.recurrent_hidden != self.spec.recurrent_hidden
-            || ckpt_spec.obs_norm != self.spec.obs_norm
-            || ckpt_spec.depth_shape != self.spec.depth_shape
-            || ckpt_spec.depth_latent_dim != self.spec.depth_latent_dim
-        {
+        if !ckpt_spec.actor_weights_compatible(&self.spec) {
             return Err(Error::CheckpointMismatch {
                 field: "actor_spec",
                 expected: format!("{:?}", self.spec),
@@ -351,6 +306,7 @@ impl Learner {
             &self.critic_opt,
             self.critic.net.params(),
         );
+        tensors.push(pack_policy_spec(&self.spec));
         if let Some(meta) = &self.robot {
             tensors.push(pack_robot_metadata(meta));
         }
@@ -363,51 +319,6 @@ impl Learner {
             .with_scalar("iteration", self.iteration.into())
             .with_scalar("actor_opt.count", self.actor_opt.count.into())
             .with_scalar("critic_opt.count", self.critic_opt.count.into())
-            .with_scalar("policy.history_dim", (self.spec.history_dim as u64).into())
-            .with_scalar("policy.goal_dim", (self.spec.goal_dim as u64).into())
-            .with_scalar("policy.critic_dim", (self.spec.critic_dim as u64).into())
-            .with_scalar("policy.joints", (self.spec.joints as u64).into())
-            .with_scalar(
-                "policy.actor_hidden_0",
-                (self.spec.actor_hidden[0] as u64).into(),
-            )
-            .with_scalar(
-                "policy.actor_hidden_1",
-                (self.spec.actor_hidden[1] as u64).into(),
-            )
-            .with_scalar(
-                "policy.actor_hidden_2",
-                (self.spec.actor_hidden[2] as u64).into(),
-            )
-            .with_scalar(
-                "policy.critic_hidden_0",
-                (self.spec.critic_hidden[0] as u64).into(),
-            )
-            .with_scalar(
-                "policy.critic_hidden_1",
-                (self.spec.critic_hidden[1] as u64).into(),
-            )
-            .with_scalar(
-                "policy.critic_hidden_2",
-                (self.spec.critic_hidden[2] as u64).into(),
-            )
-            .with_scalar(
-                "policy.recurrent_hidden",
-                (self.spec.recurrent_hidden as u64).into(),
-            )
-            .with_scalar("policy.obs_norm", u64::from(self.spec.obs_norm).into())
-            .with_scalar(
-                "policy.depth_height",
-                (self.spec.depth_shape[0] as u64).into(),
-            )
-            .with_scalar(
-                "policy.depth_width",
-                (self.spec.depth_shape[1] as u64).into(),
-            )
-            .with_scalar(
-                "policy.depth_latent_dim",
-                (self.spec.depth_latent_dim as u64).into(),
-            )
     }
 
     pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
@@ -416,7 +327,7 @@ impl Learner {
 
     pub fn load_for_robot(
         path: impl AsRef<Path>,
-        expected_spec: PolicySpec,
+        expected_spec: &PolicySpec,
         expected_meta: Option<&RobotMetadata>,
         device: &Device,
     ) -> Result<Self> {
@@ -436,20 +347,11 @@ impl Learner {
         learner.robot = robot;
         learner.iteration = checkpoint.scalar("iteration")?;
         learner.env_steps = checkpoint.scalar("env_steps")?;
-        if let (Some(k0), Some(k1)) = (
-            checkpoint.optional_scalar::<u64>("rng.key_0")?,
-            checkpoint.optional_scalar::<u64>("rng.key_1")?,
-        ) {
-            let k0 = u32::try_from(k0)
-                .map_err(|_| Error::Invalid("invalid checkpoint scalar rng.key_0".into()))?;
-            let k1 = u32::try_from(k1)
-                .map_err(|_| Error::Invalid("invalid checkpoint scalar rng.key_1".into()))?;
-            learner.key = crate::random::Key::from_words([k0, k1]);
-        } else {
-            for _ in 0..learner.iteration {
-                learner.key = learner.key.child(0);
-            }
-        }
+        let k0 = u32::try_from(checkpoint.scalar::<u64>("rng.key_0")?)
+            .map_err(|_| Error::Invalid("invalid checkpoint scalar rng.key_0".into()))?;
+        let k1 = u32::try_from(checkpoint.scalar::<u64>("rng.key_1")?)
+            .map_err(|_| Error::Invalid("invalid checkpoint scalar rng.key_1".into()))?;
+        learner.key = crate::random::Key::from_words([k0, k1]);
         learner.actor_opt.count = checkpoint.scalar("actor_opt.count")?;
         learner.critic_opt.count = checkpoint.scalar("critic_opt.count")?;
         for (prefix, param) in learner
@@ -488,12 +390,12 @@ impl Learner {
 
     pub fn from_checkpoint_for_robot(
         checkpoint: &Checkpoint,
-        expected_spec: PolicySpec,
+        expected_spec: &PolicySpec,
         expected_meta: Option<&RobotMetadata>,
         device: &Device,
     ) -> Result<Self> {
         let actual_spec = checkpoint.policy_spec()?;
-        if actual_spec != expected_spec {
+        if !actual_spec.weights_compatible(expected_spec) {
             return Err(Error::CheckpointMismatch {
                 field: "policy_spec",
                 expected: format!("{expected_spec:?}"),
@@ -511,6 +413,9 @@ impl Learner {
             });
         }
         let mut learner = Self::from_checkpoint(checkpoint, device)?;
+        learner.spec = expected_spec.clone();
+        learner.actor.spec = expected_spec.clone();
+        learner.ema.spec = expected_spec.clone();
         if let Some(expected) = expected_meta {
             learner.robot = Some(expected.clone());
         }
@@ -598,11 +503,12 @@ mod tests {
             layout_hash: "fedcba9876543210fedcba9876543210".into(),
             substeps: 4,
         };
-        let learner = Learner::with_spec(11, spec, device)?.with_robot_metadata(meta.clone());
+        let learner =
+            Learner::with_spec(11, spec.clone(), device)?.with_robot_metadata(meta.clone());
         learner.save(&path)?;
 
-        let restored = Learner::load_for_robot(&path, spec, Some(&meta), device)?;
-        assert_eq!(restored.spec(), spec);
+        let restored = Learner::load_for_robot(&path, &spec, Some(&meta), device)?;
+        assert_eq!(restored.spec(), &spec);
         assert_eq!(restored.robot_metadata(), Some(&meta));
 
         // Mismatched layout_hash must be rejected.
@@ -610,38 +516,30 @@ mod tests {
             layout_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             ..meta.clone()
         };
-        assert!(Learner::load_for_robot(&path, spec, Some(&bad_meta), device).is_err());
+        assert!(Learner::load_for_robot(&path, &spec, Some(&bad_meta), device).is_err());
 
         // Mismatched policy spec (e.g. G1 29-DoF) must be rejected.
-        assert!(Learner::load_for_robot(&path, PolicySpec::g1(), None, device).is_err());
+        assert!(Learner::load_for_robot(&path, &PolicySpec::g1(), None, device).is_err());
         Ok(())
     }
 
     #[test]
-    fn legacy_policy_spec_defaults_and_load_policy_validation() -> Result<()> {
+    fn checkpoint_spec_round_trip_and_load_policy_validation() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let device = &Device::flex();
 
-        // Synthetic checkpoint omitting new optional policy.* scalars.
-        let legacy = Checkpoint::new(Vec::new())
-            .with_scalar("policy.history_dim", 36u64.into())
-            .with_scalar("policy.goal_dim", 0u64.into())
-            .with_scalar("policy.critic_dim", 48u64.into())
-            .with_scalar("policy.joints", 7u64.into());
-        assert_eq!(legacy.policy_spec()?, PolicySpec::feed_forward(36, 48, 7));
-
-        // Custom actor_hidden / critic_hidden round-trip.
         let path = dir.path().join("custom_hidden.bpk");
         let spec = PolicySpec::feed_forward(12, 16, 4)
             .with_actor_hidden([64, 32, 0])
             .with_critic_hidden([48, 24, 12])
             .with_obs_norm(true);
-        Learner::with_spec(5, spec, device)?.save(&path)?;
+        Learner::with_spec(5, spec.clone(), device)?.save(&path)?;
         let loaded = Learner::load(&path, device)?;
-        assert_eq!(loaded.spec(), spec);
+        assert_eq!(loaded.spec(), &spec);
 
         // load_policy rejects mismatched actor_hidden, recurrent_hidden, or obs_norm.
-        let mut wrong_hidden = Learner::with_spec(6, spec.with_actor_hidden([64, 16, 0]), device)?;
+        let mut wrong_hidden =
+            Learner::with_spec(6, spec.clone().with_actor_hidden([64, 16, 0]), device)?;
         assert!(wrong_hidden.load_policy(&path).is_err());
         let mut wrong_norm = Learner::with_spec(6, spec.with_obs_norm(false), device)?;
         assert!(wrong_norm.load_policy(&path).is_err());

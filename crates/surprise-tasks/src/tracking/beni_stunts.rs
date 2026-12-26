@@ -14,7 +14,7 @@ use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::LrScheduleCfg;
-use surprise_rl::config::RunnerCfg;
+use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
 
 pub const TASK_ID: &str = "Surprise-Mimic-Beni-Stunts-v0";
 
@@ -88,11 +88,8 @@ pub fn runner_cfg() -> RunnerCfg {
         chunk_rows: 16384,
         updates: 3000,
         lr_schedule: LrScheduleCfg::from_scratch(),
-        obs_normalization: false,
-        actor_hidden: None,
-        critic_hidden: None,
-        recurrent_hidden: None,
-        depth_latent_dim: None,
+        arch: ArchCfg::dual_stream(),
+        critic: CriticCfg::default(),
         experiment_name: Some("beni_stunts".into()),
         default_data: None,
     }

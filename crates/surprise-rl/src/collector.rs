@@ -2,7 +2,7 @@
 //! episode evaluator built directly on [`VecEnv`] and [`DiffVecEnv`].
 
 use crate::{
-    Error, FeedForwardBatch, Learner, PolicyArch, RecurrentBatch, Result, WindowBatch,
+    ActorArch, Error, FeedForwardBatch, Learner, RecurrentBatch, Result, WindowBatch,
     clip_cotangents_grouped,
 };
 use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData};
@@ -22,13 +22,13 @@ fn sanitize(t: Tensor<1>) -> Tensor<1> {
     t.mask_fill(invalid, 0.0)
 }
 
-/// Initializes the optional recurrent hidden state (`Some` only for [`PolicyArch::Recurrent`]).
+/// Initializes the optional recurrent hidden state (`Some` only for [`ActorArch::Recurrent`]).
 pub fn init_hidden_opt(
     learner: &Learner,
     batch: usize,
     device: &Device,
 ) -> Result<Option<Tensor<2>>> {
-    if learner.spec().arch() == PolicyArch::Recurrent {
+    if matches!(learner.spec().actor, ActorArch::Recurrent { .. }) {
         Ok(Some(learner.init_hidden(batch, device)?))
     } else {
         Ok(None)
@@ -44,25 +44,40 @@ pub fn mask_done_hidden(hidden: Option<Tensor<2>>, done: &Tensor<1, Bool>) -> Op
     })
 }
 
-/// Evaluates one deterministic policy action step across any supported [`PolicyArch`].
+/// Evaluates one deterministic policy action step across any supported [`ActorArch`],
+/// reading tensors from the exact observation groups declared in `learner.spec()`.
 pub fn eval_act_step(
     learner: &Learner,
     obs: &ObsBatch,
     hidden: &mut Option<Tensor<2>>,
 ) -> Result<Tensor<2>> {
-    match learner.spec().arch() {
-        PolicyArch::FeedForward => learner.eval_act_obs(required_obs(obs, "policy")?),
-        PolicyArch::Recurrent => {
+    match &learner.spec().actor {
+        ActorArch::FeedForward { obs_group, .. } => {
+            learner.eval_act_obs(required_obs(obs, obs_group)?)
+        }
+        ActorArch::Recurrent {
+            obs_group, visual, ..
+        } => {
             let h = hidden
                 .as_ref()
                 .ok_or_else(|| Error::Invalid("missing recurrent hidden state".into()))?;
-            let (action, next_h) = learner.eval_act_recurrent(required_obs(obs, "policy")?, h)?;
+            let vis = visual
+                .as_ref()
+                .map(|v| required_obs(obs, &v.obs_group))
+                .transpose()?;
+            let (action, next_h) =
+                learner.eval_act_recurrent(required_obs(obs, obs_group)?, vis, h)?;
             *hidden = Some(next_h);
             Ok(action)
         }
-        PolicyArch::MimicDualStream => {
-            learner.eval_act(required_obs(obs, "history")?, required_obs(obs, "goal")?)
-        }
+        ActorArch::DualStream {
+            history_group,
+            goal_group,
+            ..
+        } => learner.eval_act(
+            required_obs(obs, history_group)?,
+            required_obs(obs, goal_group)?,
+        ),
     }
 }
 
@@ -454,19 +469,16 @@ impl BpttRolloutCollector {
                 "DiffVecEnv must have at least 1 environment".into(),
             ));
         }
-        let arch = learner.spec().arch();
-        let d = match arch {
-            PolicyArch::MimicDualStream => required_obs(obs, "history")?.device(),
-            PolicyArch::FeedForward | PolicyArch::Recurrent => {
-                required_obs(obs, "policy")?.device()
-            }
-        };
+        let spec = learner.spec();
+        let critic_group = spec.critic.obs_group.as_str();
+        let d = required_obs(obs, spec.actor.primary_obs_group())?.device();
         let storage = if d.supports_dtype(FloatDType::BF16) {
             FloatDType::BF16
         } else {
             FloatDType::F32
         };
-        let is_dual_stream = arch == PolicyArch::MimicDualStream;
+        let is_dual_stream = matches!(spec.actor, ActorArch::DualStream { .. });
+        let has_visual = spec.actor.visual().is_some();
         let static_dim = if is_dual_stream {
             learner.static_goal_dim()
         } else {
@@ -478,6 +490,7 @@ impl BpttRolloutCollector {
         let mut returns = discount.zeros_like();
         let mut steps = Vec::with_capacity(horizon);
         let mut policy_obs_seq = Vec::with_capacity(if is_dual_stream { 0 } else { horizon });
+        let mut visual_obs_seq = Vec::with_capacity(if has_visual { horizon } else { 0 });
         let mut history_seq = Vec::with_capacity(if is_dual_stream { horizon } else { 0 });
         let mut goal_seq = Vec::with_capacity(if is_dual_stream { horizon } else { 0 });
         let mut actions = Vec::with_capacity(horizon);
@@ -493,13 +506,17 @@ impl BpttRolloutCollector {
         for t in 0..horizon {
             crate::signal::check_interrupted()?;
             let key = window_key.child(u32::try_from(t)?);
-            let critic_obs = required_obs(obs, "critic")?.clone();
+            let critic_obs = required_obs(obs, critic_group)?.clone();
             let prev_hidden = hidden.clone();
 
-            let (action, next_hidden, actor_obs) = match arch {
-                PolicyArch::MimicDualStream => {
-                    let history = required_obs(obs, "history")?;
-                    let goal = required_obs(obs, "goal")?;
+            let (action, next_hidden, actor_obs) = match &spec.actor {
+                ActorArch::DualStream {
+                    history_group,
+                    goal_group,
+                    ..
+                } => {
+                    let history = required_obs(obs, history_group)?;
+                    let goal = required_obs(obs, goal_group)?;
                     let step_out =
                         learner.act_with_latent_compact_with_cache(history, goal, t > 0)?;
                     history_seq.push(step_out.history_frames.clone().cast(storage));
@@ -515,13 +532,23 @@ impl BpttRolloutCollector {
                         })),
                     )
                 }
-                PolicyArch::Recurrent => {
-                    let policy_obs = required_obs(obs, "policy")?.clone();
+                ActorArch::Recurrent {
+                    obs_group, visual, ..
+                } => {
+                    let policy_obs = required_obs(obs, obs_group)?.clone();
+                    let vis_obs = visual
+                        .as_ref()
+                        .map(|v| required_obs(obs, &v.obs_group))
+                        .transpose()?;
                     let h = hidden
                         .as_ref()
                         .ok_or_else(|| Error::Invalid("missing recurrent hidden state".into()))?;
-                    let step_out = learner.act_recurrent_with_visual_cache(&policy_obs, h)?;
+                    let step_out =
+                        learner.act_recurrent_with_visual_cache(&policy_obs, vis_obs, h)?;
                     policy_obs_seq.push(policy_obs.clone().cast(storage));
+                    if let Some(vis) = vis_obs {
+                        visual_obs_seq.push(vis.clone().cast(storage));
+                    }
                     (
                         step_out.action.inner(),
                         Some(step_out.next_hidden.inner()),
@@ -531,8 +558,8 @@ impl BpttRolloutCollector {
                         })),
                     )
                 }
-                PolicyArch::FeedForward => {
-                    let policy_obs = required_obs(obs, "policy")?.clone();
+                ActorArch::FeedForward { obs_group, .. } => {
+                    let policy_obs = required_obs(obs, obs_group)?.clone();
                     let action = learner.act_obs(&policy_obs)?.inner();
                     policy_obs_seq.push(policy_obs.clone().cast(storage));
                     (action, None, StepActorObs::Single(Box::new(policy_obs)))
@@ -548,8 +575,8 @@ impl BpttRolloutCollector {
 
             let post_critic = out
                 .pre_reset_obs
-                .get("critic")
-                .or_else(|| out.obs.get("critic"))
+                .get(critic_group)
+                .or_else(|| out.obs.get(critic_group))
                 .ok_or_else(|| Error::Invalid("missing post-step critic observation".into()))?
                 .clone();
             let value = sanitize(learner.value(&post_critic)?.inner());
@@ -631,7 +658,7 @@ impl BpttRolloutCollector {
                 };
                 let w_val = (step.discount.clone() * (inv_n * GAMMA)).mask_fill(skip, 0.0);
                 let d_critic = learner.value_vjp(&step.critic_post, &w_val)?;
-                d_obs.insert("critic".into(), d_critic);
+                d_obs.insert(critic_group.to_owned(), d_critic);
             }
             let d_reward = step.discount * inv_n;
             let (ga, state_grad) =
@@ -640,8 +667,15 @@ impl BpttRolloutCollector {
 
             if t > 0 {
                 let clipped_ga = clip_cotangents_grouped(&ga, learner.action_layout())?;
-                match (arch, &step.actor_obs) {
-                    (PolicyArch::MimicDualStream, StepActorObs::DualStream(dual)) => {
+                match (&spec.actor, &step.actor_obs) {
+                    (
+                        ActorArch::DualStream {
+                            history_group,
+                            goal_group,
+                            ..
+                        },
+                        StepActorObs::DualStream(dual),
+                    ) => {
                         let gap_zeros = hist_gap_zeros.as_ref().ok_or_else(|| {
                             Error::Invalid(
                                 "missing history gap zero buffer in BPTT backward".into(),
@@ -661,11 +695,13 @@ impl BpttRolloutCollector {
                             )
                         })?;
                         let d_goal = Tensor::cat(vec![d_static.clone(), d_dyn_goal], 1);
-                        let feedback =
-                            BTreeMap::from([("history".into(), d_hist), ("goal".into(), d_goal)]);
+                        let feedback = BTreeMap::from([
+                            (history_group.clone(), d_hist),
+                            (goal_group.clone(), d_goal),
+                        ]);
                         carry = Some(env.obs_vjp(&step.tape, &feedback, state_grad)?);
                     }
-                    (PolicyArch::Recurrent, StepActorObs::Recurrent(rec)) => {
+                    (ActorArch::Recurrent { obs_group, .. }, StepActorObs::Recurrent(rec)) => {
                         let h_in = step.hidden.as_ref().ok_or_else(|| {
                             Error::Invalid("missing recurrent hidden state in backward".into())
                         })?;
@@ -685,13 +721,16 @@ impl BpttRolloutCollector {
                                 &clipped_ga,
                                 &d_next_h,
                             )?;
-                        let feedback = BTreeMap::from([("policy".into(), d_policy_obs)]);
+                        let feedback = BTreeMap::from([(obs_group.clone(), d_policy_obs)]);
                         carry = Some(env.obs_vjp(&step.tape, &feedback, state_grad)?);
                         d_hidden = Some(prev_d_hidden);
                     }
-                    (PolicyArch::FeedForward, StepActorObs::Single(policy_obs)) => {
+                    (
+                        ActorArch::FeedForward { obs_group, .. },
+                        StepActorObs::Single(policy_obs),
+                    ) => {
                         let d_policy_obs = learner.actor_vjp_obs(policy_obs, &clipped_ga)?;
-                        let feedback = BTreeMap::from([("policy".into(), d_policy_obs)]);
+                        let feedback = BTreeMap::from([(obs_group.clone(), d_policy_obs)]);
                         carry = Some(env.obs_vjp(&step.tape, &feedback, state_grad)?);
                     }
                     _ => {
@@ -714,8 +753,8 @@ impl BpttRolloutCollector {
         let done_frac_t = done_t.clone().float().mean();
         let next_value_t = Tensor::stack(next_values, 0);
 
-        let batch = match arch {
-            PolicyArch::MimicDualStream => RolloutBatch::DualStream(Box::new(WindowBatch {
+        let batch = match &spec.actor {
+            ActorArch::DualStream { .. } => RolloutBatch::DualStream(Box::new(WindowBatch {
                 history: Tensor::stack(history_seq, 0),
                 goal: Tensor::stack(goal_seq, 0),
                 action: action_t,
@@ -727,12 +766,13 @@ impl BpttRolloutCollector {
                 done: done_t,
                 next_value: next_value_t,
             })),
-            PolicyArch::Recurrent => {
+            ActorArch::Recurrent { .. } => {
                 let initial_hidden = initial_hidden.ok_or_else(|| {
                     Error::Invalid("missing initial recurrent hidden state".into())
                 })?;
                 RolloutBatch::Recurrent(Box::new(RecurrentBatch {
                     obs: Tensor::stack(policy_obs_seq, 0),
+                    visual: has_visual.then(|| Tensor::stack(visual_obs_seq, 0)),
                     initial_hidden,
                     action: action_t,
                     raw_loss_action_grad,
@@ -744,17 +784,19 @@ impl BpttRolloutCollector {
                     next_value: next_value_t,
                 }))
             }
-            PolicyArch::FeedForward => RolloutBatch::FeedForward(Box::new(FeedForwardBatch {
-                obs: Tensor::stack(policy_obs_seq, 0),
-                action: action_t,
-                raw_loss_action_grad,
-                critic_pre: critic_pre_t,
-                critic_post: critic_post_t,
-                reward: reward_t,
-                terminal: terminal_t,
-                done: done_t,
-                next_value: next_value_t,
-            })),
+            ActorArch::FeedForward { .. } => {
+                RolloutBatch::FeedForward(Box::new(FeedForwardBatch {
+                    obs: Tensor::stack(policy_obs_seq, 0),
+                    action: action_t,
+                    raw_loss_action_grad,
+                    critic_pre: critic_pre_t,
+                    critic_post: critic_post_t,
+                    reward: reward_t,
+                    terminal: terminal_t,
+                    done: done_t,
+                    next_value: next_value_t,
+                }))
+            }
         };
         let metrics = env.drain_metrics();
         let done_frac = done_frac_t.into_scalar::<f32>();

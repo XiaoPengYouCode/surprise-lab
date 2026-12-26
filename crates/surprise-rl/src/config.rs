@@ -1,10 +1,11 @@
-//! Runner configuration, CLI/programmatic overrides, schedule validation, and
-//! [`PolicySpec`] / [`ActionLayout`] derivation from generic [`ObsGroupsSpec`] / [`ActionSpec`].
+//! Runner configuration, declarative actor/critic architecture specs, CLI overrides, and
+//! [`PolicySpec`] / [`ActionLayout`] resolution from generic [`ObsGroupsSpec`] / [`ActionSpec`].
 
 use crate::runner::StartMode;
 use crate::{
-    ActionKind, ActionLayout, Error, HORIZON, LrScheduleCfg, PolicyArch, PolicySpec, Result,
-    UPDATES, WORLDS,
+    ActionKind, ActionLayout, ActorArch, CriticSpec, DEFAULT_CRITIC_HIDDEN,
+    DEFAULT_FF_ACTOR_HIDDEN, Error, HORIZON, LrScheduleCfg, OBS_CRITIC, OBS_GOAL, OBS_HISTORY,
+    OBS_POLICY, PolicySpec, Result, UPDATES, VisualEncoderSpec, WORLDS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,6 +14,179 @@ use surprise_lab::assets::Model;
 use surprise_lab::envs::{
     ActionSpec, ManagerBasedRlEnv, ObsGroupsSpec, ObsModality, PhysicsBackend, VecEnv,
 };
+
+/// Declarative, dimension-free 2D visual encoder configuration bound to an observation group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualCfg {
+    pub obs_group: String,
+    pub latent_dim: usize,
+}
+
+impl VisualCfg {
+    #[must_use]
+    pub fn new(obs_group: impl Into<String>, latent_dim: usize) -> Self {
+        Self {
+            obs_group: obs_group.into(),
+            latent_dim,
+        }
+    }
+}
+
+/// Declarative, dimension-free actor topology configuration paired with a task's [`RunnerCfg`].
+///
+/// Tasks declare the exact architecture and observation group bindings here; calling
+/// [`RunnerCfg::build_policy_spec`] resolves exact dimensions from any [`VecEnv`]'s
+/// [`ObsGroupsSpec`] without guessing from group names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ArchCfg {
+    FeedForward {
+        obs_group: String,
+        hidden: [usize; 3],
+        obs_norm: bool,
+    },
+    Recurrent {
+        obs_group: String,
+        hidden: [usize; 3],
+        recurrent_hidden: usize,
+        obs_norm: bool,
+        visual: Option<VisualCfg>,
+    },
+    DualStream {
+        history_group: String,
+        goal_group: String,
+    },
+}
+
+impl ArchCfg {
+    /// Default single-stream feed-forward actor bound to `"policy"`.
+    #[must_use]
+    pub fn feed_forward() -> Self {
+        Self::FeedForward {
+            obs_group: OBS_POLICY.into(),
+            hidden: DEFAULT_FF_ACTOR_HIDDEN,
+            obs_norm: false,
+        }
+    }
+
+    /// Default recurrent GRU actor bound to `"policy"`.
+    #[must_use]
+    pub fn recurrent(recurrent_hidden: usize) -> Self {
+        Self::Recurrent {
+            obs_group: OBS_POLICY.into(),
+            hidden: DEFAULT_FF_ACTOR_HIDDEN,
+            recurrent_hidden,
+            obs_norm: false,
+            visual: None,
+        }
+    }
+
+    /// Default Mimic dual-stream actor bound to `"history"` and `"goal"`.
+    #[must_use]
+    pub fn dual_stream() -> Self {
+        Self::DualStream {
+            history_group: OBS_HISTORY.into(),
+            goal_group: OBS_GOAL.into(),
+        }
+    }
+
+    /// Overrides the actor observation group binding (single-stream architectures).
+    #[must_use]
+    pub fn with_obs_group(mut self, group: impl Into<String>) -> Self {
+        match &mut self {
+            Self::FeedForward { obs_group, .. } | Self::Recurrent { obs_group, .. } => {
+                *obs_group = group.into();
+            }
+            Self::DualStream { .. } => {}
+        }
+        self
+    }
+
+    /// Overrides the actor MLP hidden widths (single-stream architectures).
+    #[must_use]
+    pub fn with_hidden(mut self, widths: [usize; 3]) -> Self {
+        match &mut self {
+            Self::FeedForward { hidden, .. } | Self::Recurrent { hidden, .. } => {
+                *hidden = widths;
+            }
+            Self::DualStream { .. } => {}
+        }
+        self
+    }
+
+    /// Toggles EMA actor observation normalization (single-stream architectures).
+    #[must_use]
+    pub fn with_obs_norm(mut self, enable: bool) -> Self {
+        match &mut self {
+            Self::FeedForward { obs_norm, .. } | Self::Recurrent { obs_norm, .. } => {
+                *obs_norm = enable;
+            }
+            Self::DualStream { .. } => {}
+        }
+        self
+    }
+
+    /// Attaches a 2D visual encoder bound to `obs_group` (`Recurrent` only).
+    #[must_use]
+    pub fn with_visual(mut self, obs_group: impl Into<String>, latent_dim: usize) -> Self {
+        if let Self::Recurrent { visual, .. } = &mut self {
+            *visual = Some(VisualCfg::new(obs_group, latent_dim));
+        }
+        self
+    }
+
+    /// Returns whether EMA actor observation normalization is enabled.
+    #[must_use]
+    pub const fn obs_norm(&self) -> bool {
+        match self {
+            Self::FeedForward { obs_norm, .. } | Self::Recurrent { obs_norm, .. } => *obs_norm,
+            Self::DualStream { .. } => false,
+        }
+    }
+
+    /// Short human-readable architecture tag for CLI listings.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::FeedForward { .. } => "ff",
+            Self::Recurrent {
+                visual: Some(_), ..
+            } => "gru+cnn",
+            Self::Recurrent { visual: None, .. } => "gru",
+            Self::DualStream { .. } => "dual_stream",
+        }
+    }
+}
+
+/// Declarative, dimension-free critic configuration bound to an observation group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CriticCfg {
+    pub obs_group: String,
+    pub hidden: [usize; 3],
+}
+
+impl Default for CriticCfg {
+    fn default() -> Self {
+        Self {
+            obs_group: OBS_CRITIC.into(),
+            hidden: DEFAULT_CRITIC_HIDDEN,
+        }
+    }
+}
+
+impl CriticCfg {
+    #[must_use]
+    pub fn with_obs_group(mut self, obs_group: impl Into<String>) -> Self {
+        self.obs_group = obs_group.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_hidden(mut self, hidden: [usize; 3]) -> Self {
+        self.hidden = hidden;
+        self
+    }
+}
 
 /// Algorithm / runner hyperparameters paired with an environment task.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,21 +197,8 @@ pub struct RunnerCfg {
     pub chunk_rows: usize,
     pub updates: usize,
     pub lr_schedule: LrScheduleCfg,
-    /// Enable EMA actor empirical observation normalization (`EmpiricalNormalization`).
-    #[serde(default)]
-    pub obs_normalization: bool,
-    /// Optional override for feed-forward/recurrent actor MLP hidden widths (`0` skips slot).
-    #[serde(default)]
-    pub actor_hidden: Option<[usize; 3]>,
-    /// Optional override for critic MLP hidden widths (`0` skips slot).
-    #[serde(default)]
-    pub critic_hidden: Option<[usize; 3]>,
-    /// Optional GRU hidden width; when `Some(h)` with `h > 0`, selects `PolicyArch::Recurrent`.
-    #[serde(default)]
-    pub recurrent_hidden: Option<usize>,
-    /// Optional 2D CNN depth encoder output width (`> 0` requires `recurrent_hidden > 0`).
-    #[serde(default)]
-    pub depth_latent_dim: Option<usize>,
+    pub arch: ArchCfg,
+    pub critic: CriticCfg,
     /// Default experiment directory / tracker run name under `logs/`.
     #[serde(default)]
     pub experiment_name: Option<String>,
@@ -47,7 +208,7 @@ pub struct RunnerCfg {
 }
 
 impl RunnerCfg {
-    /// Standard humanoid BPTT defaults (`2048w x 64h`, 24,000 updates).
+    /// Standard humanoid dual-stream BPTT defaults (`2048w x 64h`, 24,000 updates).
     #[must_use]
     pub fn humanoid_default() -> Self {
         Self {
@@ -57,11 +218,8 @@ impl RunnerCfg {
             chunk_rows: 16384,
             updates: UPDATES,
             lr_schedule: LrScheduleCfg::from_scratch(),
-            obs_normalization: false,
-            actor_hidden: None,
-            critic_hidden: None,
-            recurrent_hidden: None,
-            depth_latent_dim: None,
+            arch: ArchCfg::dual_stream(),
+            critic: CriticCfg::default(),
             experiment_name: None,
             default_data: None,
         }
@@ -113,118 +271,135 @@ impl RunnerCfg {
         Path::new("logs").join(name)
     }
 
-    /// Builds the [`PolicySpec`] for single-stream (`FeedForward` / `Recurrent`) tasks
-    /// honoring `obs_normalization`, `actor_hidden`, `critic_hidden`, and `recurrent_hidden`.
-    #[must_use]
-    pub fn policy_spec(&self, obs_dim: usize, critic_dim: usize, actions: usize) -> PolicySpec {
-        let mut spec = match self.recurrent_hidden.filter(|&h| h > 0) {
-            Some(hidden) => PolicySpec::recurrent(obs_dim, critic_dim, actions, hidden),
-            None => PolicySpec::feed_forward(obs_dim, critic_dim, actions),
-        };
-        if let Some(h) = self.actor_hidden {
-            spec = spec.with_actor_hidden(h);
-        }
-        if let Some(h) = self.critic_hidden {
-            spec = spec.with_critic_hidden(h);
-        }
-        spec.with_obs_norm(self.obs_normalization)
-    }
-
-    /// Derives and validates a [`PolicySpec`] purely from an environment's generic
-    /// [`ObsGroupsSpec`] and [`ActionSpec`].
-    ///
-    /// Works identically for [`ManagerBasedRlEnv`] and any custom [`VecEnv`] implementation:
-    /// - Dual-stream `MimicDualStream` when both `"history"` and `"goal"` groups exist.
-    /// - Single-stream `FeedForward` or `Recurrent` using `"policy"`, attaching a 2D depth CNN
-    ///   when `self.depth_latent_dim` is set and `"policy"` ends with a single
-    ///   [`ObsModality::DepthImage`] term with 2D shape `[height, width]`.
+    /// Resolves and validates a [`PolicySpec`] from the explicitly declared [`Self::arch`] and
+    /// [`Self::critic`] group bindings against any [`VecEnv`]'s [`ObsGroupsSpec`] and
+    /// [`ActionSpec`].
     pub fn build_policy_spec(
         &self,
         obs_spec: &ObsGroupsSpec,
         action_spec: &ActionSpec,
     ) -> Result<PolicySpec> {
-        let critic_dim = obs_spec
-            .get("critic")
-            .ok_or_else(|| {
-                Error::Invalid("environment missing required `critic` observation group".into())
-            })?
-            .dim;
-        let act_dim = action_spec.dim;
-        let spec = if let (Some(history), Some(goal)) =
-            (obs_spec.get("history"), obs_spec.get("goal"))
-        {
-            PolicySpec::mimic(history.dim, goal.dim, critic_dim, act_dim)
-        } else {
-            let policy_group = obs_spec.get("policy").ok_or_else(|| {
-                Error::Invalid(
-                    "environment must define either (`history`, `goal`) or `policy` observation group"
-                        .into(),
-                )
-            })?;
-            let policy_dim = policy_group.dim;
-            let mut spec = self.policy_spec(policy_dim, critic_dim, act_dim);
-            if let Some(latent_dim) = self.depth_latent_dim.filter(|&d| d > 0) {
-                if self.recurrent_hidden.unwrap_or(0) == 0 {
-                    return Err(Error::Invalid(
-                        "depth_latent_dim requires recurrent_hidden > 0 (pass --depth-latent 0 to disable the depth CNN)".into(),
-                    ));
-                }
-                if policy_group.history_len != 1 {
-                    return Err(Error::Invalid(format!(
-                        "depth CNN requires `policy` history_len == 1 (got {})",
-                        policy_group.history_len
-                    )));
-                }
-                let depth_indices: Vec<usize> = policy_group
-                    .terms
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, term)| {
-                        (term.modality == ObsModality::DepthImage).then_some(idx)
-                    })
-                    .collect();
-                if depth_indices.len() != 1 {
-                    return Err(Error::Invalid(format!(
-                        "depth CNN requires exactly 1 `DepthImage` term in `policy` obs_spec (found {})",
-                        depth_indices.len()
-                    )));
-                }
-                let depth_idx = depth_indices[0];
-                if depth_idx + 1 != policy_group.terms.len() {
-                    return Err(Error::Invalid(
-                        "`DepthImage` term must be the last term in `policy` observation group"
-                            .into(),
-                    ));
-                }
-                let depth_term = &policy_group.terms[depth_idx];
-                let [h, w] = depth_term.image_hw().ok_or_else(|| {
+        let critic_group = obs_spec.get(&self.critic.obs_group).ok_or_else(|| {
+            Error::Invalid(format!(
+                "environment missing declared critic observation group `{}`",
+                self.critic.obs_group
+            ))
+        })?;
+        let critic = CriticSpec {
+            obs_group: self.critic.obs_group.clone(),
+            obs_dim: critic_group.dim,
+            hidden: self.critic.hidden,
+        };
+        let actor = match &self.arch {
+            ArchCfg::FeedForward {
+                obs_group,
+                hidden,
+                obs_norm,
+            } => {
+                let grp = obs_spec.get(obs_group).ok_or_else(|| {
                     Error::Invalid(format!(
-                        "`DepthImage` term `{}` must have 2D shape [height, width], got {:?}",
-                        depth_term.name, depth_term.shape
+                        "environment missing declared actor observation group `{obs_group}`"
                     ))
                 })?;
-                if h < 4 || w < 4 {
-                    return Err(Error::Invalid(format!(
-                        "invalid depth image shape [{h}, {w}] for depth CNN (expected >= 4x4)"
-                    )));
+                ActorArch::FeedForward {
+                    obs_group: obs_group.clone(),
+                    obs_dim: grp.dim,
+                    hidden: *hidden,
+                    obs_norm: *obs_norm,
                 }
-                let depth_dim = h
-                    .checked_mul(w)
-                    .ok_or_else(|| Error::Invalid("depth image dimensions overflow".into()))?;
-                if depth_term.dim != depth_dim {
-                    return Err(Error::Invalid(format!(
-                        "trailing `policy` depth term `{}` dim {} does not match shape {h}x{w} ({depth_dim})",
-                        depth_term.name, depth_term.dim
-                    )));
-                }
-                if depth_dim >= policy_dim {
-                    return Err(Error::Invalid(format!(
-                        "depth image dim {depth_dim} ({h}x{w}) must be < policy obs dim {policy_dim}"
-                    )));
-                }
-                spec = spec.with_depth_cnn(h, w, latent_dim);
             }
-            spec
+            ArchCfg::Recurrent {
+                obs_group,
+                hidden,
+                recurrent_hidden,
+                obs_norm,
+                visual,
+            } => {
+                let grp = obs_spec.get(obs_group).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "environment missing declared actor observation group `{obs_group}`"
+                    ))
+                })?;
+                let resolved_visual = match visual {
+                    Some(vis) => {
+                        let vis_grp = obs_spec.get(&vis.obs_group).ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "environment missing declared visual observation group `{}`",
+                                vis.obs_group
+                            ))
+                        })?;
+                        if vis_grp.history_len != 1 {
+                            return Err(Error::Invalid(format!(
+                                "visual observation group `{}` must have history_len == 1 (got {})",
+                                vis.obs_group, vis_grp.history_len
+                            )));
+                        }
+                        if vis_grp.terms.len() != 1
+                            || vis_grp.terms[0].modality != ObsModality::DepthImage
+                        {
+                            return Err(Error::Invalid(format!(
+                                "visual observation group `{}` must contain a single `DepthImage` term",
+                                vis.obs_group
+                            )));
+                        }
+                        let term = &vis_grp.terms[0];
+                        let [h, w] = term.image_hw().ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "visual term `{}` in group `{}` must have 2D shape [height, width], got {:?}",
+                                term.name, vis.obs_group, term.shape
+                            ))
+                        })?;
+                        if h.checked_mul(w) != Some(vis_grp.dim) {
+                            return Err(Error::ShapeMismatch {
+                                context: "visual observation group dim",
+                                expected: format!("{h}x{w}"),
+                                actual: vis_grp.dim.to_string(),
+                            });
+                        }
+                        Some(VisualEncoderSpec::new(
+                            vis.obs_group.clone(),
+                            h,
+                            w,
+                            vis.latent_dim,
+                        ))
+                    }
+                    None => None,
+                };
+                ActorArch::Recurrent {
+                    obs_group: obs_group.clone(),
+                    obs_dim: grp.dim,
+                    hidden: *hidden,
+                    recurrent_hidden: *recurrent_hidden,
+                    obs_norm: *obs_norm,
+                    visual: resolved_visual,
+                }
+            }
+            ArchCfg::DualStream {
+                history_group,
+                goal_group,
+            } => {
+                let hist = obs_spec.get(history_group).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "environment missing declared dual-stream history group `{history_group}`"
+                    ))
+                })?;
+                let goal = obs_spec.get(goal_group).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "environment missing declared dual-stream goal group `{goal_group}`"
+                    ))
+                })?;
+                ActorArch::DualStream {
+                    history_group: history_group.clone(),
+                    history_dim: hist.dim,
+                    goal_group: goal_group.clone(),
+                    goal_dim: goal.dim,
+                }
+            }
+        };
+        let spec = PolicySpec {
+            actor,
+            critic,
+            joints: action_spec.dim,
         };
         spec.validate()?;
         Ok(spec)
@@ -236,13 +411,9 @@ impl RunnerCfg {
     }
 }
 
-/// CLI or programmatic policy/runner overrides applied onto a resolved task's [`RunnerCfg`].
+/// CLI or programmatic overrides applied onto a resolved task's [`RunnerCfg`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RunnerOverrides {
-    /// Override GRU hidden size (`Some(0)` disables recurrence; `Some(h)` enables `PolicyArch::Recurrent`).
-    pub recurrent_hidden: Option<usize>,
-    /// Override 2D CNN depth encoder latent width (`Some(0)` disables CNN).
-    pub depth_latent_dim: Option<usize>,
     /// Override actor EMA `EmpiricalNormalization`.
     pub obs_normalization: Option<bool>,
     /// Override actor MLP hidden layer widths.
@@ -257,29 +428,31 @@ impl RunnerOverrides {
     /// Returns `true` when no network/runner overrides are set (ignores `mirror_prob`).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.recurrent_hidden.is_none()
-            && self.depth_latent_dim.is_none()
-            && self.obs_normalization.is_none()
+        self.obs_normalization.is_none()
             && self.actor_hidden.is_none()
             && self.critic_hidden.is_none()
     }
 
     /// Applies any configured overrides onto `cfg` in place.
     pub fn apply(&self, cfg: &mut RunnerCfg) {
-        if let Some(h) = self.recurrent_hidden {
-            cfg.recurrent_hidden = (h > 0).then_some(h);
-        }
-        if let Some(d) = self.depth_latent_dim {
-            cfg.depth_latent_dim = (d > 0).then_some(d);
-        }
         if let Some(enable) = self.obs_normalization {
-            cfg.obs_normalization = enable;
+            match &mut cfg.arch {
+                ArchCfg::FeedForward { obs_norm, .. } | ArchCfg::Recurrent { obs_norm, .. } => {
+                    *obs_norm = enable;
+                }
+                ArchCfg::DualStream { .. } => {}
+            }
         }
         if let Some(widths) = self.actor_hidden {
-            cfg.actor_hidden = Some(widths);
+            match &mut cfg.arch {
+                ArchCfg::FeedForward { hidden, .. } | ArchCfg::Recurrent { hidden, .. } => {
+                    *hidden = widths;
+                }
+                ArchCfg::DualStream { .. } => {}
+            }
         }
         if let Some(widths) = self.critic_hidden {
-            cfg.critic_hidden = Some(widths);
+            cfg.critic.hidden = widths;
         }
     }
 }
@@ -412,14 +585,4 @@ pub fn action_groups_json(action_layout: &ActionLayout) -> Vec<serde_json::Value
             })
         })
         .collect()
-}
-
-/// Canonical string label for a [`PolicyArch`] used in logs and `run.json`.
-#[must_use]
-pub fn policy_arch_label(arch: PolicyArch) -> &'static str {
-    match arch {
-        PolicyArch::FeedForward => "feed_forward",
-        PolicyArch::Recurrent => "recurrent",
-        _ => "mimic_dual_stream",
-    }
 }

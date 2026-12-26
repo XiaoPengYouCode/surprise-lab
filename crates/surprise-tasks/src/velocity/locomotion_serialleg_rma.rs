@@ -20,7 +20,7 @@ use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::LrScheduleCfg;
-use surprise_rl::config::RunnerCfg;
+use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
 
 pub const TASK_ID: &str = "Surprise-Locomotion-SerialLeg-Rma-v0";
 
@@ -182,11 +182,10 @@ pub fn runner_cfg() -> RunnerCfg {
         chunk_rows: 16384,
         updates: 2000,
         lr_schedule: LrScheduleCfg::from_scratch(),
-        obs_normalization: true,
-        actor_hidden: Some([512, 256, 128]),
-        critic_hidden: Some([512, 256, 128]),
-        recurrent_hidden: None,
-        depth_latent_dim: None,
+        arch: ArchCfg::feed_forward()
+            .with_hidden([512, 256, 128])
+            .with_obs_norm(true),
+        critic: CriticCfg::default().with_hidden([512, 256, 128]),
         experiment_name: Some("serialleg_rma".into()),
         default_data: None,
     }

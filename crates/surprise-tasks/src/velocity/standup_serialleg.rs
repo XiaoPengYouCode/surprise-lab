@@ -19,7 +19,7 @@ use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::LrScheduleCfg;
-use surprise_rl::config::RunnerCfg;
+use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
 
 pub const TASK_ID: &str = "Surprise-StandUp-SerialLeg-v0";
 
@@ -142,11 +142,10 @@ pub fn runner_cfg() -> RunnerCfg {
         chunk_rows: 16384,
         updates: 1500,
         lr_schedule: LrScheduleCfg::from_scratch(),
-        obs_normalization: true,
-        actor_hidden: Some([256, 128, 64]),
-        critic_hidden: Some([256, 128, 0]),
-        recurrent_hidden: None,
-        depth_latent_dim: None,
+        arch: ArchCfg::feed_forward()
+            .with_hidden([256, 128, 64])
+            .with_obs_norm(true),
+        critic: CriticCfg::default().with_hidden([256, 128, 0]),
         experiment_name: Some("serialleg_standup".into()),
         default_data: None,
     }

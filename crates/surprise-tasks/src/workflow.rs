@@ -32,7 +32,7 @@ use surprise_lab::terrains::TerrainCfg;
 use surprise_lab::utils::geometry::{Kinematics, conjugate, part, rotate, unit_root, yaw};
 use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt};
 use surprise_rl::config::{
-    Dimensions, RunnerCfg, RunnerOverrides, TrainSchedule, action_layout_for_env, policy_arch_label,
+    Dimensions, RunnerCfg, RunnerOverrides, TrainSchedule, action_layout_for_env,
 };
 use surprise_rl::io::put_json;
 use surprise_rl::runner::{BackendInfo, NoopHooks, OnPolicyRunner, RunConfig, TrainingHooks};
@@ -702,7 +702,7 @@ fn evaluate_impl(
                 "task_id": env.env_cfg().task_id,
                 "mirrored": eval_mirrored,
                 "commands": command_funcs(env.env_cfg()),
-                "policy_arch": policy_arch_label(learner.spec().arch()),
+                "policy_arch": learner.spec().actor.label(),
                 "robot_id": meta.robot_id,
                 "model_hash": meta.model_hash,
                 "layout_hash": meta.layout_hash,
@@ -955,7 +955,7 @@ fn evaluate_impl(
         "device": "metal",
         "task_id": task_id,
         "commands": cmds,
-        "policy_arch": policy_arch_label(learner.spec().arch()),
+        "policy_arch": learner.spec().actor.label(),
         "robot_id": meta.robot_id,
         "model_hash": meta.model_hash,
         "layout_hash": meta.layout_hash,
