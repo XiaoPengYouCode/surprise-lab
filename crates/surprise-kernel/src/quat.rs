@@ -4,6 +4,7 @@ use burn::tensor::Tensor;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal {
+    use crate::math::Quat;
     use burn::backend::Wgpu;
     use burn::tensor::{DType, Tensor};
     use burn_cubecl::{kernel::into_contiguous, tensor::CubeTensor};
@@ -16,16 +17,7 @@ mod metal {
         let row = ABSOLUTE_POS;
         if row < n as usize {
             let at = row * 4;
-            let (qw, qx, qy, qz) = (q[at], q[at + 1], q[at + 2], q[at + 3]);
-            let (rw, rx, ry, rz) = (r[at], r[at + 1], r[at + 2], r[at + 3]);
-            // e = q * conj(r)
-            let ew = qw * rw + qx * rx + qy * ry + qz * rz;
-            let ex = -qw * rx + qx * rw - qy * rz + qz * ry;
-            let ey = -qw * ry + qx * rz + qy * rw - qz * rx;
-            let ez = -qw * rz - qx * ry + qy * rx + qz * rw;
-            let b = f32::sqrt(ex * ex + ey * ey + ez * ez + 1e-12);
-            let theta = 2.0 * f32::atan2(b, f32::abs(ew));
-            output[row] = theta * theta;
+            output[row] = Quat::load(q, at).geodesic_angle_sq(Quat::load(r, at));
         }
     }
 
@@ -34,30 +26,9 @@ mod metal {
         let row = ABSOLUTE_POS;
         if row < n as usize {
             let at = row * 4;
-            let (qw, qx, qy, qz) = (q[at], q[at + 1], q[at + 2], q[at + 3]);
-            let (rw, rx, ry, rz) = (r[at], r[at + 1], r[at + 2], r[at + 3]);
-            let ew = qw * rw + qx * rx + qy * ry + qz * rz;
-            let ex = -qw * rx + qx * rw - qy * rz + qz * ry;
-            let ey = -qw * ry + qx * rz + qy * rw - qz * rx;
-            let ez = -qw * rz - qx * ry + qy * rx + qz * rw;
-            let b = f32::sqrt(ex * ex + ey * ey + ez * ez + 1e-12);
-            let a = f32::abs(ew);
-            let scale = grad[row] * 8.0 * f32::atan2(b, a) / (a * a + b * b);
-            let w = scale * (-b) * select(ew >= 0.0, 1.0, -1.0);
-            let v_fac = scale * a / b;
-            let (vx, vy, vz) = (ex * v_fac, ey * v_fac, ez * v_fac);
-
-            // dq = (w * rw - dot(v, rv), rv * w + v * rw - cross(rv, v))
-            dq[at] = w * rw - (vx * rx + vy * ry + vz * rz);
-            dq[at + 1] = rx * w + vx * rw - (ry * vz - rz * vy);
-            dq[at + 2] = ry * w + vy * rw - (rz * vx - rx * vz);
-            dq[at + 3] = rz * w + vz * rw - (rx * vy - ry * vx);
-
-            // dr = (w * qw + dot(v, qv), qv * w - v * qw - cross(v, qv))
-            dr[at] = w * qw + (vx * qx + vy * qy + vz * qz);
-            dr[at + 1] = qx * w - vx * qw - (vy * qz - vz * qy);
-            dr[at + 2] = qy * w - vy * qw - (vz * qx - vx * qz);
-            dr[at + 3] = qz * w - vz * qw - (vx * qy - vy * qx);
+            let pair = Quat::load(q, at).geodesic_angle_sq_bwd(Quat::load(r, at), grad[row]);
+            pair.dq.store(dq, at);
+            pair.dr.store(dr, at);
         }
     }
 

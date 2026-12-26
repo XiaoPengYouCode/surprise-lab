@@ -17,7 +17,7 @@
 - `crates/surprise-rl`: NablaPO Burn actor/critic networks, BPTT action-target regression, Burnpack checkpoints, `OnPolicyRunner`, `BpttRolloutCollector`, and `RunnerCfg`.
 - `crates/surprise-lab`: `ManagerBasedRlEnv`, managers, `TermRegistry`, built-in `lab::*` terms, runtime assembly (`ForestEngine` `PhysicsBackend`), and procedural terrain.
 - `crates/surprise-engine`: CubeCL Metal differentiable physics (`ForestEngine`), kinematic/sparse-Cholesky layout, and scene ray queries.
-- `crates/surprise-kernel`: Custom GPU/CPU kernels organized as one top-level module per kernel family (`random`, `activation`, `clip`, `ops`, `history`, `quat`, `gather`).
+- `crates/surprise-kernel`: Custom GPU/CPU kernels organized as one top-level module per kernel family (`random`, `activation`, `clip`, `ops`, `history`, `quat`, `gather`, `math`).
 - `crates/surprise-model`: Canonical `EngineModel`, MJCF/URDF importer, capability checks, ONNX loader, and robot profiles.
 - `configs/robots/<id>.toml`: Per-robot actuator/PD/tracked-body profiles.
 

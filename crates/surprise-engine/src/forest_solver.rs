@@ -22,11 +22,11 @@
 
 use crate::layout::Layout;
 use crate::layout::deduce_feature_flags;
-use crate::math::{Quat, Vec3};
 use crate::model_init::{compute_body_invweight0, eval_kbimp};
 use crate::{Error, Result};
 use cubecl::prelude::*;
 use cubecl::server::Handle;
+use surprise_kernel::math::{Quat, Vec3};
 use surprise_model::{EngineModel, EqualityType, GeomType, JointType, TendonType};
 
 /// Geom type numeric tags stored in `model_u32`.

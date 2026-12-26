@@ -4,6 +4,8 @@ pub mod activation;
 pub mod clip;
 pub mod gather;
 pub mod history;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod math;
 pub mod ops;
 pub mod quat;
 pub mod random;

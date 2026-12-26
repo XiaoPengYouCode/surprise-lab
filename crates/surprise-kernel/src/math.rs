@@ -1,11 +1,14 @@
+//! Shared CubeCL `Vec3` / `Quat` device math helpers used by Metal kernels across
+//! `surprise-kernel`, `surprise-engine`, and `surprise-tasks`.
+
 use cubecl::prelude::*;
 
 #[derive(CubeType, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
-pub(crate) struct Vec3 {
-    pub(crate) x: f32,
-    pub(crate) y: f32,
-    pub(crate) z: f32,
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
 }
 
 impl Assign for Vec3Expand {
@@ -18,41 +21,47 @@ impl Assign for Vec3Expand {
 
 #[cube]
 impl Vec3 {
-    pub(crate) fn new(x: f32, y: f32, z: f32) -> Self {
+    pub fn new(x: f32, y: f32, z: f32) -> Self {
         Vec3 { x, y, z }
     }
 
-    pub(crate) fn zero() -> Self {
+    pub fn zero() -> Self {
         Self::new(0.0, 0.0, 0.0)
     }
 
-    pub(crate) fn load(data: &[f32], at: usize) -> Self {
+    pub fn load(data: &[f32], at: usize) -> Self {
         Self::new(data[at], data[at + 1], data[at + 2])
     }
 
-    pub(crate) fn load_mut(data: &mut [f32], at: usize) -> Self {
+    pub fn load_mut(data: &mut [f32], at: usize) -> Self {
         Self::new(data[at], data[at + 1], data[at + 2])
     }
 
-    pub(crate) fn store(self, data: &mut [f32], at: usize) {
+    pub fn store(self, data: &mut [f32], at: usize) {
         data[at] = self.x;
         data[at + 1] = self.y;
         data[at + 2] = self.z;
     }
 
-    pub(crate) fn add(self, rhs: Self) -> Self {
+    pub fn add_to(self, data: &mut [f32], at: usize) {
+        data[at] += self.x;
+        data[at + 1] += self.y;
+        data[at + 2] += self.z;
+    }
+
+    pub fn add(self, rhs: Self) -> Self {
         Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
     }
 
-    pub(crate) fn sub(self, rhs: Self) -> Self {
+    pub fn sub(self, rhs: Self) -> Self {
         Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
     }
 
-    pub(crate) fn scale(self, factor: f32) -> Self {
+    pub fn scale(self, factor: f32) -> Self {
         Self::new(self.x * factor, self.y * factor, self.z * factor)
     }
 
-    pub(crate) fn div(self, denominator: f32) -> Self {
+    pub fn div(self, denominator: f32) -> Self {
         Self::new(
             self.x / denominator,
             self.y / denominator,
@@ -60,15 +69,15 @@ impl Vec3 {
         )
     }
 
-    pub(crate) fn dot(self, rhs: Self) -> f32 {
+    pub fn dot(self, rhs: Self) -> f32 {
         self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
     }
 
-    pub(crate) fn norm_sq(self) -> f32 {
+    pub fn norm_sq(self) -> f32 {
         self.dot(self)
     }
 
-    pub(crate) fn cross(self, rhs: Self) -> Self {
+    pub fn cross(self, rhs: Self) -> Self {
         Self::new(
             self.y * rhs.z - self.z * rhs.y,
             self.z * rhs.x - self.x * rhs.z,
@@ -76,7 +85,7 @@ impl Vec3 {
         )
     }
 
-    pub(crate) fn cross_fma(self, rhs: Self) -> Self {
+    pub fn cross_fma(self, rhs: Self) -> Self {
         Self::new(
             fma(self.y, rhs.z, -(self.z * rhs.y)),
             fma(self.z, rhs.x, -(self.x * rhs.z)),
@@ -87,11 +96,11 @@ impl Vec3 {
 
 #[derive(CubeType, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
-pub(crate) struct Quat {
-    pub(crate) w: f32,
-    pub(crate) x: f32,
-    pub(crate) y: f32,
-    pub(crate) z: f32,
+pub struct Quat {
+    pub w: f32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
 }
 
 impl Assign for QuatExpand {
@@ -103,40 +112,54 @@ impl Assign for QuatExpand {
     }
 }
 
+#[derive(CubeType, Clone, Copy)]
+#[expand(derive(Clone, Copy))]
+pub struct AngleGradPair {
+    pub dq: Quat,
+    pub dr: Quat,
+}
+
 #[cube]
 impl Quat {
-    pub(crate) fn new(w: f32, x: f32, y: f32, z: f32) -> Self {
+    pub fn new(w: f32, x: f32, y: f32, z: f32) -> Self {
         Quat { w, x, y, z }
     }
 
-    pub(crate) fn identity() -> Self {
+    pub fn identity() -> Self {
         Self::new(1.0, 0.0, 0.0, 0.0)
     }
 
-    pub(crate) fn from_vector(w: f32, vector: Vec3) -> Self {
+    pub fn from_vector(w: f32, vector: Vec3) -> Self {
         Self::new(w, vector.x, vector.y, vector.z)
     }
 
-    pub(crate) fn vector(self) -> Vec3 {
+    pub fn vector(self) -> Vec3 {
         Vec3::new(self.x, self.y, self.z)
     }
 
-    pub(crate) fn load(data: &[f32], at: usize) -> Self {
+    pub fn load(data: &[f32], at: usize) -> Self {
         Self::new(data[at], data[at + 1], data[at + 2], data[at + 3])
     }
 
-    pub(crate) fn load_mut(data: &mut [f32], at: usize) -> Self {
+    pub fn load_mut(data: &mut [f32], at: usize) -> Self {
         Self::new(data[at], data[at + 1], data[at + 2], data[at + 3])
     }
 
-    pub(crate) fn store(self, data: &mut [f32], at: usize) {
+    pub fn store(self, data: &mut [f32], at: usize) {
         data[at] = self.w;
         data[at + 1] = self.x;
         data[at + 2] = self.y;
         data[at + 3] = self.z;
     }
 
-    pub(crate) fn normalized(self) -> Self {
+    pub fn add_to(self, data: &mut [f32], at: usize) {
+        data[at] += self.w;
+        data[at + 1] += self.x;
+        data[at + 2] += self.y;
+        data[at + 3] += self.z;
+    }
+
+    pub fn normalized(self) -> Self {
         let norm_sq = fma(
             self.z,
             self.z,
@@ -145,11 +168,11 @@ impl Quat {
         self.scale(norm_sq.sqrt().recip())
     }
 
-    pub(crate) fn conjugate(self) -> Self {
+    pub fn conjugate(self) -> Self {
         Self::new(self.w, -self.x, -self.y, -self.z)
     }
 
-    pub(crate) fn add(self, rhs: Self) -> Self {
+    pub fn add(self, rhs: Self) -> Self {
         Self::new(
             self.w + rhs.w,
             self.x + rhs.x,
@@ -158,7 +181,7 @@ impl Quat {
         )
     }
 
-    pub(crate) fn sub(self, rhs: Self) -> Self {
+    pub fn sub(self, rhs: Self) -> Self {
         Self::new(
             self.w - rhs.w,
             self.x - rhs.x,
@@ -167,7 +190,7 @@ impl Quat {
         )
     }
 
-    pub(crate) fn scale(self, factor: f32) -> Self {
+    pub fn scale(self, factor: f32) -> Self {
         Self::new(
             self.w * factor,
             self.x * factor,
@@ -176,7 +199,7 @@ impl Quat {
         )
     }
 
-    pub(crate) fn div(self, denominator: f32) -> Self {
+    pub fn div(self, denominator: f32) -> Self {
         Self::new(
             self.w / denominator,
             self.x / denominator,
@@ -185,11 +208,11 @@ impl Quat {
         )
     }
 
-    pub(crate) fn dot(self, rhs: Self) -> f32 {
+    pub fn dot(self, rhs: Self) -> f32 {
         self.w * rhs.w + self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
     }
 
-    pub(crate) fn mul(self, rhs: Self) -> Self {
+    pub fn mul(self, rhs: Self) -> Self {
         Self::new(
             self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
             self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
@@ -198,7 +221,7 @@ impl Quat {
         )
     }
 
-    pub(crate) fn mul_fma(self, rhs: Self) -> Self {
+    pub fn mul_fma(self, rhs: Self) -> Self {
         Self::new(
             fma(
                 -self.z,
@@ -223,7 +246,20 @@ impl Quat {
         )
     }
 
-    pub(crate) fn rotate(self, v: Vec3) -> Vec3 {
+    pub fn mul_conj(self, r: Self) -> Self {
+        self.mul(r.conjugate())
+    }
+
+    pub fn mul_conj_vjp_q(g_e: Self, r: Self) -> Self {
+        let gv = g_e.vector();
+        let rv = r.vector();
+        Self::from_vector(
+            g_e.w * r.w - gv.dot(rv),
+            rv.scale(g_e.w).add(gv.scale(r.w)).sub(rv.cross(gv)),
+        )
+    }
+
+    pub fn rotate(self, v: Vec3) -> Vec3 {
         let t = self.vector().cross(v).scale(2.0);
         Vec3::new(
             v.x + self.w * t.x + self.y * t.z - self.z * t.y,
@@ -232,7 +268,7 @@ impl Quat {
         )
     }
 
-    pub(crate) fn rotate_fma(self, v: Vec3) -> Vec3 {
+    pub fn rotate_fma(self, v: Vec3) -> Vec3 {
         let t = self.vector().cross_fma(v).scale(2.0);
         Vec3::new(
             fma(-self.z, t.y, fma(self.y, t.z, fma(self.w, t.x, v.x))),
@@ -241,12 +277,41 @@ impl Quat {
         )
     }
 
-    pub(crate) fn tangent_cotangent(self, grad: Self) -> Vec3 {
+    pub fn tangent_cotangent(self, grad: Self) -> Vec3 {
         Vec3::new(
             -grad.w * self.x + grad.x * self.w - grad.y * self.z + grad.z * self.y,
             -grad.w * self.y + grad.x * self.z + grad.y * self.w - grad.z * self.x,
             -grad.w * self.z - grad.x * self.y + grad.y * self.x + grad.z * self.w,
         )
         .scale(0.5)
+    }
+
+    pub fn geodesic_angle_sq(self, r: Self) -> f32 {
+        let e = self.mul_conj(r);
+        let ev = e.vector();
+        let b = f32::sqrt(ev.dot(ev) + 1e-12);
+        let theta = 2.0 * f32::atan2(b, f32::abs(e.w));
+        theta * theta
+    }
+
+    pub fn geodesic_angle_sq_bwd(self, r: Self, grad: f32) -> AngleGradPair {
+        let e = self.mul_conj(r);
+        let ev = e.vector();
+        let b = f32::sqrt(ev.dot(ev) + 1e-12);
+        let a = f32::abs(e.w);
+        let scale = grad * 8.0 * f32::atan2(b, a) / (a * a + b * b);
+        let w = scale * (-b) * select(e.w >= 0.0, 1.0, -1.0);
+        let v = ev.scale(scale * a / b);
+        let rv = r.vector();
+        let qv = self.vector();
+        let dq = Self::from_vector(
+            w * r.w - v.dot(rv),
+            rv.scale(w).add(v.scale(r.w)).sub(rv.cross(v)),
+        );
+        let dr = Self::from_vector(
+            w * self.w + v.dot(qv),
+            qv.scale(w).sub(v.scale(self.w)).sub(v.cross(qv)),
+        );
+        AngleGradPair { dq, dr }
     }
 }

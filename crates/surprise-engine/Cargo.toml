@@ -20,6 +20,7 @@ burn = { workspace = true, features = ["autodiff", "extension", "metal"] }
 burn-cubecl.workspace = true
 burn-dispatch.workspace = true
 cubecl = { workspace = true, features = ["std", "metal-native"] }
+surprise-kernel = { workspace = true, features = ["metal"] }
 
 [dev-dependencies]
 serde_json.workspace = true

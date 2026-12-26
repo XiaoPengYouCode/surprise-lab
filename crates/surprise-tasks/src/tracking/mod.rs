@@ -8,8 +8,6 @@ pub mod base_policy;
 pub mod beni_stunts;
 #[cfg(test)]
 pub(crate) mod fixture;
-#[cfg(target_os = "macos")]
-pub(crate) mod fused_math;
 pub(crate) mod fused_obs;
 pub(crate) mod fused_reward;
 pub mod hooks;

@@ -5619,6 +5619,7 @@ dependencies = [
  "mujoco-rs",
  "serde",
  "serde_json",
+ "surprise-kernel",
  "surprise-model",
  "thiserror 2.0.21",
 ]

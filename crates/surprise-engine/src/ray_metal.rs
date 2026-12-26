@@ -16,8 +16,8 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use surprise_model::GeomType;
 
-use crate::math::{Quat, Vec3};
 use crate::ray::{CompiledHField, RayFilter, RayGeom, RayOutput, RayPose};
+use surprise_kernel::math::{Quat, Vec3};
 
 const TAG_PLANE: i32 = 0;
 const TAG_SPHERE: i32 = 1;

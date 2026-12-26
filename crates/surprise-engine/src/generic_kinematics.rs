@@ -5,8 +5,8 @@ use crate::layout::Layout;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::math::{Quat, Vec3};
 use crate::{Error, Result};
+use surprise_kernel::math::{Quat, Vec3};
 
 const VECTOR: usize = 3;
 const QUATERNION: usize = 4;
