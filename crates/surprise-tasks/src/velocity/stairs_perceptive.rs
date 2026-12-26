@@ -4,11 +4,11 @@
 use crate::registry;
 use crate::velocity::cfg::{
     LocomotionCommandsCfg, LocomotionRewardsCfg, LocomotionTerminationsCfg,
-    LocomotionVelocityEnvCfg,
+    LocomotionVelocityEnvCfg, humanoid_critic_terms, humanoid_policy_terms, humanoid_push_events,
+    locomotion_runner_cfg,
 };
 use surprise_lab::envs::manager_based_rl_env_cfg::{
-    EventManagerCfg, EventMode, EventTerm, EventTermCfg, JointMask, ObsGroupCfg,
-    ObservationManagerCfg, PushGate, SimCfg, WeightedTerm,
+    JointMask, ObsGroupCfg, ObservationManagerCfg, SimCfg, WeightedTerm,
 };
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::mdp::commands::{GaitPhaseCommandParams, VelocityCommandParams};
@@ -27,7 +27,7 @@ use surprise_lab::sensors::{
     RayCasterTarget, RayPatternCfg, SensorManagerCfg,
 };
 use surprise_lab::terrains::TerrainCfg;
-use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
+use surprise_rl::config::{ArchCfg, RunnerCfg};
 use surprise_rl::{LrScheduleCfg, OBS_CRITIC, OBS_DEPTH, OBS_POLICY};
 
 pub const TASK_ID: &str = "Surprise-Stairs-Perceptive-v0";
@@ -35,15 +35,8 @@ pub const TASK_ID: &str = "Surprise-Stairs-Perceptive-v0";
 #[must_use]
 pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     let sim = SimCfg::default();
-    let policy_terms = vec![
-        mdp::observations::projected_gravity("projected_gravity").with_noise(0.05),
-        mdp::observations::base_ang_vel("base_ang_vel", 0.5).with_noise(0.10),
-        mdp::observations::joint_pos_rel("joint_pos", JointMask::PositionOnly).with_noise(0.01),
-        mdp::observations::joint_vel("joint_vel", 0.2, JointMask::All).with_noise(0.10),
-        mdp::observations::last_action("last_action"),
-        mdp::observations::velocity_command("velocity_command", None),
-        mdp::observations::gait_phase("gait_phase", None, None),
-    ];
+    let mut policy_terms = humanoid_policy_terms();
+    policy_terms.push(mdp::observations::gait_phase("gait_phase", None, None));
     let depth_terms = vec![
         mdp::observations::ray_caster_camera_depth(
             "depth_front",
@@ -53,16 +46,8 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
         .with_scale(0.25)
         .with_clip(0.0, 1.0),
     ];
-    let critic_terms = vec![
-        mdp::observations::projected_gravity("projected_gravity"),
-        mdp::observations::base_ang_vel("base_ang_vel", 0.5),
-        mdp::observations::joint_pos_rel("joint_pos", JointMask::PositionOnly),
-        mdp::observations::joint_vel("joint_vel", 0.2, JointMask::All),
-        mdp::observations::last_action("last_action"),
-        mdp::observations::velocity_command("velocity_command", None),
-        mdp::observations::base_lin_vel("base_lin_vel", 1.0),
-        mdp::observations::root_height("root_height"),
-        mdp::observations::domain_context("domain_context"),
+    let mut critic_terms = humanoid_critic_terms();
+    critic_terms.extend([
         mdp::observations::gait_phase("gait_phase", None, None),
         mdp::observations::ray_caster_height_scan(
             "terrain_scan",
@@ -70,23 +55,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
             Some("terrain_scan".into()),
         )
         .with_clip(-1.5, 1.5),
-    ];
-    let mut events = EventManagerCfg::standard_reset_dr();
-    events.upsert(EventTermCfg::new(
-        "push_robot",
-        EventMode::Interval {
-            prob_per_step: 0.008,
-        },
-        EventTerm::PushRobot {
-            lin_vel: [0.40, 0.40, 0.08],
-            ang_vel: [0.35, 0.35, 0.40],
-            gate: PushGate::UprightGrounded {
-                min_up_z: 0.80,
-                min_z: 0.10,
-                max_z: 1.50,
-            },
-        },
-    ));
+    ]);
     LocomotionVelocityEnvCfg {
         task_id: TASK_ID.into(),
         sim,
@@ -189,7 +158,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                 },
             ],
         },
-        events,
+        events: humanoid_push_events(),
         rewards: LocomotionRewardsCfg {
             track_lin_vel_xy: Some(WeightedTerm::new(
                 2.5,
@@ -334,19 +303,11 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
 #[must_use]
 pub fn runner_cfg() -> RunnerCfg {
     RunnerCfg {
-        worlds: 512,
-        horizon: 32,
-        regression_rows: 4096,
-        chunk_rows: 16384,
-        updates: 5000,
-        eval_interval: Some(500),
         lr_schedule: LrScheduleCfg::from_scratch_for(5000),
         arch: ArchCfg::recurrent(256)
             .with_obs_norm(true)
             .with_visual(OBS_DEPTH, 64),
-        critic: CriticCfg::default(),
-        experiment_name: Some("g1_stairs_perceptive".into()),
-        default_data: None,
+        ..locomotion_runner_cfg(512, 32, 5000, "g1_stairs_perceptive")
     }
 }
 

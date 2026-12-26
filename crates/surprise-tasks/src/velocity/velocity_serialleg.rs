@@ -3,13 +3,10 @@
 use crate::registry;
 use crate::velocity::cfg::{
     LocomotionCommandsCfg, LocomotionRewardsCfg, LocomotionTerminationsCfg,
-    LocomotionVelocityEnvCfg,
+    LocomotionVelocityEnvCfg, locomotion_runner_cfg, policy_critic_obs, serialleg_critic_terms,
+    serialleg_policy_terms, serialleg_push_events,
 };
-use surprise_lab::envs::manager_based_rl_env_cfg::{
-    EventManagerCfg, EventMode, EventTerm, EventTermCfg, JointMask, ObsGroupCfg,
-    ObservationManagerCfg, PushGate, SimCfg, WeightedTerm,
-};
-use surprise_lab::envs::mdp;
+use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp::commands::VelocityCommandParams;
 use surprise_lab::envs::mdp::rewards::{BaseHeightTargetParams, TrackVelParams};
 use surprise_lab::managers::action_cfg::ActionManagerCfg;
@@ -18,53 +15,13 @@ use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
-use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
-use surprise_rl::{LrScheduleCfg, OBS_CRITIC, OBS_POLICY};
+use surprise_rl::config::RunnerCfg;
 
 pub const TASK_ID: &str = "Surprise-Velocity-SerialLeg-v0";
 
 #[must_use]
 pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     let sim = SimCfg::default();
-    let policy_terms = vec![
-        mdp::observations::projected_gravity("projected_gravity").with_noise(0.05),
-        mdp::observations::base_ang_vel("base_ang_vel", 0.5).with_noise(0.10),
-        mdp::observations::joint_pos_rel("actuated_leg_pos", JointMask::ActuatedPositionOnly)
-            .with_noise(0.01),
-        mdp::observations::joint_pos_sin_cos("wheel_pos_sincos", JointMask::VelocityOnly),
-        mdp::observations::joint_vel("actuated_joint_vel", 0.2, JointMask::ActuatedAll)
-            .with_noise(0.10),
-        mdp::observations::last_action("last_action"),
-        mdp::observations::velocity_command("velocity_command", None),
-    ];
-    let critic_terms = vec![
-        mdp::observations::projected_gravity("projected_gravity"),
-        mdp::observations::base_ang_vel("base_ang_vel", 0.5),
-        mdp::observations::joint_pos_rel("all_joint_pos", JointMask::All),
-        mdp::observations::joint_pos_sin_cos("wheel_pos_sincos", JointMask::VelocityOnly),
-        mdp::observations::joint_vel("all_joint_vel", 0.2, JointMask::All),
-        mdp::observations::last_action("last_action"),
-        mdp::observations::velocity_command("velocity_command", None),
-        mdp::observations::base_lin_vel("base_lin_vel", 1.0),
-        mdp::observations::root_height("root_height"),
-        mdp::observations::domain_context("domain_context"),
-    ];
-    let mut events = EventManagerCfg::standard_reset_dr();
-    events.upsert(EventTermCfg::new(
-        "push_robot",
-        EventMode::Interval {
-            prob_per_step: 0.008,
-        },
-        EventTerm::PushRobot {
-            lin_vel: [0.35, 0.35, 0.05],
-            ang_vel: [0.30, 0.30, 0.35],
-            gate: PushGate::UprightGrounded {
-                min_up_z: 0.80,
-                min_z: 0.14,
-                max_z: 0.40,
-            },
-        },
-    ));
     LocomotionVelocityEnvCfg {
         task_id: TASK_ID.into(),
         sim,
@@ -82,24 +39,12 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
             }),
             ..Default::default()
         },
-        observations: ObservationManagerCfg {
-            enable_corruption: true,
-            groups: vec![
-                ObsGroupCfg {
-                    name: OBS_POLICY.into(),
-                    history_len: 1,
-                    enable_corruption: true,
-                    terms: policy_terms,
-                },
-                ObsGroupCfg {
-                    name: OBS_CRITIC.into(),
-                    history_len: 1,
-                    enable_corruption: false,
-                    terms: critic_terms,
-                },
-            ],
-        },
-        events,
+        observations: policy_critic_obs(
+            serialleg_policy_terms(true),
+            1,
+            serialleg_critic_terms(true),
+        ),
+        events: serialleg_push_events(),
         rewards: LocomotionRewardsCfg {
             track_lin_vel_xy: Some(WeightedTerm::new(
                 2.5,
@@ -145,19 +90,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
 
 #[must_use]
 pub fn runner_cfg() -> RunnerCfg {
-    RunnerCfg {
-        worlds: 256,
-        horizon: 32,
-        regression_rows: 2048,
-        chunk_rows: 16384,
-        updates: 2000,
-        eval_interval: Some(500),
-        lr_schedule: LrScheduleCfg::from_scratch(),
-        arch: ArchCfg::feed_forward(),
-        critic: CriticCfg::default(),
-        experiment_name: Some("serialleg_velocity_flat".into()),
-        default_data: None,
-    }
+    locomotion_runner_cfg(256, 32, 2000, "serialleg_velocity_flat")
 }
 
 pub fn register() {

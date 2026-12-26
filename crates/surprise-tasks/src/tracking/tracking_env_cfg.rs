@@ -388,20 +388,16 @@ pub fn register_plugin() {
 }
 
 /// Builds [`EnvBuildOptions`] for constructing a motion-tracking [`surprise_lab::envs::ManagerBasedRlEnv`],
-/// registering the plugin, injecting `library` under [`EXTRA_MOTION_LIBRARY`], attaching either
-/// [`BeniOnnxBaseController`] or [`MotionReferenceBaseController`], and forwarding `forest`.
+/// registering the plugin, injecting `library` under [`EXTRA_MOTION_LIBRARY`], and attaching either
+/// [`BeniOnnxBaseController`] or [`MotionReferenceBaseController`].
 pub fn build_mimic_env_options(
     library: Arc<MotionLibrary>,
     model: &Model,
     device: &Device,
     base_policy: Option<Arc<BeniOnnxBase>>,
-    forest: Option<Arc<surprise_engine::ForestEngine>>,
 ) -> Result<EnvBuildOptions> {
     register_plugin();
-    let mut options = EnvBuildOptions {
-        forest,
-        ..EnvBuildOptions::default()
-    };
+    let mut options = EnvBuildOptions::default();
     options
         .extras
         .insert(EXTRA_MOTION_LIBRARY.to_owned(), library);

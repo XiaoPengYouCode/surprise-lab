@@ -14,7 +14,8 @@ pub use builder::{
 };
 pub use env_state::EnvState;
 pub use env_view::{
-    ClearanceTarget, EnvView, KinematicsLeaves, compile_clearance_targets, eval_clearance,
+    ClearanceTarget, EnvView, KinematicsLeaves, KinematicsQuery, compile_clearance_targets,
+    eval_clearance,
 };
 pub use manager_based_rl_env::{
     Domain, EnvBuildOptions, ManagerBasedCotangent, ManagerBasedRlEnv, ManagerBasedRlEnvTape,

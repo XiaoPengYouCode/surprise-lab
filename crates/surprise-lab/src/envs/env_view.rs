@@ -7,7 +7,7 @@
 use crate::assets::model::Model;
 use crate::envs::env_state::EnvState;
 use crate::envs::vec_env::Mode;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::managers::action_manager::ActionManager;
 use crate::managers::command_manager::{CommandManager, CommandTerm};
 use crate::managers::observation_manager::TerrainSampler;
@@ -18,6 +18,16 @@ use burn::tensor::{Device, Int, Tensor, TensorData};
 use std::cell::OnceCell;
 use std::sync::Arc;
 use surprise_kernel::random::Key;
+
+/// Object-safe forward-kinematics query interface implemented automatically for every
+/// [`crate::envs::PhysicsBackend`].
+pub trait KinematicsQuery {
+    fn query_kinematics(
+        &self,
+        state: &surprise_engine::State,
+        domain: &surprise_engine::Domain,
+    ) -> Result<Option<surprise_engine::Kinematics>>;
+}
 
 /// Thread-safe cache of detached, non-autodiff per-step intermediates (terrain lookups,
 /// sole-edge cut-off grids, winning 3D obstacle columns) computed during `step_diff` and reused
@@ -126,7 +136,7 @@ pub struct EnvView<'a> {
     pub terrain: Option<&'a TerrainSampler>,
     pub obs_key: Key,
     pub clearance_targets: &'a [ClearanceTarget],
-    pub forest: Option<&'a Arc<surprise_engine::ForestEngine>>,
+    pub kinematics_backend: Option<&'a dyn KinematicsQuery>,
     pub fk_leaves: Option<&'a KinematicsLeaves>,
     pub kin: &'a Kinematics,
     /// `true` when `next` holds the post-physics state prior to `commands.step()`
@@ -162,7 +172,7 @@ impl<'a> EnvView<'a> {
         terrain: Option<&'a TerrainSampler>,
         obs_key: Key,
         clearance_targets: &'a [ClearanceTarget],
-        forest: Option<&'a Arc<surprise_engine::ForestEngine>>,
+        kinematics_backend: Option<&'a dyn KinematicsQuery>,
         fk_leaves: Option<&'a KinematicsLeaves>,
         kin: &'a Kinematics,
     ) -> Self {
@@ -182,7 +192,7 @@ impl<'a> EnvView<'a> {
             terrain,
             obs_key,
             clearance_targets,
-            forest,
+            kinematics_backend,
             fk_leaves,
             kin,
             is_post_step: false,
@@ -385,7 +395,7 @@ impl<'a> EnvView<'a> {
     /// Returns rigid-body kinematics leaves `[N, nb, ...]` when available.
     ///
     /// Prefers pre-injected `self.fk_leaves` (used during differentiable `step_vjp` / `obs_vjp`),
-    /// otherwise lazily runs `ForestEngine::kinematics` once when `next.qpos`/`next.qvel` are
+    /// otherwise lazily queries `self.kinematics_backend` once when `next.qpos`/`next.qvel` are
     /// non-tracked, or returns `Ok(None)` so callers can fall back to pure-Burn kinematics.
     pub fn kinematics_leaves(&self) -> Result<Option<&KinematicsLeaves>> {
         if let Some(leaves) = self.fk_leaves {
@@ -394,7 +404,7 @@ impl<'a> EnvView<'a> {
         if let Some(cached) = self.raw_fk_cache.get() {
             return Ok(Some(cached));
         }
-        if let Some(forest) = self.forest
+        if let Some(backend) = self.kinematics_backend
             && !self.next.qpos.is_tracked()
             && !self.next.qvel.is_tracked()
         {
@@ -407,17 +417,16 @@ impl<'a> EnvView<'a> {
                 friction: self.next.friction.clone().inner(),
                 com: self.next.com.clone().inner(),
             };
-            let k = forest
-                .kinematics(&phys, &domain)
-                .map_err(|err| Error::Backend(Box::new(err)))?;
-            let leaves = KinematicsLeaves {
-                xpos: k.xpos,
-                xquat: k.xquat,
-                cvel: k.cvel,
-                subtree_com: k.subtree_com,
-            };
-            let _ = self.raw_fk_cache.set(leaves);
-            return Ok(self.raw_fk_cache.get());
+            if let Some(k) = backend.query_kinematics(&phys, &domain)? {
+                let leaves = KinematicsLeaves {
+                    xpos: k.xpos,
+                    xquat: k.xquat,
+                    cvel: k.cvel,
+                    subtree_com: k.subtree_com,
+                };
+                let _ = self.raw_fk_cache.set(leaves);
+                return Ok(self.raw_fk_cache.get());
+            }
         }
         Ok(None)
     }

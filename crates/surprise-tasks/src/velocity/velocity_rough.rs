@@ -3,12 +3,10 @@
 use crate::registry;
 use crate::velocity::cfg::{
     LocomotionCommandsCfg, LocomotionRewardsCfg, LocomotionTerminationsCfg,
-    LocomotionVelocityEnvCfg,
+    LocomotionVelocityEnvCfg, humanoid_critic_terms, humanoid_policy_terms, humanoid_push_events,
+    locomotion_runner_cfg, policy_critic_obs,
 };
-use surprise_lab::envs::manager_based_rl_env_cfg::{
-    EventManagerCfg, EventMode, EventTerm, EventTermCfg, JointMask, ObsGroupCfg,
-    ObservationManagerCfg, PushGate, SimCfg, WeightedTerm,
-};
+use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::mdp::commands::VelocityCommandParams;
 use surprise_lab::envs::mdp::rewards::{BaseHeightTargetParams, TrackVelParams};
@@ -18,47 +16,20 @@ use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
-use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
-use surprise_rl::{LrScheduleCfg, OBS_CRITIC, OBS_POLICY};
+use surprise_rl::config::RunnerCfg;
 
 pub const TASK_ID: &str = "Surprise-Velocity-Rough-v0";
 
 #[must_use]
 pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     let sim = SimCfg::default();
-    let policy_terms = vec![
-        mdp::observations::projected_gravity("projected_gravity").with_noise(0.05),
-        mdp::observations::base_ang_vel("base_ang_vel", 0.5).with_noise(0.10),
-        mdp::observations::joint_pos_rel("joint_pos", JointMask::PositionOnly).with_noise(0.01),
-        mdp::observations::joint_vel("joint_vel", 0.2, JointMask::All).with_noise(0.10),
-        mdp::observations::last_action("last_action"),
-        mdp::observations::velocity_command("velocity_command", None),
-    ];
-    let mut critic_terms = policy_terms.clone();
-    for term in &mut critic_terms {
-        term.noise = 0.0;
-    }
-    critic_terms.extend([
-        mdp::observations::base_lin_vel("base_lin_vel", 1.0),
-        mdp::observations::root_height("root_height"),
-        mdp::observations::domain_context("domain_context"),
-        mdp::observations::height_scan("height_scan", [1.2, 0.8], 0.2, 0.75, true),
-    ]);
-    let mut events = EventManagerCfg::standard_reset_dr();
-    events.upsert(EventTermCfg::new(
-        "push_robot",
-        EventMode::Interval {
-            prob_per_step: 0.008,
-        },
-        EventTerm::PushRobot {
-            lin_vel: [0.40, 0.40, 0.08],
-            ang_vel: [0.35, 0.35, 0.40],
-            gate: PushGate::UprightGrounded {
-                min_up_z: 0.80,
-                min_z: 0.10,
-                max_z: 1.50,
-            },
-        },
+    let mut critic_terms = humanoid_critic_terms();
+    critic_terms.push(mdp::observations::height_scan(
+        "height_scan",
+        [1.2, 0.8],
+        0.2,
+        0.75,
+        true,
     ));
     LocomotionVelocityEnvCfg {
         task_id: TASK_ID.into(),
@@ -77,24 +48,8 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
             }),
             ..Default::default()
         },
-        observations: ObservationManagerCfg {
-            enable_corruption: true,
-            groups: vec![
-                ObsGroupCfg {
-                    name: OBS_POLICY.into(),
-                    history_len: 1,
-                    enable_corruption: true,
-                    terms: policy_terms,
-                },
-                ObsGroupCfg {
-                    name: OBS_CRITIC.into(),
-                    history_len: 1,
-                    enable_corruption: false,
-                    terms: critic_terms,
-                },
-            ],
-        },
-        events,
+        observations: policy_critic_obs(humanoid_policy_terms(), 1, critic_terms),
+        events: humanoid_push_events(),
         rewards: LocomotionRewardsCfg {
             track_lin_vel_xy: Some(WeightedTerm::new(
                 2.0,
@@ -140,19 +95,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
 
 #[must_use]
 pub fn runner_cfg() -> RunnerCfg {
-    RunnerCfg {
-        worlds: 512,
-        horizon: 32,
-        regression_rows: 4096,
-        chunk_rows: 16384,
-        updates: 2000,
-        eval_interval: Some(500),
-        lr_schedule: LrScheduleCfg::from_scratch(),
-        arch: ArchCfg::feed_forward(),
-        critic: CriticCfg::default(),
-        experiment_name: Some("g1_velocity_rough".into()),
-        default_data: None,
-    }
+    locomotion_runner_cfg(512, 32, 2000, "g1_velocity_rough")
 }
 
 pub fn register() {

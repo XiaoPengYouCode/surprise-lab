@@ -305,7 +305,7 @@ fn build_mimic_env<B: PhysicsBackend>(
 ) -> TestResult<ManagerBasedRlEnv<B>> {
     let model = Model::new()?;
     let library = Arc::new(fixture(device)?);
-    let options = build_mimic_env_options(library, &model, device, None, None)?;
+    let options = build_mimic_env_options(library, &model, device, None)?;
     let mut env = ManagerBasedRlEnv::with_options(
         backend,
         model,
@@ -728,7 +728,7 @@ fn torso_clearance_and_push_robot_gating() -> TestResult<()> {
     no_clearance.rewards.torso_clearance = None;
     no_clearance.terminations.torso_clearance = None;
     let model_flat = Model::from_spec(&spec)?;
-    let opts_flat = build_mimic_env_options(Arc::clone(&lib), &model_flat, &device, None, None)?;
+    let opts_flat = build_mimic_env_options(Arc::clone(&lib), &model_flat, &device, None)?;
     let mut env_flat = ManagerBasedRlEnv::with_options(
         IdentityPhysicsBackend,
         model_flat,
@@ -761,7 +761,7 @@ fn torso_clearance_and_push_robot_gating() -> TestResult<()> {
     ));
     with_clearance.terminations.torso_clearance = Some(0.002);
     let model_beni = Model::from_spec(&spec)?;
-    let opts_beni = build_mimic_env_options(Arc::clone(&lib), &model_beni, &device, None, None)?;
+    let opts_beni = build_mimic_env_options(Arc::clone(&lib), &model_beni, &device, None)?;
     let mut env_beni = ManagerBasedRlEnv::with_options(
         IdentityPhysicsBackend,
         model_beni,
@@ -801,7 +801,7 @@ fn motion_command_gpu_splice_and_reset_pool_parity() -> TestResult<()> {
 
     let build_env = || -> TestResult<ManagerBasedRlEnv<MockPhysicsBackend>> {
         let model = Model::new()?;
-        let mut options = build_mimic_env_options(Arc::clone(&library), &model, &d, None, None)?;
+        let mut options = build_mimic_env_options(Arc::clone(&library), &model, &d, None)?;
         // Omit base_controller so `ManagerBasedRlEnv::can_use_gpu_reset_pool()` takes the
         // zero-sync GPU `apply_masked_reset_pool_gpu` + `MotionCommand::splice_from_snapshot` path.
         options.base_controller = None;

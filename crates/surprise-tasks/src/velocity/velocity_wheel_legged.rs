@@ -4,12 +4,9 @@
 use crate::registry;
 use crate::velocity::cfg::{
     LocomotionCommandsCfg, LocomotionRewardsCfg, LocomotionTerminationsCfg,
-    LocomotionVelocityEnvCfg,
+    LocomotionVelocityEnvCfg, humanoid_push_events, locomotion_runner_cfg, policy_critic_obs,
 };
-use surprise_lab::envs::manager_based_rl_env_cfg::{
-    EventManagerCfg, EventMode, EventTerm, EventTermCfg, JointMask, ObsGroupCfg,
-    ObservationManagerCfg, PushGate, SimCfg, WeightedTerm,
-};
+use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::mdp::commands::VelocityCommandParams;
 use surprise_lab::envs::mdp::rewards::{
@@ -21,8 +18,7 @@ use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
-use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
-use surprise_rl::{LrScheduleCfg, OBS_CRITIC, OBS_POLICY};
+use surprise_rl::config::RunnerCfg;
 
 pub const TASK_ID: &str = "Surprise-Velocity-WheelLegged-v0";
 
@@ -47,22 +43,6 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
         mdp::observations::root_height("root_height"),
         mdp::observations::domain_context("domain_context"),
     ]);
-    let mut events = EventManagerCfg::standard_reset_dr();
-    events.upsert(EventTermCfg::new(
-        "push_robot",
-        EventMode::Interval {
-            prob_per_step: 0.008,
-        },
-        EventTerm::PushRobot {
-            lin_vel: [0.40, 0.40, 0.08],
-            ang_vel: [0.35, 0.35, 0.40],
-            gate: PushGate::UprightGrounded {
-                min_up_z: 0.80,
-                min_z: 0.10,
-                max_z: 1.50,
-            },
-        },
-    ));
     LocomotionVelocityEnvCfg {
         task_id: TASK_ID.into(),
         sim,
@@ -80,24 +60,8 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
             }),
             ..Default::default()
         },
-        observations: ObservationManagerCfg {
-            enable_corruption: true,
-            groups: vec![
-                ObsGroupCfg {
-                    name: OBS_POLICY.into(),
-                    history_len: 1,
-                    enable_corruption: true,
-                    terms: policy_terms,
-                },
-                ObsGroupCfg {
-                    name: OBS_CRITIC.into(),
-                    history_len: 1,
-                    enable_corruption: false,
-                    terms: critic_terms,
-                },
-            ],
-        },
-        events,
+        observations: policy_critic_obs(policy_terms, 1, critic_terms),
+        events: humanoid_push_events(),
         rewards: LocomotionRewardsCfg {
             track_lin_vel_xy: Some(WeightedTerm::new(
                 2.0,
@@ -152,19 +116,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
 
 #[must_use]
 pub fn runner_cfg() -> RunnerCfg {
-    RunnerCfg {
-        worlds: 256,
-        horizon: 32,
-        regression_rows: 2048,
-        chunk_rows: 16384,
-        updates: 2000,
-        eval_interval: Some(500),
-        lr_schedule: LrScheduleCfg::from_scratch(),
-        arch: ArchCfg::feed_forward(),
-        critic: CriticCfg::default(),
-        experiment_name: Some("beni_velocity".into()),
-        default_data: None,
-    }
+    locomotion_runner_cfg(256, 32, 2000, "beni_velocity")
 }
 
 pub fn register() {

@@ -14,8 +14,6 @@ use burn::store::burn_pack::Tensor as PackTensor;
 use burn::tensor::{Bool, Device, Tensor, TensorData};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use surprise_engine::ForestEngine;
@@ -24,9 +22,7 @@ use surprise_lab::envs::{ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, VecEnv};
 use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt, required_obs};
 use surprise_rl::config::Dimensions;
 use surprise_rl::runner::{EvalReport, TrainingHooks};
-use surprise_rl::{
-    ACTOR_HIDDEN, ActorArch, Checkpoint, Error as RlError, Learner, Result as RlResult, Update,
-};
+use surprise_rl::{ActorArch, Checkpoint, Error as RlError, Learner, Result as RlResult, Update};
 
 /// Returns `true` when `cfg` configures a `"mimic::motion"` command term.
 #[must_use]
@@ -128,14 +124,9 @@ pub fn run_motion_probe(
     }
     disable_timeout_for_clip_eval(&mut probe_cfg);
     probe_cfg.metrics.terms.clear();
-    let options = build_mimic_env_options(
-        library,
-        train_env.model(),
-        train_env.device(),
-        base_policy,
-        Some(train_env.backend().clone()),
-    )
-    .map_err(|e| RlError::Invalid(e.to_string()))?;
+    let options =
+        build_mimic_env_options(library, train_env.model(), train_env.device(), base_policy)
+            .map_err(|e| RlError::Invalid(e.to_string()))?;
     let mut env = ManagerBasedRlEnv::with_options(
         train_env.backend().clone(),
         train_env.model().clone(),
@@ -272,14 +263,9 @@ pub fn run_motion_eval(
     let mut eval_cfg = train_env.env_cfg().clone().into_play();
     disable_timeout_for_clip_eval(&mut eval_cfg);
     disable_mirror_for_eval(&mut eval_cfg);
-    let options = build_mimic_env_options(
-        library,
-        train_env.model(),
-        train_env.device(),
-        base_policy,
-        Some(train_env.backend().clone()),
-    )
-    .map_err(|e| RlError::Invalid(e.to_string()))?;
+    let options =
+        build_mimic_env_options(library, train_env.model(), train_env.device(), base_policy)
+            .map_err(|e| RlError::Invalid(e.to_string()))?;
     let mut env = ManagerBasedRlEnv::with_options(
         train_env.backend().clone(),
         train_env.model().clone(),
@@ -458,26 +444,6 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for TrackingHooks {
             }
         }
         Ok(seconds)
-    }
-
-    fn write_run_artifacts(&self, out_dir: &Path, seed: u64, dims: Dimensions) -> RlResult<()> {
-        let config = include_str!("../../assets/lafan1.toml")
-            .replace(
-                "hidden = [2048, 1024, 512, 256]",
-                &format!("hidden = {:?}", ACTOR_HIDDEN),
-            )
-            .replace("seed = 0\n", &format!("seed = {seed}\n"))
-            .replace(
-                "num_envs = 2048\n",
-                &format!("num_envs = {}\n", dims.worlds),
-            )
-            .replace("horizon = 64\n", &format!("horizon = {}\n", dims.horizon))
-            .replace(
-                "batch = 16384\n",
-                &format!("batch = {}\n", dims.regression_rows),
-            );
-        fs::write(out_dir.join("config.resolved.toml"), config)?;
-        Ok(())
     }
 
     fn before_start(

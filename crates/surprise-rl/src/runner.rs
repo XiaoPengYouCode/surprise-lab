@@ -83,11 +83,6 @@ pub trait TrainingHooks<E: DiffVecEnv> {
         Ok(0.0)
     }
 
-    /// Writes any task-specific resolved config artifacts into the run output directory.
-    fn write_run_artifacts(&self, _out_dir: &Path, _seed: u64, _dims: Dimensions) -> Result<()> {
-        Ok(())
-    }
-
     /// Runs once before the training loop begins (e.g., draws initial frames and resets env).
     fn before_start(
         &mut self,
@@ -522,7 +517,6 @@ impl OnPolicyRunner {
             eprintln!("Action groups: {summary}");
         }
 
-        hooks.write_run_artifacts(&out, seed, cfg.dims)?;
         if let Some(resolved_env_cfg) = env.resolved_config_json() {
             put_json(&out.join("env_cfg.resolved.json"), &resolved_env_cfg)?;
         }

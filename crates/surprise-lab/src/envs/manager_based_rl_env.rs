@@ -11,7 +11,8 @@
 use crate::assets::model::Model;
 use crate::envs::env_state::EnvState;
 use crate::envs::env_view::{
-    ClearanceTarget, DetachedStepCache, EnvView, KinematicsLeaves, compile_clearance_targets,
+    ClearanceTarget, DetachedStepCache, EnvView, KinematicsLeaves, KinematicsQuery,
+    compile_clearance_targets,
 };
 use crate::envs::manager_based_rl_env_cfg::{
     EventMode, ManagerBasedRlEnvCfg, StartupRandomizationParams,
@@ -165,6 +166,16 @@ impl PhysicsBackend for Arc<surprise_engine::ForestEngine> {
     }
 }
 
+impl<B: PhysicsBackend> KinematicsQuery for B {
+    fn query_kinematics(
+        &self,
+        state: &Physics,
+        domain: &Domain,
+    ) -> Result<Option<surprise_engine::Kinematics>> {
+        self.kinematics(state, domain)
+    }
+}
+
 /// Optional runtime extensions and user hooks passed to [`ManagerBasedRlEnv::with_options`].
 #[derive(Default)]
 pub struct EnvBuildOptions {
@@ -175,8 +186,6 @@ pub struct EnvBuildOptions {
     pub custom: CustomTerms,
     /// Optional frozen/residual base controller supplying dynamic per-step PD setpoints.
     pub base_controller: Option<Box<dyn BaseController>>,
-    /// Optional Metal [`surprise_engine::ForestEngine`] handle for lazy [`EnvView`] FK queries.
-    pub forest: Option<Arc<surprise_engine::ForestEngine>>,
 }
 
 fn sanitize(t: Tensor<1>) -> Tensor<1> {
@@ -562,7 +571,6 @@ pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     action_spec: ActionSpec,
     kin: Kinematics,
     clearance_targets: Vec<ClearanceTarget>,
-    forest: Option<Arc<surprise_engine::ForestEngine>>,
     generated_terrain: Option<GeneratedTerrain>,
     terrain: Option<TerrainSampler>,
     needs_kinematics: bool,
@@ -622,7 +630,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     }
 
     /// Builds a [`ManagerBasedRlEnv`] with explicit [`EnvBuildOptions`] (custom closures,
-    /// plugin `extras`, optional [`BaseController`], and optional Metal `ForestEngine`).
+    /// plugin `extras`, and optional [`BaseController`]).
     #[allow(clippy::too_many_arguments)]
     pub fn with_options(
         backend: B,
@@ -860,7 +868,6 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             action_spec,
             kin,
             clearance_targets,
-            forest: options.forest,
             generated_terrain,
             terrain,
             needs_kinematics,
@@ -1477,7 +1484,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             self.terrain.as_ref(),
             obs_key,
             &self.clearance_targets,
-            self.forest.as_ref(),
+            Some(&self.backend),
             fk_leaves,
             &self.kin,
         )

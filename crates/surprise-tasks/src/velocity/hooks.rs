@@ -281,7 +281,6 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for LocomotionEvalHooks
             1,
             train_env.device(),
             EnvBuildOptions {
-                forest: Some(train_env.backend().clone()),
                 custom: self.custom.clone(),
                 ..EnvBuildOptions::default()
             },

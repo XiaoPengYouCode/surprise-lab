@@ -3,9 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 use surprise_lab::envs::manager_based_rl_env_cfg::{
-    CommandManagerCfg, CommandTermCfg, EventManagerCfg, JointMask, ManagerBasedRlEnvCfg,
-    ObservationManagerCfg, RewardManagerCfg, RewardTermCfg, SimCfg, TerminationManagerCfg,
-    TerminationTermCfg, WeightedTerm,
+    CommandManagerCfg, CommandTermCfg, EventManagerCfg, EventMode, EventTerm, EventTermCfg,
+    JointMask, ManagerBasedRlEnvCfg, ObsGroupCfg, ObsTermCfg, ObservationManagerCfg, PushGate,
+    RewardManagerCfg, RewardTermCfg, SimCfg, TerminationManagerCfg, TerminationTermCfg,
+    WeightedTerm,
 };
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::mdp::commands::{
@@ -22,6 +23,8 @@ use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
+use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
+use surprise_rl::{LrScheduleCfg, OBS_CRITIC, OBS_POLICY};
 
 /// Strongly-typed command manager configuration for locomotion tasks.
 ///
@@ -332,5 +335,180 @@ impl LocomotionVelocityEnvCfg {
 impl From<LocomotionVelocityEnvCfg> for ManagerBasedRlEnvCfg {
     fn from(cfg: LocomotionVelocityEnvCfg) -> Self {
         cfg.into_env_cfg()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared composable building blocks for locomotion task presets
+// ---------------------------------------------------------------------------
+
+/// Standard noisy proprioception + velocity command actor terms for humanoid locomotion tasks.
+#[must_use]
+pub fn humanoid_policy_terms() -> Vec<ObsTermCfg> {
+    vec![
+        mdp::observations::projected_gravity("projected_gravity").with_noise(0.05),
+        mdp::observations::base_ang_vel("base_ang_vel", 0.5).with_noise(0.10),
+        mdp::observations::joint_pos_rel("joint_pos", JointMask::PositionOnly).with_noise(0.01),
+        mdp::observations::joint_vel("joint_vel", 0.2, JointMask::All).with_noise(0.10),
+        mdp::observations::last_action("last_action"),
+        mdp::observations::velocity_command("velocity_command", None),
+    ]
+}
+
+/// Noise-free humanoid critic terms (matching [`humanoid_policy_terms`] plus privileged base
+/// velocity, root height, and domain context).
+#[must_use]
+pub fn humanoid_critic_terms() -> Vec<ObsTermCfg> {
+    let mut terms = humanoid_policy_terms();
+    for term in &mut terms {
+        term.noise = 0.0;
+    }
+    terms.extend([
+        mdp::observations::base_lin_vel("base_lin_vel", 1.0),
+        mdp::observations::root_height("root_height"),
+        mdp::observations::domain_context("domain_context"),
+    ]);
+    terms
+}
+
+/// Standard noisy actuated-encoder actor terms for closed-chain SE3 SerialLeg tasks.
+#[must_use]
+pub fn serialleg_policy_terms(include_velocity_cmd: bool) -> Vec<ObsTermCfg> {
+    let mut terms = vec![
+        mdp::observations::projected_gravity("projected_gravity").with_noise(0.05),
+        mdp::observations::base_ang_vel("base_ang_vel", 0.5).with_noise(0.10),
+        mdp::observations::joint_pos_rel("actuated_leg_pos", JointMask::ActuatedPositionOnly)
+            .with_noise(0.01),
+        mdp::observations::joint_pos_sin_cos("wheel_pos_sincos", JointMask::VelocityOnly),
+        mdp::observations::joint_vel("actuated_joint_vel", 0.2, JointMask::ActuatedAll)
+            .with_noise(0.10),
+        mdp::observations::last_action("last_action"),
+    ];
+    if include_velocity_cmd {
+        terms.push(mdp::observations::velocity_command(
+            "velocity_command",
+            None,
+        ));
+    }
+    terms
+}
+
+/// Noise-free privileged critic terms for closed-chain SE3 SerialLeg tasks (full joint state +
+/// optional velocity command + base linear velocity, root height, and domain context).
+#[must_use]
+pub fn serialleg_critic_terms(include_velocity_cmd: bool) -> Vec<ObsTermCfg> {
+    let mut terms = vec![
+        mdp::observations::projected_gravity("projected_gravity"),
+        mdp::observations::base_ang_vel("base_ang_vel", 0.5),
+        mdp::observations::joint_pos_rel("all_joint_pos", JointMask::All),
+        mdp::observations::joint_pos_sin_cos("wheel_pos_sincos", JointMask::VelocityOnly),
+        mdp::observations::joint_vel("all_joint_vel", 0.2, JointMask::All),
+        mdp::observations::last_action("last_action"),
+    ];
+    if include_velocity_cmd {
+        terms.push(mdp::observations::velocity_command(
+            "velocity_command",
+            None,
+        ));
+    }
+    terms.extend([
+        mdp::observations::base_lin_vel("base_lin_vel", 1.0),
+        mdp::observations::root_height("root_height"),
+        mdp::observations::domain_context("domain_context"),
+    ]);
+    terms
+}
+
+/// Builds the standard two-group (`policy` + `critic`) [`ObservationManagerCfg`].
+#[must_use]
+pub fn policy_critic_obs(
+    policy_terms: Vec<ObsTermCfg>,
+    policy_history_len: usize,
+    critic_terms: Vec<ObsTermCfg>,
+) -> ObservationManagerCfg {
+    ObservationManagerCfg {
+        enable_corruption: true,
+        groups: vec![
+            ObsGroupCfg {
+                name: OBS_POLICY.into(),
+                history_len: policy_history_len,
+                enable_corruption: true,
+                terms: policy_terms,
+            },
+            ObsGroupCfg {
+                name: OBS_CRITIC.into(),
+                history_len: 1,
+                enable_corruption: false,
+                terms: critic_terms,
+            },
+        ],
+    }
+}
+
+/// Standard reset DR plus upright-gated interval push perturbation for humanoid / wheel-legged tasks.
+#[must_use]
+pub fn humanoid_push_events() -> EventManagerCfg {
+    let mut events = EventManagerCfg::standard_reset_dr();
+    events.upsert(EventTermCfg::new(
+        "push_robot",
+        EventMode::Interval {
+            prob_per_step: 0.008,
+        },
+        EventTerm::PushRobot {
+            lin_vel: [0.40, 0.40, 0.08],
+            ang_vel: [0.35, 0.35, 0.40],
+            gate: PushGate::UprightGrounded {
+                min_up_z: 0.80,
+                min_z: 0.10,
+                max_z: 1.50,
+            },
+        },
+    ));
+    events
+}
+
+/// Standard reset DR plus upright-gated interval push perturbation for SerialLeg tasks.
+#[must_use]
+pub fn serialleg_push_events() -> EventManagerCfg {
+    let mut events = EventManagerCfg::standard_reset_dr();
+    events.upsert(EventTermCfg::new(
+        "push_robot",
+        EventMode::Interval {
+            prob_per_step: 0.008,
+        },
+        EventTerm::PushRobot {
+            lin_vel: [0.35, 0.35, 0.05],
+            ang_vel: [0.30, 0.30, 0.35],
+            gate: PushGate::UprightGrounded {
+                min_up_z: 0.80,
+                min_z: 0.14,
+                max_z: 0.40,
+            },
+        },
+    ));
+    events
+}
+
+/// Standard feed-forward locomotion [`RunnerCfg`] with `regression_rows = 8 * worlds` and
+/// 500-update periodic deterministic evaluation.
+#[must_use]
+pub fn locomotion_runner_cfg(
+    worlds: usize,
+    horizon: usize,
+    updates: usize,
+    experiment_name: &str,
+) -> RunnerCfg {
+    RunnerCfg {
+        worlds,
+        horizon,
+        regression_rows: (worlds * 8) as u32,
+        chunk_rows: 16384,
+        updates,
+        eval_interval: Some(500),
+        lr_schedule: LrScheduleCfg::from_scratch(),
+        arch: ArchCfg::feed_forward(),
+        critic: CriticCfg::default(),
+        experiment_name: Some(experiment_name.into()),
+        default_data: None,
     }
 }

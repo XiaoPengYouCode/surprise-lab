@@ -195,7 +195,6 @@ impl MotionEvalRuntime {
             &self.shared.model,
             &self.device,
             self.base_policy,
-            Some(self.shared.forest.clone()),
         )?;
         options.custom = custom;
         let env = ManagerBasedRlEnv::with_options(
@@ -296,14 +295,12 @@ fn build_env_runtime_with_base(
             &shared.model,
             &shared.device,
             base_policy.clone(),
-            Some(shared.forest.clone()),
         )?;
         options.custom = custom;
         (options, base_policy)
     } else {
         (
             EnvBuildOptions {
-                forest: Some(shared.forest.clone()),
                 custom,
                 ..EnvBuildOptions::default()
             },
@@ -754,7 +751,6 @@ fn evaluate_impl(
             7,
             &device,
             EnvBuildOptions {
-                forest: Some(env.backend().clone()),
                 custom,
                 ..EnvBuildOptions::default()
             },
