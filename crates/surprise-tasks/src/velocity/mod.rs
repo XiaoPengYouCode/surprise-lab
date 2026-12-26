@@ -4,6 +4,7 @@
 //! `runner_cfg()`, and `register()` so editing one task never affects another.
 
 pub mod cfg;
+pub mod hooks;
 pub mod jump_serialleg;
 pub mod jump_serialleg_rough;
 pub mod locomotion_serialleg_rma;

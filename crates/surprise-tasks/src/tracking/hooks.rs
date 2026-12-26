@@ -1,10 +1,13 @@
 //! Motion-tracking [`TrainingHooks`] implementation, adaptive failure sampler integration,
-//! persistent 150-update probe sweeps, and periodic full-dataset clip evaluation.
+//! 150-update probe sweeps, and periodic full-dataset clip evaluation.
+//!
+//! Temporary probe and evaluation environments share `Arc<ForestEngine>` and `Arc<MotionLibrary>`
+//! with the training environment and are dropped immediately after each sweep to avoid keeping
+//! resident evaluation VRAM allocated between sweeps.
 
 use crate::tracking::base_policy::BeniOnnxBase;
 use crate::tracking::mdp::commands::{FUNC_MOTION, MotionCommand, MotionCommandParams};
 use crate::tracking::mdp::rewards::{FUNC_SOFT_LANDING_ABSORPTION, SoftLandingAbsorptionParams};
-use crate::tracking::motion::Clip;
 use crate::tracking::sampler::{ProbeSchedule, ProbeStart, SAMPLER_BIN_FRAMES, Sampler};
 use crate::tracking::tracking_env_cfg::build_mimic_env_options;
 use burn::store::burn_pack::Tensor as PackTensor;
@@ -20,7 +23,7 @@ use surprise_kernel::random::Key;
 use surprise_lab::envs::{ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, VecEnv};
 use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt, required_obs};
 use surprise_rl::config::Dimensions;
-use surprise_rl::runner::{HookEvalReport, TrainingHooks};
+use surprise_rl::runner::{EvalReport, TrainingHooks};
 use surprise_rl::{
     ACTOR_HIDDEN, ActorArch, Checkpoint, Error as RlError, Learner, Result as RlResult, Update,
 };
@@ -88,302 +91,266 @@ pub fn disable_mirror_for_eval(env_cfg: &mut ManagerBasedRlEnvCfg) {
     }
 }
 
-/// Persistent, reward-free motion probe environment reused across 150-update failure sweeps.
-pub struct PersistentMotionProbeEnv {
-    env: ManagerBasedRlEnv<Arc<ForestEngine>>,
-    worlds: usize,
-}
-
-impl PersistentMotionProbeEnv {
-    pub fn new(
-        train_env: &ManagerBasedRlEnv<Arc<ForestEngine>>,
-        base_policy: Option<Arc<BeniOnnxBase>>,
-        worlds: usize,
-    ) -> RlResult<Self> {
-        if worlds == 0 {
-            return Err(RlError::Invalid(
-                "probe environment requires at least 1 world".into(),
-            ));
-        }
-        let (_, motion_cmd) = train_env
-            .commands()
-            .first_of_type::<MotionCommand>()
-            .ok_or_else(|| RlError::Invalid("missing MotionCommand for probe rollout".into()))?;
-        let mirror_enabled = motion_cmd.mirror_enabled();
-        let library = motion_cmd.library().clone();
-        let mut probe_cfg = train_env.env_cfg().clone().into_play();
-        if mirror_enabled {
-            for entry in &mut probe_cfg.commands.terms {
-                if entry.func == FUNC_MOTION
-                    && let Some(obj) = entry.params.as_object_mut()
-                {
-                    obj.insert("mirror_prob".into(), json!(0.5));
-                }
-            }
-        }
-        disable_timeout_for_clip_eval(&mut probe_cfg);
-        probe_cfg.metrics.terms.clear();
-        let options = build_mimic_env_options(
-            library,
-            train_env.model(),
-            train_env.device(),
-            base_policy,
-            Some(train_env.backend().clone()),
-        )
-        .map_err(|e| RlError::Invalid(e.to_string()))?;
-        let env = ManagerBasedRlEnv::with_options(
-            train_env.backend().clone(),
-            train_env.model().clone(),
-            probe_cfg,
-            worlds,
-            Mode::Eval,
-            0,
-            train_env.device(),
-            options,
-        )?
-        .with_auto_reset(false)
-        .with_skip_critic_obs(true)
-        .with_skip_rewards(true);
-        Ok(Self { env, worlds })
+/// Runs one reward-free motion probe sweep on a temporary environment that shares
+/// `Arc<ForestEngine>` and `Arc<MotionLibrary>` with `train_env` and drops immediately on return.
+pub fn run_motion_probe(
+    train_env: &ManagerBasedRlEnv<Arc<ForestEngine>>,
+    base_policy: Option<Arc<BeniOnnxBase>>,
+    learner: &Learner,
+    drawn: &[ProbeStart],
+) -> RlResult<(Vec<u32>, Vec<bool>)> {
+    let n = drawn.len();
+    if n == 0 {
+        return Err(RlError::Invalid("no probe starts provided".into()));
     }
-
-    pub fn run(
-        &mut self,
-        learner: &Learner,
-        drawn: &[ProbeStart],
-    ) -> RlResult<(Vec<u32>, Vec<bool>)> {
-        let n = drawn.len();
-        if n == 0 {
-            return Err(RlError::Invalid("no probe starts provided".into()));
-        }
-        if n != self.worlds {
-            return Err(RlError::Invalid(format!(
-                "PersistentMotionProbeEnv::run expected {} probe starts, got {n}",
-                self.worlds
-            )));
-        }
-        let horizon = drawn
-            .iter()
-            .map(|p| usize::try_from(p.stop_steps))
-            .try_fold(0usize, |acc, res| res.map(|v| acc.max(v)))?;
-        if horizon == 0 {
-            return Err(RlError::Invalid("no probe steps".into()));
-        }
-        let starts: Vec<u32> = drawn.iter().map(|p| p.start).collect();
-        let mirrored: Vec<bool> = drawn.iter().map(|p| p.mirrored).collect();
-        let (_, probe_mc) = self
-            .env
-            .commands_mut()
-            .first_of_type_mut::<MotionCommand>()
-            .ok_or_else(|| RlError::Invalid("missing MotionCommand on probe environment".into()))?;
-        probe_mc.set_starts_with_mirror(starts, mirrored)?;
-        let mut obs = self.env.reset(None)?;
-
-        let device = self.env.device().clone();
-        let stop_steps_gpu = Tensor::<1>::from_data(
-            TensorData::new(
-                drawn
-                    .iter()
-                    .map(|p| p.stop_steps as f32)
-                    .collect::<Vec<_>>(),
-                [n],
-            ),
-            &device,
-        );
-        let mut live = Tensor::<1, Bool>::from_data(TensorData::new(vec![true; n], [n]), &device);
-        let mut world_steps = Tensor::<1>::zeros([n], &device);
-        let mut world_terminated =
-            Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), &device);
-
-        let ActorArch::DualStream {
-            history_group,
-            goal_group,
-            ..
-        } = &learner.spec().actor
-        else {
-            return Err(RlError::UnsupportedArch {
-                expected: "DualStream",
-                actual: learner.spec().actor.label().into(),
-            });
-        };
-
-        for step in 0..horizon {
-            surprise_rl::signal::check_interrupted()?;
-            let actions = learner.ema_act(
-                required_obs(&obs, history_group)?,
-                required_obs(&obs, goal_group)?,
-            )?;
-            let out = self.env.step(&actions)?;
-            if out.terminated.dims() != [n] || out.truncated.dims() != [n] {
-                return Err(RlError::Invalid(format!(
-                    "probe VecEnv step output length mismatch for {n} envs"
-                )));
-            }
-            world_steps = world_steps + live.clone().float();
-            let newly_term = live.clone().bool_and(out.terminated.clone());
-            world_terminated = world_terminated.bool_or(newly_term);
-            let reached_stop = world_steps.clone().greater_equal(stop_steps_gpu.clone());
-            let done_step = out.terminated.bool_or(out.truncated).bool_or(reached_stop);
-            live = live.bool_and(done_step.bool_not());
-            obs = out.obs;
-            if (step + 1).is_multiple_of(64)
-                && step + 1 < horizon
-                && !live.clone().any().into_scalar::<bool>()
+    let horizon = drawn
+        .iter()
+        .map(|p| usize::try_from(p.stop_steps))
+        .try_fold(0usize, |acc, res| res.map(|v| acc.max(v)))?;
+    if horizon == 0 {
+        return Err(RlError::Invalid("no probe steps".into()));
+    }
+    let (_, motion_cmd) = train_env
+        .commands()
+        .first_of_type::<MotionCommand>()
+        .ok_or_else(|| RlError::Invalid("missing MotionCommand for probe rollout".into()))?;
+    let mirror_enabled = motion_cmd.mirror_enabled();
+    let library = motion_cmd.library().clone();
+    let mut probe_cfg = train_env.env_cfg().clone().into_play();
+    if mirror_enabled {
+        for entry in &mut probe_cfg.commands.terms {
+            if entry.func == FUNC_MOTION
+                && let Some(obj) = entry.params.as_object_mut()
             {
-                break;
+                obj.insert("mirror_prob".into(), json!(0.5));
             }
         }
-        let packed = Tensor::cat(
-            vec![
-                world_steps.unsqueeze_dim::<2>(1),
-                world_terminated.float().unsqueeze_dim::<2>(1),
-            ],
-            1,
-        )
-        .try_into_data()?
-        .try_into_vec::<f32>()?;
-        if packed.len() != n * 2 {
+    }
+    disable_timeout_for_clip_eval(&mut probe_cfg);
+    probe_cfg.metrics.terms.clear();
+    let options = build_mimic_env_options(
+        library,
+        train_env.model(),
+        train_env.device(),
+        base_policy,
+        Some(train_env.backend().clone()),
+    )
+    .map_err(|e| RlError::Invalid(e.to_string()))?;
+    let mut env = ManagerBasedRlEnv::with_options(
+        train_env.backend().clone(),
+        train_env.model().clone(),
+        probe_cfg,
+        n,
+        Mode::Eval,
+        0,
+        train_env.device(),
+        options,
+    )?
+    .with_auto_reset(false)
+    .with_skip_critic_obs(true)
+    .with_skip_rewards(true);
+
+    let starts: Vec<u32> = drawn.iter().map(|p| p.start).collect();
+    let mirrored: Vec<bool> = drawn.iter().map(|p| p.mirrored).collect();
+    let (_, probe_mc) = env
+        .commands_mut()
+        .first_of_type_mut::<MotionCommand>()
+        .ok_or_else(|| RlError::Invalid("missing MotionCommand on probe environment".into()))?;
+    probe_mc.set_starts_with_mirror(starts, mirrored)?;
+    let mut obs = env.reset(None)?;
+
+    let device = env.device().clone();
+    let stop_steps_gpu = Tensor::<1>::from_data(
+        TensorData::new(
+            drawn
+                .iter()
+                .map(|p| p.stop_steps as f32)
+                .collect::<Vec<_>>(),
+            [n],
+        ),
+        &device,
+    );
+    let mut live = Tensor::<1, Bool>::from_data(TensorData::new(vec![true; n], [n]), &device);
+    let mut world_steps = Tensor::<1>::zeros([n], &device);
+    let mut world_terminated =
+        Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), &device);
+
+    let ActorArch::DualStream {
+        history_group,
+        goal_group,
+        ..
+    } = &learner.spec().actor
+    else {
+        return Err(RlError::UnsupportedArch {
+            expected: "DualStream",
+            actual: learner.spec().actor.label().into(),
+        });
+    };
+
+    for step in 0..horizon {
+        surprise_rl::signal::check_interrupted()?;
+        let actions = learner.ema_act(
+            required_obs(&obs, history_group)?,
+            required_obs(&obs, goal_group)?,
+        )?;
+        let out = env.step(&actions)?;
+        if out.terminated.dims() != [n] || out.truncated.dims() != [n] {
             return Err(RlError::Invalid(format!(
-                "probe VecEnv output length mismatch for {n} envs"
+                "probe VecEnv step output length mismatch for {n} envs"
             )));
         }
-        let mut steps_out = Vec::with_capacity(n);
-        let mut terminated_out = Vec::with_capacity(n);
-        for i in 0..n {
-            steps_out.push(packed[2 * i].round() as u32);
-            terminated_out.push(packed[2 * i + 1] > 0.5);
-        }
-        Ok((steps_out, terminated_out))
-    }
-}
-
-/// Persistent full-clip deterministic evaluation environment reused every periodic eval interval.
-pub struct PeriodicMotionEvalEnv {
-    env: ManagerBasedRlEnv<Arc<ForestEngine>>,
-    clips: Vec<Clip>,
-    horizon: usize,
-}
-
-impl PeriodicMotionEvalEnv {
-    pub fn new(
-        train_env: &ManagerBasedRlEnv<Arc<ForestEngine>>,
-        base_policy: Option<Arc<BeniOnnxBase>>,
-    ) -> RlResult<Self> {
-        let (_, motion_cmd) = train_env
-            .commands()
-            .first_of_type::<MotionCommand>()
-            .ok_or_else(|| RlError::Invalid("missing MotionCommand for periodic eval".into()))?;
-        let library = motion_cmd.library().clone();
-        let clips = library.clips.clone();
-        if clips.is_empty() {
-            return Err(RlError::Invalid(
-                "no motion clips available for periodic evaluation".into(),
-            ));
-        }
-        let starts: Vec<u32> = clips.iter().map(|c| c.start).collect();
-        let horizon = usize::try_from(
-            clips
-                .iter()
-                .map(|c| c.frames.saturating_sub(1))
-                .max()
-                .unwrap_or(0),
-        )?;
-        if horizon == 0 {
-            return Err(RlError::Invalid(
-                "motion clips contain no periodic evaluation steps".into(),
-            ));
-        }
-        let mut eval_cfg = train_env.env_cfg().clone().into_play();
-        disable_timeout_for_clip_eval(&mut eval_cfg);
-        disable_mirror_for_eval(&mut eval_cfg);
-        let options = build_mimic_env_options(
-            library,
-            train_env.model(),
-            train_env.device(),
-            base_policy,
-            Some(train_env.backend().clone()),
-        )
-        .map_err(|e| RlError::Invalid(e.to_string()))?;
-        let mut env = ManagerBasedRlEnv::with_options(
-            train_env.backend().clone(),
-            train_env.model().clone(),
-            eval_cfg,
-            starts.len(),
-            Mode::Eval,
-            1,
-            train_env.device(),
-            options,
-        )?
-        .with_auto_reset(false)
-        .with_skip_critic_obs(true);
-        let (_, eval_mc) = env
-            .commands_mut()
-            .first_of_type_mut::<MotionCommand>()
-            .ok_or_else(|| RlError::Invalid("missing MotionCommand on periodic eval env".into()))?;
-        eval_mc.set_starts(starts)?;
-        Ok(Self {
-            env,
-            clips,
-            horizon,
-        })
-    }
-
-    pub fn run(&mut self, learner: &Learner) -> RlResult<HookEvalReport> {
-        let started = Instant::now();
-        let mut hidden = init_hidden_opt(learner, self.env.num_envs(), self.env.device())?;
-        let collector = BpttRolloutCollector::new(self.horizon)?;
-        let summary = collector.eval_episode(&mut self.env, |obs| {
-            eval_act_step(learner, obs, &mut hidden)
-        })?;
-        let eval_s = started.elapsed().as_secs_f64();
-
-        let total_clips = self.clips.len();
-        let mut survived_clips = 0usize;
-        let mut alive_sum = 0.0f64;
-        for ((clip, &steps), &terminated) in self
-            .clips
-            .iter()
-            .zip(&summary.world_steps)
-            .zip(&summary.world_terminated)
+        world_steps = world_steps + live.clone().float();
+        let newly_term = live.clone().bool_and(out.terminated.clone());
+        world_terminated = world_terminated.bool_or(newly_term);
+        let reached_stop = world_steps.clone().greater_equal(stop_steps_gpu.clone());
+        let done_step = out.terminated.bool_or(out.truncated).bool_or(reached_stop);
+        live = live.bool_and(done_step.bool_not());
+        obs = out.obs;
+        if (step + 1).is_multiple_of(64)
+            && step + 1 < horizon
+            && !live.clone().any().into_scalar::<bool>()
         {
-            if !terminated {
-                survived_clips += 1;
-            }
-            let reference_steps = clip.frames.saturating_sub(1).max(1);
-            alive_sum += f64::from(steps) / f64::from(reference_steps);
+            break;
         }
-        let denom = total_clips.max(1) as f64;
-        let survival_rate = survived_clips as f64 / denom;
-        let mean_alive_frac = alive_sum / denom;
-        let mut tracker_scalars = BTreeMap::new();
-        tracker_scalars.insert("survival_rate".to_owned(), survival_rate);
-        tracker_scalars.insert("mean_alive_frac".to_owned(), mean_alive_frac);
-        tracker_scalars.insert(
-            "mean_episode_return".to_owned(),
-            summary.mean_episode_return,
-        );
-        tracker_scalars.insert("mean_step_reward".to_owned(), summary.mean_step_reward);
-        tracker_scalars.insert("eval_s".to_owned(), eval_s);
-        for (k, &v) in &summary.metrics {
-            tracker_scalars.insert(k.clone(), v);
-        }
-        let extra_summary = summary
-            .metrics
-            .get("tracking/joint_abs_err")
-            .map(|err| format!("jnt_err={err:.4}"));
-        Ok(HookEvalReport {
-            survived_clips,
-            total_clips,
-            survival_rate,
-            mean_alive_frac,
-            mean_episode_return: summary.mean_episode_return,
-            mean_step_reward: summary.mean_step_reward,
-            eval_s,
-            metrics: summary.metrics,
-            tracker_scalars,
-            extra_summary,
-        })
     }
+    let packed = Tensor::cat(
+        vec![
+            world_steps.unsqueeze_dim::<2>(1),
+            world_terminated.float().unsqueeze_dim::<2>(1),
+        ],
+        1,
+    )
+    .try_into_data()?
+    .try_into_vec::<f32>()?;
+    if packed.len() != n * 2 {
+        return Err(RlError::Invalid(format!(
+            "probe VecEnv output length mismatch for {n} envs"
+        )));
+    }
+    let mut steps_out = Vec::with_capacity(n);
+    let mut terminated_out = Vec::with_capacity(n);
+    for i in 0..n {
+        steps_out.push(packed[2 * i].round() as u32);
+        terminated_out.push(packed[2 * i + 1] > 0.5);
+    }
+    Ok((steps_out, terminated_out))
+}
+
+/// Runs one full-clip deterministic motion-tracking evaluation on a temporary environment that
+/// shares `Arc<ForestEngine>` and `Arc<MotionLibrary>` with `train_env` and drops immediately on
+/// return, producing a generic [`EvalReport`].
+pub fn run_motion_eval(
+    train_env: &ManagerBasedRlEnv<Arc<ForestEngine>>,
+    base_policy: Option<Arc<BeniOnnxBase>>,
+    learner: &Learner,
+) -> RlResult<EvalReport> {
+    let started = Instant::now();
+    let (_, motion_cmd) = train_env
+        .commands()
+        .first_of_type::<MotionCommand>()
+        .ok_or_else(|| RlError::Invalid("missing MotionCommand for periodic eval".into()))?;
+    let library = motion_cmd.library().clone();
+    let clips = library.clips.clone();
+    if clips.is_empty() {
+        return Err(RlError::Invalid(
+            "no motion clips available for periodic evaluation".into(),
+        ));
+    }
+    let starts: Vec<u32> = clips.iter().map(|c| c.start).collect();
+    let horizon = usize::try_from(
+        clips
+            .iter()
+            .map(|c| c.frames.saturating_sub(1))
+            .max()
+            .unwrap_or(0),
+    )?;
+    if horizon == 0 {
+        return Err(RlError::Invalid(
+            "motion clips contain no periodic evaluation steps".into(),
+        ));
+    }
+    let mut eval_cfg = train_env.env_cfg().clone().into_play();
+    disable_timeout_for_clip_eval(&mut eval_cfg);
+    disable_mirror_for_eval(&mut eval_cfg);
+    let options = build_mimic_env_options(
+        library,
+        train_env.model(),
+        train_env.device(),
+        base_policy,
+        Some(train_env.backend().clone()),
+    )
+    .map_err(|e| RlError::Invalid(e.to_string()))?;
+    let mut env = ManagerBasedRlEnv::with_options(
+        train_env.backend().clone(),
+        train_env.model().clone(),
+        eval_cfg,
+        starts.len(),
+        Mode::Eval,
+        1,
+        train_env.device(),
+        options,
+    )?
+    .with_auto_reset(false)
+    .with_skip_critic_obs(true);
+    let (_, eval_mc) = env
+        .commands_mut()
+        .first_of_type_mut::<MotionCommand>()
+        .ok_or_else(|| RlError::Invalid("missing MotionCommand on periodic eval env".into()))?;
+    eval_mc.set_starts(starts)?;
+
+    let mut hidden = init_hidden_opt(learner, env.num_envs(), env.device())?;
+    let collector = BpttRolloutCollector::new(horizon)?;
+    let summary =
+        collector.eval_episode(&mut env, |obs| eval_act_step(learner, obs, &mut hidden))?;
+    let eval_s = started.elapsed().as_secs_f64();
+
+    let total_clips = clips.len();
+    let mut survived_clips = 0usize;
+    let mut alive_sum = 0.0f64;
+    for ((clip, &steps), &terminated) in clips
+        .iter()
+        .zip(&summary.world_steps)
+        .zip(&summary.world_terminated)
+    {
+        if !terminated {
+            survived_clips += 1;
+        }
+        let reference_steps = clip.frames.saturating_sub(1).max(1);
+        alive_sum += f64::from(steps) / f64::from(reference_steps);
+    }
+    let denom = total_clips.max(1) as f64;
+    let survival_rate = survived_clips as f64 / denom;
+    let mean_alive_frac = alive_sum / denom;
+    let mut scalars = BTreeMap::new();
+    scalars.insert("survived_clips".to_owned(), survived_clips as f64);
+    scalars.insert("total_clips".to_owned(), total_clips as f64);
+    scalars.insert("survival_rate".to_owned(), survival_rate);
+    scalars.insert("mean_alive_frac".to_owned(), mean_alive_frac);
+    scalars.insert(
+        "mean_episode_return".to_owned(),
+        summary.mean_episode_return,
+    );
+    scalars.insert("mean_step_reward".to_owned(), summary.mean_step_reward);
+    scalars.insert("eval_s".to_owned(), eval_s);
+    for (k, &v) in &summary.metrics {
+        scalars.insert(k.clone(), v);
+    }
+    let extra = summary
+        .metrics
+        .get("tracking/joint_abs_err")
+        .map(|err| format!(" jnt_err={err:.4}"))
+        .unwrap_or_default();
+    let report_summary = format!(
+        "surv={survived_clips}/{total_clips} ({:.1}%) alive={mean_alive_frac:.3} ret={:.2} rew={:+.4}{extra}",
+        survival_rate * 100.0,
+        summary.mean_episode_return,
+        summary.mean_step_reward,
+    );
+    Ok(EvalReport {
+        eval_s,
+        scalars,
+        summary: report_summary,
+    })
 }
 
 /// [`TrainingHooks`] implementation for motion-tracking tasks (`Surprise-Mimic-*`), managing
@@ -391,8 +358,6 @@ impl PeriodicMotionEvalEnv {
 pub struct TrackingHooks {
     sampler: Sampler,
     probes: ProbeSchedule,
-    probe_env: Option<Box<PersistentMotionProbeEnv>>,
-    eval_env: Option<Box<PeriodicMotionEvalEnv>>,
     valid: Vec<bool>,
     mirror_enabled: bool,
     bin_prior: Option<Vec<f32>>,
@@ -429,8 +394,6 @@ impl TrackingHooks {
         Ok(Self {
             sampler,
             probes,
-            probe_env: None,
-            eval_env: None,
             valid,
             mirror_enabled,
             bin_prior,
@@ -604,15 +567,9 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for TrackingHooks {
             let probe_start = Instant::now();
             let probe_worlds = self.probes.tile_count().min(dims.worlds);
             let drawn = self.probes.draw_with_stops(probe_worlds);
-            let runner = match &mut self.probe_env {
-                Some(existing) => existing.as_mut(),
-                None => {
-                    let created =
-                        PersistentMotionProbeEnv::new(env, self.base_policy.clone(), probe_worlds)?;
-                    self.probe_env.insert(Box::new(created)).as_mut()
-                }
-            };
-            let (probe_steps, probe_fell) = runner.run(learner, &drawn)?;
+            let (probe_steps, probe_fell) =
+                run_motion_probe(env, self.base_policy.clone(), learner, &drawn)?;
+            env.release_scratch();
             self.sampler
                 .record_probe_starts_with_mirror(&drawn, &probe_steps, &probe_fell, &self.valid)
                 .map_err(|e| RlError::Invalid(e.to_string()))?;
@@ -641,15 +598,12 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for TrackingHooks {
         &mut self,
         env: &mut ManagerBasedRlEnv<Arc<ForestEngine>>,
         learner: &Learner,
-    ) -> RlResult<Option<HookEvalReport>> {
+    ) -> RlResult<Option<EvalReport>> {
         surprise_rl::signal::check_interrupted()?;
-        let evaluator = match &mut self.eval_env {
-            Some(existing) => existing.as_mut(),
-            None => {
-                let created = PeriodicMotionEvalEnv::new(env, self.base_policy.clone())?;
-                self.eval_env.insert(Box::new(created)).as_mut()
-            }
-        };
-        Ok(Some(evaluator.run(learner)?))
+        Ok(Some(run_motion_eval(
+            env,
+            self.base_policy.clone(),
+            learner,
+        )?))
     }
 }

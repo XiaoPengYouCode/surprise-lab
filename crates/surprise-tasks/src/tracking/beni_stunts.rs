@@ -87,6 +87,7 @@ pub fn runner_cfg() -> RunnerCfg {
         regression_rows: 2048,
         chunk_rows: 16384,
         updates: 3000,
+        eval_interval: Some(1000),
         lr_schedule: LrScheduleCfg::from_scratch(),
         arch: ArchCfg::dual_stream(),
         critic: CriticCfg::default(),

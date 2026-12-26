@@ -339,6 +339,7 @@ pub fn runner_cfg() -> RunnerCfg {
         regression_rows: 4096,
         chunk_rows: 16384,
         updates: 5000,
+        eval_interval: Some(500),
         lr_schedule: LrScheduleCfg::from_scratch_for(5000),
         arch: ArchCfg::recurrent(256)
             .with_obs_norm(true)

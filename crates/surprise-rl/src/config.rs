@@ -196,6 +196,10 @@ pub struct RunnerCfg {
     pub regression_rows: u32,
     pub chunk_rows: usize,
     pub updates: usize,
+    /// Optional periodic deterministic evaluation cadence (in updates) during training.
+    /// `None` disables periodic evaluation for this task.
+    #[serde(default)]
+    pub eval_interval: Option<usize>,
     pub lr_schedule: LrScheduleCfg,
     pub arch: ArchCfg,
     pub critic: CriticCfg,
@@ -217,12 +221,20 @@ impl RunnerCfg {
             regression_rows: 8192,
             chunk_rows: 16384,
             updates: UPDATES,
+            eval_interval: Some(1000),
             lr_schedule: LrScheduleCfg::from_scratch(),
             arch: ArchCfg::dual_stream(),
             critic: CriticCfg::default(),
             experiment_name: None,
             default_data: None,
         }
+    }
+
+    /// Sets the periodic deterministic evaluation cadence (in updates), or `None` to disable.
+    #[must_use]
+    pub const fn with_eval_interval(mut self, interval: Option<usize>) -> Self {
+        self.eval_interval = interval;
+        self
     }
 
     /// Sets the default experiment directory / tracker run name.

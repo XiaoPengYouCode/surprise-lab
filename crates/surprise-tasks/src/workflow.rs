@@ -10,6 +10,10 @@ use crate::tracking::hooks::{
 use crate::tracking::mdp::commands::{FUNC_MOTION, MotionCommand, MotionCommandParams};
 use crate::tracking::motion::{Clip, MotionLibrary};
 use crate::tracking::tracking_env_cfg::build_mimic_env_options;
+use crate::velocity::hooks::{
+    LocomotionEvalHooks, base_velocity_2d, eval_command_grid, run_locomotion_grid_eval,
+    velocity_command_params,
+};
 use crate::{Error, Result};
 use burn::tensor::{Bool, Device, Tensor, TensorData};
 use serde_json::json;
@@ -19,23 +23,20 @@ use std::sync::Arc;
 use surprise_engine::ForestEngine;
 use surprise_kernel::random::Key;
 use surprise_lab::assets::Model;
-use surprise_lab::envs::mdp::commands::{
-    JumpCommand, UniformVelocityCommand, VelocityCommandParams,
-};
+use surprise_lab::envs::mdp::commands::{JumpCommand, UniformVelocityCommand};
 use surprise_lab::envs::{
-    EnvBuildOptions, EnvState, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, PhysicsBackend,
-    VecEnv,
+    EnvBuildOptions, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, PhysicsBackend, VecEnv,
 };
 use surprise_lab::managers::{CustomTerms, TerrainSampler};
 use surprise_lab::runtime::{RobotLoadSpec, SharedRuntime, build_shared_runtime};
 use surprise_lab::terrains::TerrainCfg;
-use surprise_lab::utils::geometry::{Kinematics, conjugate, part, rotate, unit_root, yaw};
+use surprise_lab::utils::geometry::{Kinematics, part, rotate};
 use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt};
 use surprise_rl::config::{
     Dimensions, RunnerCfg, RunnerOverrides, TrainSchedule, action_layout_for_env,
 };
 use surprise_rl::io::put_json;
-use surprise_rl::runner::{BackendInfo, NoopHooks, OnPolicyRunner, RunConfig, TrainingHooks};
+use surprise_rl::runner::{BackendInfo, OnPolicyRunner, RunConfig, TrainingHooks};
 use surprise_rl::{Checkpoint, Learner, LrScheduleCfg, RobotMetadata};
 
 /// Resolved task bundle consumed by `train`, `evaluate`, and `record`.
@@ -251,6 +252,12 @@ fn load_motion_eval_runtime(
     })
 }
 
+type BuiltEnvRuntime = (
+    Device,
+    ManagerBasedRlEnv<Arc<ForestEngine>>,
+    Option<Arc<BeniOnnxBase>>,
+);
+
 fn build_env_runtime_with_base(
     data: Option<&Path>,
     robot: RobotConfig<'_>,
@@ -259,11 +266,7 @@ fn build_env_runtime_with_base(
     mode: Mode,
     seed: u64,
     custom: CustomTerms,
-) -> Result<(
-    Device,
-    ManagerBasedRlEnv<Arc<ForestEngine>>,
-    Option<Arc<BeniOnnxBase>>,
-)> {
+) -> Result<BuiltEnvRuntime> {
     crate::register_all_tasks();
     let play = mode == Mode::Eval;
     let shared = build_shared_runtime(robot.load_spec(), env_cfg, play, |cfg| {
@@ -321,15 +324,6 @@ fn build_env_runtime_with_base(
     Ok((device, env, base_policy))
 }
 
-fn velocity_command_params(env_cfg: &ManagerBasedRlEnvCfg) -> Option<VelocityCommandParams> {
-    env_cfg
-        .commands
-        .terms
-        .iter()
-        .find(|c| c.func == surprise_lab::envs::mdp::commands::FUNC_VELOCITY_2D)
-        .and_then(|c| serde_json::from_value(c.params.clone()).ok())
-}
-
 fn command_funcs(env_cfg: &ManagerBasedRlEnvCfg) -> Vec<String> {
     env_cfg
         .commands
@@ -337,14 +331,6 @@ fn command_funcs(env_cfg: &ManagerBasedRlEnvCfg) -> Vec<String> {
         .iter()
         .map(|c| c.func.clone())
         .collect()
-}
-
-fn base_velocity_2d(state: &EnvState) -> (Tensor<2>, Tensor<1>) {
-    let q_root = unit_root(&state.qpos);
-    let v_body = rotate(&conjugate(&yaw(&q_root)), &part(&state.qvel, 0, 3));
-    let v_xy = part(&v_body, 0, 2);
-    let wz = part(&state.qvel, 5, 1).squeeze_dim::<1>(1);
-    (v_xy, wz)
 }
 
 fn root_height_above_ground(qpos: &Tensor<2>, terrain: Option<&TerrainSampler>) -> Tensor<1> {
@@ -510,7 +496,7 @@ fn train_impl(
         dims.worlds,
         Mode::Train,
         schedule.seed,
-        custom,
+        custom.clone(),
     )?;
     let backend_info = forest_backend_info(env.backend());
     let policy_spec = resolved.runner_cfg.policy_spec_for_env(&env)?;
@@ -529,6 +515,7 @@ fn train_impl(
         output_root,
     )
     .with_chunk_rows(chunk_rows)
+    .with_eval_interval(resolved.runner_cfg.eval_interval)
     .with_lr_schedule(resolved.runner_cfg.lr_schedule)
     .with_seed(schedule.seed)
     .with_start_mode(start_mode)
@@ -538,51 +525,14 @@ fn train_impl(
     .with_nominal_z(env.nominal_z())
     .with_num_actuators(env.model().num_actuators());
 
-    let mut hooks: Box<dyn TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>>> =
-        if env.commands().first_of_type::<MotionCommand>().is_some() {
-            Box::new(TrackingHooks::from_env(&env, schedule.seed, base_policy)?)
-        } else {
-            Box::new(NoopHooks)
-        };
+    let mut hooks: Box<dyn TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>>> = if is_motion {
+        Box::new(TrackingHooks::from_env(&env, schedule.seed, base_policy)?)
+    } else {
+        Box::new(LocomotionEvalHooks::new(custom))
+    };
 
     OnPolicyRunner::new(run_cfg)?.run_with_hooks(&mut env, &device, hooks.as_mut())?;
     Ok(())
-}
-
-fn eval_command_grid(env_cfg: &ManagerBasedRlEnvCfg) -> Vec<(&'static str, [f32; 3])> {
-    let Some(params) = velocity_command_params(env_cfg) else {
-        return [
-            "nominal_0",
-            "nominal_1",
-            "nominal_2",
-            "nominal_3",
-            "nominal_4",
-            "nominal_5",
-            "nominal_6",
-            "nominal_7",
-        ]
-        .into_iter()
-        .map(|name| (name, [0.0, 0.0, 0.0]))
-        .collect();
-    };
-    let vx = params.lin_vel_x;
-    let vy = params.lin_vel_y;
-    let wz = params.ang_vel_z;
-    let mut cmds = vec![
-        ("stand", [0.0, 0.0, 0.0]),
-        ("fwd_slow", [vx[1] * 0.4, 0.0, 0.0]),
-        ("fwd_fast", [vx[1] * 0.75, 0.0, 0.0]),
-        ("backward", [vx[0] * 0.5, 0.0, 0.0]),
-        ("turn_left", [0.0, 0.0, wz[1] * 0.6]),
-        ("turn_right", [0.0, 0.0, wz[0] * 0.6]),
-        ("arc_left", [vx[1] * 0.5, 0.0, wz[1] * 0.5]),
-        ("arc_right", [vx[1] * 0.5, 0.0, wz[0] * 0.5]),
-    ];
-    if (vy[1] - vy[0]).abs() > 1e-3 {
-        cmds.push(("strafe_left", [0.0, vy[1] * 0.6, 0.0]));
-        cmds.push(("strafe_right", [0.0, vy[0] * 0.6, 0.0]));
-    }
-    cmds
 }
 
 /// Evaluates a saved policy for any registered task.
@@ -748,59 +698,17 @@ fn evaluate_impl(
     let mut learner = Learner::with_spec(0, spec, &device)?.with_robot_metadata(meta.clone());
     learner.load_policy(checkpoint)?;
 
-    let has_vel = env
-        .commands()
-        .first_of_type::<UniformVelocityCommand>()
-        .is_some();
     let has_jump = env.commands().first_of_type::<JumpCommand>().is_some();
-
-    if let TerrainCfg::Generator(gen_cfg) = &env.env_cfg().terrain
-        && gen_cfg.curriculum
-        && gen_cfg.num_rows > 1
-    {
-        env.set_terrain_level_all(gen_cfg.num_rows - 1);
-    }
-    let init_obs = if has_vel {
-        let flat: Vec<f32> = grid.iter().flat_map(|(_, c)| *c).collect();
-        let cmd_tensor = Tensor::from_data(TensorData::new(flat, [n, 3]), &device);
-        env.reset_with_velocity_commands(cmd_tensor, None)?
-    } else {
-        env.reset(None)?
-    };
-    let mut hidden = init_hidden_opt(&learner, n, &device)?;
-
-    let horizon = env.env_cfg().sim.resolved_eval_horizon();
-    let mut lin_sq_sum = vec![0.0f64; n];
-    let mut ang_sq_sum = vec![0.0f64; n];
-    let collector = BpttRolloutCollector::new(horizon)?;
-    let summary = collector.eval_from_obs_with_hook(
-        &mut env,
-        init_obs,
-        |obs| eval_act_step(&learner, obs, &mut hidden),
-        |env_ref, live| {
-            let (v_xy, wz) = base_velocity_2d(env_ref.state());
-            let vel = Tensor::cat(vec![v_xy, wz.unsqueeze_dim::<2>(1)], 1)
-                .try_into_data()?
-                .try_into_vec::<f32>()?;
-            if vel.len() != n * 3 {
-                return Err(surprise_rl::Error::Invalid(format!(
-                    "velocity eval readback length mismatch for {n} envs"
-                )));
-            }
-            for i in 0..n {
-                if !live[i] {
-                    continue;
-                }
-                let cmd = grid[i].1;
-                let dx = f64::from(vel[3 * i] - cmd[0]);
-                let dy = f64::from(vel[3 * i + 1] - cmd[1]);
-                let dw = f64::from(vel[3 * i + 2] - cmd[2]);
-                lin_sq_sum[i] += dx * dx + dy * dy;
-                ang_sq_sum[i] += dw * dw;
-            }
-            Ok(())
-        },
-    )?;
+    let outcome = run_locomotion_grid_eval(&mut env, &learner, &grid)?;
+    let has_vel = outcome.has_vel;
+    let horizon = outcome.horizon;
+    let survived = outcome.survived();
+    let total_steps = outcome.total_steps();
+    let lin_vel_rmse = outcome.lin_vel_rmse();
+    let ang_vel_rmse = outcome.ang_vel_rmse();
+    let summary = outcome.summary;
+    let lin_sq_sum = outcome.lin_sq_sum;
+    let ang_sq_sum = outcome.ang_sq_sum;
 
     let per_command: Vec<_> = (0..n)
         .map(|i| {
@@ -817,9 +725,6 @@ fn evaluate_impl(
             })
         })
         .collect();
-    let survived = n.saturating_sub(summary.terminated_count);
-    let total_steps: u64 = summary.world_steps.iter().map(|&s| u64::from(s)).sum();
-    let denom = total_steps.max(1) as f64;
     let task_id = env.env_cfg().task_id.clone();
     let cmds = command_funcs(env.env_cfg());
 
@@ -969,8 +874,8 @@ fn evaluate_impl(
             "mean_steps": total_steps as f64 / n as f64,
             "mean_episode_return": summary.mean_episode_return,
             "mean_step_reward": summary.mean_step_reward,
-            "lin_vel_rmse": (lin_sq_sum.iter().sum::<f64>() / denom).sqrt(),
-            "ang_vel_rmse": (ang_sq_sum.iter().sum::<f64>() / denom).sqrt(),
+            "lin_vel_rmse": lin_vel_rmse,
+            "ang_vel_rmse": ang_vel_rmse,
         },
         "per_command": per_command,
         "metrics": summary.metrics,

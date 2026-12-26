@@ -18,8 +18,8 @@ use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
-use surprise_rl::LrScheduleCfg;
 use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
+use surprise_rl::{LrScheduleCfg, OBS_CRITIC, OBS_POLICY};
 
 pub const TASK_ID: &str = "Surprise-StandUp-SerialLeg-v0";
 
@@ -87,13 +87,13 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
             enable_corruption: true,
             groups: vec![
                 ObsGroupCfg {
-                    name: "policy".into(),
+                    name: OBS_POLICY.into(),
                     history_len: 1,
                     enable_corruption: true,
                     terms: policy_terms,
                 },
                 ObsGroupCfg {
-                    name: "critic".into(),
+                    name: OBS_CRITIC.into(),
                     history_len: 1,
                     enable_corruption: false,
                     terms: critic_terms,
@@ -141,6 +141,7 @@ pub fn runner_cfg() -> RunnerCfg {
         regression_rows: 2048,
         chunk_rows: 16384,
         updates: 1500,
+        eval_interval: Some(500),
         lr_schedule: LrScheduleCfg::from_scratch(),
         arch: ArchCfg::feed_forward()
             .with_hidden([256, 128, 64])

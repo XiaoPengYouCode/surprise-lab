@@ -29,21 +29,6 @@ use surprise_kernel::random::Key;
 use surprise_lab::envs::DiffVecEnv;
 use surprise_lab::managers::CurriculumState;
 
-/// Default periodic evaluation interval (in updates) passed to [`TrainingHooks::on_periodic_eval`].
-pub const PERIODIC_EVAL_EVERY: usize = 1000;
-
-/// Returns the JSON curriculum sidecar path associated with a `.bpk` checkpoint.
-#[must_use]
-pub fn curriculum_sidecar_path(ckpt_path: &Path) -> PathBuf {
-    if ckpt_path.extension().and_then(|ext| ext.to_str()) == Some("bpk") {
-        ckpt_path.with_extension("curriculum.json")
-    } else {
-        let mut os = ckpt_path.as_os_str().to_os_string();
-        os.push(".curriculum.json");
-        PathBuf::from(os)
-    }
-}
-
 /// How an [`OnPolicyRunner`] training session initializes learner weights and iteration state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -57,21 +42,31 @@ pub enum StartMode {
     Resume(PathBuf),
 }
 
-/// Optional periodic evaluation summary returned by [`TrainingHooks::on_periodic_eval`].
+/// Returns the JSON curriculum sidecar path associated with a `.bpk` checkpoint.
+#[must_use]
+pub fn curriculum_sidecar_path(ckpt_path: &Path) -> PathBuf {
+    if ckpt_path.extension().and_then(|ext| ext.to_str()) == Some("bpk") {
+        ckpt_path.with_extension("curriculum.json")
+    } else {
+        let mut os = ckpt_path.as_os_str().to_os_string();
+        os.push(".curriculum.json");
+        PathBuf::from(os)
+    }
+}
+
+/// Generic task-defined periodic evaluation report returned by
+/// [`TrainingHooks::on_periodic_eval`].
+///
+/// Tasks populate their own scalar metrics and one-line console summary so [`OnPolicyRunner`]
+/// remains completely free of task-specific concepts.
 #[derive(Clone, Debug)]
-pub struct HookEvalReport {
-    pub survived_clips: usize,
-    pub total_clips: usize,
-    pub survival_rate: f64,
-    pub mean_alive_frac: f64,
-    pub mean_episode_return: f64,
-    pub mean_step_reward: f64,
+pub struct EvalReport {
+    /// Wall-clock evaluation duration in seconds.
     pub eval_s: f64,
-    pub metrics: BTreeMap<String, f64>,
-    pub tracker_scalars: BTreeMap<String, f64>,
-    /// Optional task-specific suffix appended to the periodic eval summary log line
-    /// (for example, `"jnt_err=0.0412"`).
-    pub extra_summary: Option<String>,
+    /// Scalar metrics logged to the experiment tracker and `eval_history.jsonl`.
+    pub scalars: BTreeMap<String, f64>,
+    /// Single-line human-readable summary printed to stderr alongside the update header.
+    pub summary: String,
 }
 
 /// Optional task-specific callbacks injected into [`OnPolicyRunner::run_with_hooks`].
@@ -146,12 +141,8 @@ pub trait TrainingHooks<E: DiffVecEnv> {
         false
     }
 
-    /// Runs every [`PERIODIC_EVAL_EVERY`] updates when supported by the task.
-    fn on_periodic_eval(
-        &mut self,
-        _env: &mut E,
-        _learner: &Learner,
-    ) -> Result<Option<HookEvalReport>> {
+    /// Runs every [`RunConfig::eval_interval`] updates when configured and supported by the task.
+    fn on_periodic_eval(&mut self, _env: &mut E, _learner: &Learner) -> Result<Option<EvalReport>> {
         Ok(None)
     }
 }
@@ -207,6 +198,7 @@ pub struct RunConfig {
     pub dims: Dimensions,
     pub chunk_rows: usize,
     pub updates: usize,
+    pub eval_interval: Option<usize>,
     pub lr_schedule: LrScheduleCfg,
     pub output_root: PathBuf,
     pub seed: u64,
@@ -238,6 +230,7 @@ impl RunConfig {
             dims,
             chunk_rows: 16384,
             updates,
+            eval_interval: None,
             lr_schedule: LrScheduleCfg::from_scratch(),
             output_root: output_root.into(),
             seed: 0,
@@ -254,6 +247,12 @@ impl RunConfig {
     #[must_use]
     pub const fn with_chunk_rows(mut self, chunk_rows: usize) -> Self {
         self.chunk_rows = chunk_rows;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_eval_interval(mut self, interval: Option<usize>) -> Self {
+        self.eval_interval = interval;
         self
     }
 
@@ -355,6 +354,12 @@ impl RunConfig {
             return Err(Error::InvalidSchedule {
                 field: "until_update",
                 reason: format!("must be in 1..={UPDATES}"),
+            });
+        }
+        if self.eval_interval == Some(0) {
+            return Err(Error::InvalidSchedule {
+                field: "eval_interval",
+                reason: "must be > 0 when set".into(),
             });
         }
         Ok(())
@@ -562,6 +567,7 @@ impl OnPolicyRunner {
             "training_physics": cfg.backend.label,
             "learner": "Burn",
             "updates": until,
+            "eval_interval": cfg.eval_interval,
             "worlds": cfg.dims.worlds,
             "horizon": cfg.dims.horizon,
             "regression_rows": cfg.dims.regression_rows,
@@ -778,29 +784,19 @@ impl OnPolicyRunner {
                         put_json(&curriculum_sidecar_path(&ckpt_path), &curr_state)?;
                     }
                 }
-                if (it + 1).is_multiple_of(PERIODIC_EVAL_EVERY)
+                if let Some(every) = cfg.eval_interval
+                    && (it + 1).is_multiple_of(every)
                     && let Some(report) = hooks.on_periodic_eval(env, &learner)?
                 {
                     env.release_scratch();
-                    tracker.log_eval(it, elapsed_s, learner.env_steps(), &report.tracker_scalars);
-                    let extra = report
-                        .extra_summary
-                        .as_deref()
-                        .map(|s| format!(" {s}"))
-                        .unwrap_or_default();
-                    let eval_line = format!(
-                        "eval upd {:4}/{:<4} surv={}/{} ({:.1}%) alive={:.3} ret={:.2} rew={:+.4}{extra} ({:.2}s)",
+                    tracker.log_eval(it, elapsed_s, learner.env_steps(), &report.scalars);
+                    eprintln!(
+                        "eval upd {:4}/{:<4} {} ({:.2}s)",
                         it + 1,
                         until,
-                        report.survived_clips,
-                        report.total_clips,
-                        report.survival_rate * 100.0,
-                        report.mean_alive_frac,
-                        report.mean_episode_return,
-                        report.mean_step_reward,
+                        report.summary,
                         report.eval_s,
                     );
-                    eprintln!("{eval_line}");
                     let mut eval_log = OpenOptions::new()
                         .create(true)
                         .append(true)
@@ -811,14 +807,9 @@ impl OnPolicyRunner {
                         json!({
                             "update": it,
                             "env_steps": learner.env_steps(),
-                            "survived_clips": report.survived_clips,
-                            "total_clips": report.total_clips,
-                            "survival_rate": report.survival_rate,
-                            "mean_alive_frac": report.mean_alive_frac,
-                            "mean_episode_return": report.mean_episode_return,
-                            "mean_step_reward": report.mean_step_reward,
                             "eval_s": report.eval_s,
-                            "metrics": report.metrics,
+                            "summary": report.summary,
+                            "scalars": report.scalars,
                         })
                     )?;
                     eval_log.flush()?;
@@ -980,6 +971,7 @@ mod tests {
             regression_rows: 4,
             chunk_rows: 4,
             updates: 1,
+            eval_interval: None,
             lr_schedule: LrScheduleCfg::from_scratch(),
             arch: ArchCfg::recurrent(8)
                 .with_hidden([8, 0, 0])

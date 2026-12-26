@@ -356,13 +356,17 @@ impl Task<'_> {
                 for t in registry::list() {
                     let runner = t.runner_cfg();
                     let exp_name = runner.experiment_name.as_deref().unwrap_or(t.id.as_str());
+                    let eval_suffix = runner
+                        .eval_interval
+                        .map(|n| format!(" eval={n}"))
+                        .unwrap_or_default();
                     let data_suffix = runner
                         .default_data
                         .as_deref()
                         .map(|d| format!(" | data={d}"))
                         .unwrap_or_default();
                     println!(
-                        "{}\n  robot: {} | arch={} updates={} worlds={} horizon={} reg_rows={} obs_norm={} | exp={exp_name}{data_suffix}\n  {}\n",
+                        "{}\n  robot: {} | arch={} updates={} worlds={} horizon={} reg_rows={} obs_norm={}{eval_suffix} | exp={exp_name}{data_suffix}\n  {}\n",
                         t.id,
                         t.default_robot,
                         runner.arch.label(),

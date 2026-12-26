@@ -19,9 +19,9 @@ use std::sync::{Arc, Once};
 use surprise_lab::assets::Model;
 use surprise_lab::envs::mdp::rewards::TorsoClearanceParams;
 use surprise_lab::envs::{
-    CommandManagerCfg, EnvBuildOptions, EventManagerCfg, EventMode, EventTerm, EventTermCfg,
-    ManagerBasedRlEnvCfg, ObsGroupCfg, ObservationManagerCfg, PushGate, RewardManagerCfg,
-    RewardTermCfg, SimCfg, TerminationManagerCfg, TerminationTermCfg, WeightedTerm,
+    CommandManagerCfg, EnvBuildOptions, EventManagerCfg, ManagerBasedRlEnvCfg, ObsGroupCfg,
+    ObservationManagerCfg, RewardManagerCfg, RewardTermCfg, SimCfg, TerminationManagerCfg,
+    TerminationTermCfg, WeightedTerm,
 };
 use surprise_lab::managers::{
     ActionManagerCfg, BaseController, CurriculumManagerCfg, MetricsManagerCfg,
@@ -29,6 +29,7 @@ use surprise_lab::managers::{
 use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
+use surprise_rl::{OBS_CRITIC, OBS_GOAL, OBS_HISTORY};
 
 fn humanoid_default_sampling() -> MotionSamplingCfg {
     MotionSamplingCfg::weighted_groups([
@@ -244,9 +245,8 @@ impl TrackingTerminationsCfg {
 /// Strongly-typed whole-body motion-tracking environment configuration, mirroring BeyondMimic's
 /// `@configclass TrackingEnvCfg` (`whole_body_tracking/tasks/tracking/tracking_env_cfg.py`).
 ///
-/// Prefer mutating fields directly or composing helpers (`enable_grounded_shaping`,
-/// `enable_upright_push`) and lowering via [`Self::into_env_cfg`] / `From<TrackingEnvCfg>` instead
-/// of string-keyed patching.
+/// Construct declarative task configs directly and lower via [`Self::into_env_cfg`] /
+/// `From<TrackingEnvCfg>`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackingEnvCfg {
     pub task_id: String,
@@ -318,58 +318,6 @@ impl TrackingEnvCfg {
         }
     }
 
-    /// Enables pelvis and foot orientation shaping rewards.
-    pub fn enable_grounded_shaping(&mut self) {
-        self.rewards.pelvis_ori = Some(WeightedTerm::new(0.5, StdParams { std: 0.25 }));
-        self.rewards.foot_ori = Some(WeightedTerm::new(0.4, StdParams { std: 0.25 }));
-    }
-
-    /// Upserts the BeyondMimic-style upright periodic `push_robot` interval event.
-    pub fn enable_upright_push(&mut self) {
-        self.events.upsert(EventTermCfg::new(
-            "push_robot",
-            EventMode::Interval {
-                prob_per_step: 0.01,
-            },
-            EventTerm::PushRobot {
-                lin_vel: [0.45, 0.45, 0.10],
-                ang_vel: [0.40, 0.40, 0.50],
-                gate: PushGate::UprightGrounded {
-                    min_up_z: 0.85,
-                    min_z: 0.58,
-                    max_z: 0.92,
-                },
-            },
-        ));
-    }
-
-    /// Enables 50% on-the-fly sagittal-plane trajectory mirroring (1× `MotionLibrary` VRAM,
-    /// robot-agnostic) during training resets. Stripped automatically by [`Self::into_play`].
-    pub fn enable_motion_mirroring(&mut self) {
-        self.motion.mirror_prob = 0.5;
-    }
-
-    /// Sets an explicit sagittal-plane trajectory mirroring probability in `[0.0, 1.0]`.
-    /// Stripped automatically by [`Self::into_play`].
-    pub fn set_motion_mirror_prob(&mut self, prob: f32) {
-        self.motion.mirror_prob = prob;
-    }
-
-    /// Configures the motion sampling prior strategy (`UniformBins`, `UniformClips`, or
-    /// `WeightedGroups`) on `self.motion.sampling`.
-    pub fn set_motion_sampling(&mut self, sampling: MotionSamplingCfg) {
-        self.motion.sampling = sampling;
-    }
-
-    /// Configures named weighted sampling groups across heterogeneous datasets (e.g. LAFAN1,
-    /// OmniXtreme, stand-balance) directly in the task definition.
-    pub fn set_motion_sampling_groups(
-        &mut self,
-        groups: impl IntoIterator<Item = MotionSamplingGroup>,
-    ) {
-        self.motion.sampling = MotionSamplingCfg::weighted_groups(groups);
-    }
-
     /// Lowers this typed tracking configuration into a unified [`ManagerBasedRlEnvCfg`].
     #[must_use]
     pub fn into_env_cfg(self) -> ManagerBasedRlEnvCfg {
@@ -388,19 +336,19 @@ impl TrackingEnvCfg {
                 enable_corruption: self.enable_corruption,
                 groups: vec![
                     ObsGroupCfg {
-                        name: "history".into(),
+                        name: OBS_HISTORY.into(),
                         history_len: self.history_len,
                         enable_corruption: self.enable_corruption,
                         terms: vec![mdp::observations::proprio("proprio")],
                     },
                     ObsGroupCfg {
-                        name: "goal".into(),
+                        name: OBS_GOAL.into(),
                         history_len: 1,
                         enable_corruption: self.enable_corruption,
                         terms: vec![mdp::observations::motion_goal("goal")],
                     },
                     ObsGroupCfg {
-                        name: "critic".into(),
+                        name: OBS_CRITIC.into(),
                         history_len: 1,
                         enable_corruption: false,
                         terms: vec![mdp::observations::motion_critic("critic")],
