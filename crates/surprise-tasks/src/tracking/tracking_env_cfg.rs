@@ -8,7 +8,6 @@
 //! [`surprise_lab::envs::ManagerBasedRlEnv`].
 
 use crate::Result;
-use crate::registry;
 use crate::tracking::base_policy::{BeniOnnxBase, BeniOnnxBaseController};
 use crate::tracking::mdp;
 use crate::tracking::mdp::commands::{
@@ -35,15 +34,6 @@ use surprise_lab::managers::{
 use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
-use surprise_rl::LrScheduleCfg;
-use surprise_rl::config::RunnerCfg;
-
-/// Unitree G1 whole-body motion tracking with pelvis orientation and foot contact/landing shaping.
-pub const TASK_UNITREE_G1_GROUNDED: &str = "Surprise-Mimic-Unitree-G1-Grounded-v0";
-/// RoboParty RP1 whole-body motion tracking (grounded shaping, 50% mirroring, 70:30 LAFAN1:OmniXtreme).
-pub const TASK_ROBO_PARTY_RP1_GROUNDED: &str = "Surprise-Mimic-Robo-Party-RP1-Grounded-v0";
-/// Wheeled-legged Beni stunt tracking with upper-body clearance guard and soft-landing absorption.
-pub const TASK_BENI_STUNTS: &str = "Surprise-Mimic-Beni-Stunts-v0";
 
 fn humanoid_default_sampling() -> MotionSamplingCfg {
     MotionSamplingCfg::weighted_groups([
@@ -333,52 +323,6 @@ impl TrackingEnvCfg {
         }
     }
 
-    /// Unitree G1 whole-body motion tracking with pelvis and foot orientation shaping
-    /// (`Surprise-Mimic-Unitree-G1-Grounded-v0`).
-    #[must_use]
-    pub fn unitree_g1_grounded() -> Self {
-        let mut cfg = Self::flat();
-        cfg.task_id = TASK_UNITREE_G1_GROUNDED.into();
-        cfg.enable_grounded_shaping();
-        cfg
-    }
-
-    /// RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping,
-    /// 50% on-the-fly sagittal mirroring, and 70:30 LAFAN1:OmniXtreme group sampling
-    /// (`Surprise-Mimic-Robo-Party-RP1-Grounded-v0`).
-    #[must_use]
-    pub fn robo_party_rp1_grounded() -> Self {
-        let mut cfg = Self::unitree_g1_grounded();
-        cfg.task_id = TASK_ROBO_PARTY_RP1_GROUNDED.into();
-        cfg
-    }
-
-    /// Wheeled-legged Beni stunt tracking with upper-body clearance guard and soft-landing bonuses
-    /// (`Surprise-Mimic-Beni-Stunts-v0`).
-    #[must_use]
-    pub fn beni_stunts() -> Self {
-        let mut cfg = Self::flat();
-        cfg.task_id = TASK_BENI_STUNTS.into();
-        cfg.motion.mirror_prob = 0.0;
-        cfg.motion.sampling = MotionSamplingCfg::default();
-        cfg.motion.compute_settle_mask = true;
-        cfg.rewards.joint_limit = Some(-3.0);
-        cfg.rewards.torso_clearance = Some(WeightedTerm::new(
-            -1.0,
-            TorsoClearanceParams {
-                margin: 0.014,
-                linear: 0.08,
-                quadratic: 0.16,
-            },
-        ));
-        cfg.rewards.soft_landing = Some(WeightedTerm::new(
-            1.0,
-            SoftLandingAbsorptionParams::default(),
-        ));
-        cfg.terminations.torso_clearance = Some(0.002);
-        cfg
-    }
-
     /// Enables pelvis and foot orientation shaping rewards.
     pub fn enable_grounded_shaping(&mut self) {
         self.rewards.pelvis_ori = Some(WeightedTerm::new(0.5, StdParams { std: 0.25 }));
@@ -492,106 +436,12 @@ impl From<TrackingEnvCfg> for ManagerBasedRlEnvCfg {
     }
 }
 
-fn runner_unitree_g1_grounded() -> RunnerCfg {
-    RunnerCfg {
-        experiment_name: Some("unitree_g1_mimic_grounded".into()),
-        default_data: Some("datasets/retargeted/unitree_g1".into()),
-        ..RunnerCfg::humanoid_default()
-    }
-}
-
-fn runner_rp1_grounded() -> RunnerCfg {
-    RunnerCfg {
-        experiment_name: Some("robo_party_rp1_mimic_grounded".into()),
-        default_data: Some("datasets/retargeted/roboparty_rp1".into()),
-        ..RunnerCfg::humanoid_default()
-    }
-}
-
-fn runner_beni_stunts() -> RunnerCfg {
-    RunnerCfg {
-        worlds: 256,
-        horizon: 32,
-        regression_rows: 2048,
-        chunk_rows: 16384,
-        updates: 3000,
-        lr_schedule: LrScheduleCfg::from_scratch(),
-        obs_normalization: false,
-        actor_hidden: None,
-        critic_hidden: None,
-        recurrent_hidden: None,
-        depth_latent_dim: None,
-        experiment_name: Some("beni_stunts".into()),
-        default_data: None,
-    }
-}
-
-/// Registers all `"mimic::*"` MDP term factories into `surprise_lab::managers::TermRegistry`
-/// and mounts all motion-tracking tasks into [`crate::registry`]. Idempotent and thread-safe.
+/// Registers all `"mimic::*"` MDP term factories into `surprise_lab::managers::TermRegistry`.
+/// Idempotent and thread-safe.
 pub fn register_plugin() {
     PLUGIN_INIT.call_once(|| {
         mdp::register_terms();
-        let entries: [(&str, &str, &str, RunnerCfg, fn() -> TrackingEnvCfg); 3] = [
-            (
-                TASK_UNITREE_G1_GROUNDED,
-                "Unitree G1 whole-body motion tracking with pelvis/foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
-                "g1",
-                runner_unitree_g1_grounded(),
-                TrackingEnvCfg::unitree_g1_grounded,
-            ),
-            (
-                TASK_ROBO_PARTY_RP1_GROUNDED,
-                "RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
-                "rp1",
-                runner_rp1_grounded(),
-                TrackingEnvCfg::robo_party_rp1_grounded,
-            ),
-            (
-                TASK_BENI_STUNTS,
-                "Wheeled-legged Beni stunt tracking with upper-body floor clearance guard and soft-landing absorption",
-                "beni",
-                runner_beni_stunts(),
-                TrackingEnvCfg::beni_stunts,
-            ),
-        ];
-        for (id, desc, robot, runner, make_cfg) in entries {
-            let _ = registry::register(id, desc, robot, runner, move |play| {
-                let cfg = make_cfg();
-                Ok(if play {
-                    cfg.into_play()
-                } else {
-                    cfg.into_env_cfg()
-                })
-            });
-        }
     });
-}
-
-/// Alias for [`register_plugin`] matching `velocity::register_tasks`.
-pub fn register_tasks() {
-    register_plugin();
-}
-
-/// Unitree G1 whole-body motion tracking with pelvis and foot orientation shaping
-/// (`Surprise-Mimic-Unitree-G1-Grounded-v0`).
-#[must_use]
-pub fn unitree_g1_mimic_grounded() -> ManagerBasedRlEnvCfg {
-    TrackingEnvCfg::unitree_g1_grounded().into_env_cfg()
-}
-
-/// RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping,
-/// 50% on-the-fly mirroring, and 70:30 LAFAN1:OmniXtreme sampling
-/// (`Surprise-Mimic-Robo-Party-RP1-Grounded-v0`).
-#[must_use]
-pub fn robo_party_rp1_mimic_grounded() -> ManagerBasedRlEnvCfg {
-    TrackingEnvCfg::robo_party_rp1_grounded().into_env_cfg()
-}
-
-/// Wheeled-legged Beni stunt tracking with upper-body clearance guard and soft-landing bonuses
-/// (`Surprise-Mimic-Beni-Stunts-v0`).
-#[must_use]
-pub fn beni_stunts() -> ManagerBasedRlEnvCfg {
-    TrackingEnvCfg::beni_stunts().into_env_cfg()
 }
 
 /// Builds [`EnvBuildOptions`] for constructing a motion-tracking [`surprise_lab::envs::ManagerBasedRlEnv`],

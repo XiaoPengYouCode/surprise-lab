@@ -1,11 +1,11 @@
 use crate::registry;
+use crate::tracking::beni_stunts;
 use crate::tracking::fixture::fixture;
 use crate::tracking::mdp::commands::MotionCommand;
 use crate::tracking::motion::MotionLibrary;
-use crate::tracking::tracking_env_cfg::{
-    TASK_BENI_STUNTS, TASK_ROBO_PARTY_RP1_GROUNDED, TASK_UNITREE_G1_GROUNDED, TrackingEnvCfg,
-    build_mimic_env_options, register_plugin, unitree_g1_mimic_grounded,
-};
+use crate::tracking::robo_party_rp1_grounded;
+use crate::tracking::tracking_env_cfg::{TrackingEnvCfg, build_mimic_env_options, register_plugin};
+use crate::tracking::unitree_g1_grounded;
 use burn::tensor::{Device, Tensor, TensorData};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -325,14 +325,14 @@ fn build_mimic_env<B: PhysicsBackend>(
 
 #[test]
 fn plugin_registration_and_all_mimic_presets_validate_and_clean_play() -> TestResult<()> {
-    register_plugin();
+    crate::tracking::register_tasks();
     // Second call must be idempotent.
-    register_plugin();
+    crate::tracking::register_tasks();
 
     let expected = [
-        (TASK_UNITREE_G1_GROUNDED, "g1"),
-        (TASK_ROBO_PARTY_RP1_GROUNDED, "rp1"),
-        (TASK_BENI_STUNTS, "beni"),
+        (unitree_g1_grounded::TASK_ID, "g1"),
+        (robo_party_rp1_grounded::TASK_ID, "rp1"),
+        (beni_stunts::TASK_ID, "beni"),
     ];
 
     for removed in [
@@ -1076,7 +1076,7 @@ fn verify_fused_metal_tracking_reward(mirrored_flags: Option<&[bool]>) -> TestRe
     register_plugin();
     let d = surprise_engine::ForestEngine::default_device()?;
     let model = Model::new()?;
-    let mut cfg = unitree_g1_mimic_grounded();
+    let mut cfg = unitree_g1_grounded::env_cfg().into_env_cfg();
     if mirrored_flags.is_some() {
         for term in &mut cfg.commands.terms {
             if term.func == crate::tracking::mdp::commands::FUNC_MOTION {
@@ -1560,7 +1560,7 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
     if mirrored_flags.is_some() {
         model.offset[0] += 0.07;
     }
-    let mut cfg = unitree_g1_mimic_grounded();
+    let mut cfg = unitree_g1_grounded::env_cfg().into_env_cfg();
     if mirrored_flags.is_some() {
         for term in &mut cfg.commands.terms {
             if term.func == crate::tracking::mdp::commands::FUNC_MOTION {
