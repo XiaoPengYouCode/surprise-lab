@@ -17,7 +17,7 @@ pub struct RegisteredTask {
     pub id: String,
     pub description: String,
     pub default_robot: String,
-    build_env: Arc<dyn Fn(bool) -> Result<ManagerBasedRlEnvCfg> + Send + Sync>,
+    build_env: Arc<dyn Fn() -> Result<ManagerBasedRlEnvCfg> + Send + Sync>,
     build_runner: Arc<dyn Fn() -> RunnerCfg + Send + Sync>,
 }
 
@@ -32,10 +32,9 @@ impl fmt::Debug for RegisteredTask {
 }
 
 impl RegisteredTask {
-    /// Builds the validated [`ManagerBasedRlEnvCfg`] for training (`play = false`) or
-    /// evaluation/playback (`play = true`).
-    pub fn build(&self, play: bool) -> Result<ManagerBasedRlEnvCfg> {
-        let cfg = (self.build_env)(play)?;
+    /// Builds and validates the task's [`ManagerBasedRlEnvCfg`].
+    pub fn build(&self) -> Result<ManagerBasedRlEnvCfg> {
+        let cfg = (self.build_env)()?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -61,13 +60,11 @@ pub fn register<F>(
     builder: F,
 ) -> Result<()>
 where
-    F: Fn(bool) -> Result<ManagerBasedRlEnvCfg> + Send + Sync + 'static,
+    F: Fn() -> Result<ManagerBasedRlEnvCfg> + Send + Sync + 'static,
 {
     let id = id.into();
-    let mut guard = tasks()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.iter().any(|t| t.id.eq_ignore_ascii_case(&id)) {
+    let mut guard = tasks().write().expect("task registry lock poisoned");
+    if guard.iter().any(|t| t.id == id) {
         return Err(Error::Invalid(format!("duplicate task `{id}`")));
     }
     guard.push(RegisteredTask {
@@ -80,22 +77,19 @@ where
     Ok(())
 }
 
-/// Looks up a registered task by ID (case-insensitive).
+/// Looks up a registered task by exact ID.
 #[must_use]
 pub fn get(id: &str) -> Option<RegisteredTask> {
     tasks()
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .expect("task registry lock poisoned")
         .iter()
-        .find(|t| t.id.eq_ignore_ascii_case(id))
+        .find(|t| t.id == id)
         .cloned()
 }
 
 /// Returns every registered task.
 #[must_use]
 pub fn list() -> Vec<RegisteredTask> {
-    tasks()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    tasks().read().expect("task registry lock poisoned").clone()
 }

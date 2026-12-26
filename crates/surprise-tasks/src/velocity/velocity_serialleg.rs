@@ -168,9 +168,6 @@ pub fn register() {
         "Zero-mocap closed-chain SE3 SerialLeg velocity locomotion (6 motors + 2 gas springs, actuated encoder policy)",
         "serialleg",
         runner_cfg(),
-        |play| {
-            let cfg = env_cfg().into_env_cfg();
-            Ok(if play { cfg.into_play() } else { cfg })
-        },
+        || Ok(env_cfg().into_env_cfg()),
     );
 }

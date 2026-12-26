@@ -158,9 +158,6 @@ pub fn register() {
         "Command-free upright stand-up & balance recovery for closed-chain SE3 SerialLeg (EmpiricalNormalization)",
         "serialleg",
         runner_cfg(),
-        |play| {
-            let cfg = env_cfg().into_env_cfg();
-            Ok(if play { cfg.into_play() } else { cfg })
-        },
+        || Ok(env_cfg().into_env_cfg()),
     );
 }

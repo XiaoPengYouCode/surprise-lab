@@ -196,9 +196,6 @@ pub fn register() {
         "Zero-TO rough-terrain running & jumping for closed-chain SE3 SerialLeg (blind actor + HeightScan critic)",
         "serialleg",
         runner_cfg(),
-        |play| {
-            let cfg = env_cfg().into_env_cfg();
-            Ok(if play { cfg.into_play() } else { cfg })
-        },
+        || Ok(env_cfg().into_env_cfg()),
     );
 }

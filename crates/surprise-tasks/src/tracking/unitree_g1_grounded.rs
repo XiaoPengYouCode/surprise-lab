@@ -88,13 +88,6 @@ pub fn register() {
         "Unitree G1 whole-body motion tracking with pelvis/foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
         "g1",
         runner_cfg(),
-        |play| {
-            let cfg = env_cfg();
-            Ok(if play {
-                cfg.into_play()
-            } else {
-                cfg.into_env_cfg()
-            })
-        },
+        || Ok(env_cfg().into_env_cfg()),
     );
 }

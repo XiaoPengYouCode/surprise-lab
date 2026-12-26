@@ -348,10 +348,7 @@ pub fn register() {
         "Zero-mocap perceptive stairs locomotion (48x32 depth CNN + GRU actor, BoxTerrain stairs)",
         "g1",
         runner_cfg(),
-        |play| {
-            let cfg = env_cfg().into_env_cfg();
-            Ok(if play { cfg.into_play() } else { cfg })
-        },
+        || Ok(env_cfg().into_env_cfg()),
     );
 }
 

@@ -190,9 +190,6 @@ pub fn register() {
         "Zero-TO differentiable standing & running jump for closed-chain SE3 SerialLeg (horizon=56 BPTT)",
         "serialleg",
         runner_cfg(),
-        |play| {
-            let cfg = env_cfg().into_env_cfg();
-            Ok(if play { cfg.into_play() } else { cfg })
-        },
+        || Ok(env_cfg().into_env_cfg()),
     );
 }

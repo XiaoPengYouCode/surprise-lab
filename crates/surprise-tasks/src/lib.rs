@@ -29,8 +29,8 @@ mod tests {
             tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(unique_ids.len(), tasks.len(), "duplicate task ids");
         for entry in tasks {
-            let train_cfg = entry.build(false).expect("train cfg valid");
-            let play_cfg = entry.build(true).expect("play cfg valid");
+            let train_cfg = entry.build().expect("train cfg valid");
+            let play_cfg = train_cfg.clone().into_play();
             assert!(
                 train_cfg.validate().is_ok(),
                 "train cfg invalid: {}",

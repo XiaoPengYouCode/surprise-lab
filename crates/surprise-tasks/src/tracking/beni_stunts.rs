@@ -104,13 +104,6 @@ pub fn register() {
         "Wheeled-legged Beni stunt tracking with upper-body floor clearance guard and soft-landing absorption",
         "beni",
         runner_cfg(),
-        |play| {
-            let cfg = env_cfg();
-            Ok(if play {
-                cfg.into_play()
-            } else {
-                cfg.into_env_cfg()
-            })
-        },
+        || Ok(env_cfg().into_env_cfg()),
     );
 }

@@ -54,7 +54,10 @@ fn resolve_task(
     until_update: Option<usize>,
 ) -> Result<ResolvedTask> {
     let entry = registry::get(task_id).ok_or_else(|| Error::UnknownTask(task_id.to_owned()))?;
-    let env_cfg = entry.build(play)?;
+    let mut env_cfg = entry.build()?;
+    if play {
+        env_cfg = env_cfg.into_play();
+    }
     let mut runner_cfg = entry.runner_cfg();
     if finetune {
         let total = until_update.unwrap_or(runner_cfg.updates);

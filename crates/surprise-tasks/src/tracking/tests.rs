@@ -350,11 +350,11 @@ fn plugin_registration_and_all_mimic_presets_validate_and_clean_play() -> TestRe
         assert_eq!(entry.id, *id);
         assert_eq!(entry.default_robot, *robot);
 
-        let train_cfg = entry.build(false)?;
+        let train_cfg = entry.build()?;
         train_cfg.validate()?;
         assert!(train_cfg.observations.enable_corruption);
 
-        let play_cfg = entry.build(true)?;
+        let play_cfg = train_cfg.clone().into_play();
         play_cfg.validate()?;
         assert!(!play_cfg.observations.enable_corruption);
         assert!(play_cfg.events.interval_pushes().is_empty());
