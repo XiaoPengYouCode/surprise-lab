@@ -169,8 +169,7 @@ impl LrScheduleCfg {
 }
 
 pub(crate) fn ema<const D: usize>(old: &Tensor<D>, new: &Tensor<D>, decay: f64) -> Tensor<D> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-    if let Some(out) = crate::cube_ops::try_ema(old, new, decay) {
+    if let Some(out) = surprise_kernel::ops::try_ema(old, new, decay) {
         return out;
     }
     old.clone() * decay + new.clone() * (1.0 - decay)
@@ -296,17 +295,16 @@ impl Optimizer {
         #[allow(unused_variables)] allow_fused_metal: bool,
     ) -> Result<()> {
         let lr = schedule.rate(self.count, self.actor);
-        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
         if allow_fused_metal
             && matches!(precision, DType::F32 | DType::BF16)
-            && let Some(norm_cube) = crate::cube_ops::global_grad_norm(&grad_sums)
+            && let Some(norm_cube) = surprise_kernel::ops::global_grad_norm(&grad_sums)
         {
             self.count += 1;
             let t = f64::from(self.count);
             for ((p, g), slot) in params.zip(grad_sums).zip(&mut self.state) {
                 match (slot, p.role) {
                     (Moment::Muon(m), ParameterRole::Muon) => {
-                        let (p_new, m_new) = crate::cube_ops::muon_step_fused(
+                        let (p_new, m_new) = surprise_kernel::ops::muon_step_fused(
                             &p.value, &g, m, &norm_cube, t, lr, precision,
                         );
                         *m = m_new;
@@ -315,7 +313,7 @@ impl Optimizer {
                     (Moment::Adam(m, v), ParameterRole::Adam(mult)) => {
                         let b1 = 0.9f64;
                         let b2 = if self.actor { 0.95f64 } else { 0.999f64 };
-                        let (p_new, m_new, v_new) = crate::cube_ops::adam_step_fused(
+                        let (p_new, m_new, v_new) = surprise_kernel::ops::adam_step_fused(
                             &p.value, &g, m, v, &norm_cube, b1, b2, t, lr, mult, self.actor,
                         );
                         *m = m_new;
@@ -447,5 +445,86 @@ mod tests {
         let end = ft.rate(3000 * 8, true);
         assert!(peak > mid && mid > end);
         assert!((end - 6e-4 * 0.1).abs() < 1e-12);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    #[test]
+    fn fused_optimizer_step_matches_reference_on_metal() {
+        use burn::tensor::TensorData;
+        let device = surprise_kernel::default_metal_device().expect("native Metal device");
+        let schedule = LrScheduleCfg::from_scratch();
+        let make_tensor = |rows: usize, cols: usize, seed: f32| {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32 + seed) * 0.19).sin() * 0.4)
+                .collect();
+            Tensor::<2>::from_data(TensorData::new(data, [rows, cols]), &device)
+        };
+        for actor in [true, false] {
+            for precision in [DType::F32, DType::BF16] {
+                let mut params_fused = vec![
+                    Parameter {
+                        name: "w_muon".into(),
+                        value: make_tensor(64, 128, 1.0),
+                        role: if actor {
+                            ParameterRole::Muon
+                        } else {
+                            ParameterRole::Adam(1.0)
+                        },
+                        is_matrix: true,
+                    },
+                    Parameter {
+                        name: "w_muon_tall".into(),
+                        value: make_tensor(96, 48, 2.0),
+                        role: if actor {
+                            ParameterRole::Muon
+                        } else {
+                            ParameterRole::Adam(0.5)
+                        },
+                        is_matrix: true,
+                    },
+                    Parameter {
+                        name: "bias".into(),
+                        value: make_tensor(1, 128, 3.0),
+                        role: ParameterRole::Adam(1.0),
+                        is_matrix: false,
+                    },
+                ];
+                let mut params_ref = params_fused.clone();
+                let mut opt_fused = Optimizer::new(params_fused.iter(), actor);
+                let mut opt_ref = Optimizer::new(params_ref.iter(), actor);
+
+                for step_i in 0..3 {
+                    let grads: Vec<Tensor<2>> = vec![
+                        make_tensor(64, 128, 10.0 + step_i as f32),
+                        make_tensor(96, 48, 20.0 + step_i as f32),
+                        make_tensor(1, 128, 30.0 + step_i as f32),
+                    ];
+                    opt_fused
+                        .step_with_grads(
+                            params_fused.iter_mut(),
+                            grads.clone(),
+                            &schedule,
+                            precision,
+                            true,
+                        )
+                        .expect("fused step");
+                    opt_ref
+                        .step_with_grads(params_ref.iter_mut(), grads, &schedule, precision, false)
+                        .expect("ref step");
+                }
+                for (pf, pr) in params_fused.iter().zip(params_ref.iter()) {
+                    let err = (pf.value.clone() - pr.value.clone())
+                        .abs()
+                        .max()
+                        .into_scalar::<f32>();
+                    let tol = if precision == DType::BF16 { 5e-5 } else { 1e-6 };
+                    assert!(
+                        err < tol,
+                        "actor={actor} precision={precision:?} param={} err={err}",
+                        pf.name
+                    );
+                }
+            }
+        }
     }
 }

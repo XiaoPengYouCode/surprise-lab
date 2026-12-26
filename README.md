@@ -95,7 +95,7 @@ cargo x evaluate --robot g1 --model runs/models/g1.json \
 | [`surprise-lab`](crates/surprise-lab) | Unified manager-based RL environment (`ManagerBasedRlEnv`), 9 peer runtime managers, `TermRegistry`, built-in `mdp::*` terms, runtime assembly, and procedural terrain |
 | [`surprise-engine`](crates/surprise-engine) | Multi-robot differentiable CubeCL Metal physics solver (`ForestEngine`), kinematic/sparse-Cholesky layout & static feature gates, and generic kinematics |
 | [`surprise-model`](crates/surprise-model) | Canonical `EngineModel`, MuJoCo MJCF/URDF importer, capability checks, ONNX loader, and TOML robot profiles |
-| [`surprise-kernel`](crates/surprise-kernel) | Custom GPU/CPU kernels organized as one top-level module per kernel family (starting with `random`: deterministic JAX-compatible Threefry PRNG and Metal sampling kernels) |
+| [`surprise-kernel`](crates/surprise-kernel) | Custom GPU/CPU kernels organized as one top-level module per kernel family (`random`, `activation`, `clip`, `ops`, `history`, `quat`, `gather`) |
 
 Run `cargo test --locked --workspace` for the workspace tests. The Rust source is available under Apache-2.0. [License](LICENSE) · [Third-party notices](NOTICE)
 

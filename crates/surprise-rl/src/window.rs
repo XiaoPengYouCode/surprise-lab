@@ -247,23 +247,23 @@ pub fn clip_cotangents(rows: &Tensor<2>) -> Result<Tensor<2>> {
     if rows.dims()[0] == 0 {
         return Ok(rows.clone());
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-    if crate::cube_clip::supported(rows) {
-        if !rows.is_autodiff() {
-            return Ok(crate::cube_clip::clip_rows_no_autodiff(rows));
+    if surprise_kernel::clip::supported(rows) {
+        if let Some(clipped) = surprise_kernel::clip::clip_rows_no_autodiff(rows) {
+            return Ok(clipped);
         }
         let batch = rows.dims()[0];
         let norms = rows.clone().square().sum_dim(1).sqrt();
-        let cap_t = crate::cube_clip::median_cap(&norms);
-        let active = cap_t.clone().greater_equal_elem(0.0);
-        let safe_cap = cap_t.mask_fill(active.clone().bool_not(), 0.0);
-        let nan = norms.clone().is_nan();
-        // The median is fixed for reverse mode. Keep the derivative of the row's own norm.
-        let scale = ((norms + 1e-30).recip() * safe_cap.autodiff())
-            .clamp_max(1.)
-            .mask_fill(nan, f32::NAN)
-            .mask_fill(active.bool_not().expand([batch, 1]), 1.0);
-        return Ok(rows.clone() * scale);
+        if let Some(cap_t) = surprise_kernel::clip::median_cap(&norms) {
+            let active = cap_t.clone().greater_equal_elem(0.0);
+            let safe_cap = cap_t.mask_fill(active.clone().bool_not(), 0.0);
+            let nan = norms.clone().is_nan();
+            // The median is fixed for reverse mode. Keep the derivative of the row's own norm.
+            let scale = ((norms + 1e-30).recip() * safe_cap.autodiff())
+                .clamp_max(1.)
+                .mask_fill(nan, f32::NAN)
+                .mask_fill(active.bool_not().expand([batch, 1]), 1.0);
+            return Ok(rows.clone() * scale);
+        }
     }
     clip_cotangents_reference(rows)
 }
@@ -361,8 +361,7 @@ pub fn td_lambda(
             });
         }
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-    if let Some(out) = crate::cube_ops::try_td_lambda(reward, terminal, done, next_value) {
+    if let Some(out) = surprise_kernel::ops::try_td_lambda(reward, terminal, done, next_value) {
         return Ok(out);
     }
     Ok(td_lambda_reference(reward, terminal, done, next_value))
@@ -717,5 +716,167 @@ mod tests {
         // Out of bounds
         let g4 = ActionGroup::new(ActionKind::Position, vec![0, 3], 0.03).unwrap();
         assert!(ActionLayout::new(2, vec![g4]).is_err());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    #[test]
+    fn gpu_clip_matches_cpu_reference_across_sizes_and_edge_cases() {
+        let device = surprise_kernel::default_metal_device().expect("native Metal device");
+        let cases: Vec<(Vec<f32>, [usize; 2])> = vec![
+            (vec![3.0, 4.0], [1, 2]),
+            (vec![0.0; 12], [4, 3]),
+            (
+                vec![0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 3.0, 100.0, 0.0],
+                [5, 2],
+            ),
+            (vec![2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 50.0, 0.0], [4, 2]),
+            (
+                vec![1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0, 100.0, 0.0],
+                [5, 2],
+            ),
+            (
+                vec![f32::NAN, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 100.0, 0.0],
+                [5, 2],
+            ),
+            (
+                vec![f32::INFINITY, 0.0, f32::INFINITY, 0.0, 1.0, 0.0],
+                [3, 2],
+            ),
+            (vec![1.0, 0.0, 2.0, 0.0, f32::INFINITY, 0.0], [3, 2]),
+            (vec![f32::NAN, f32::NAN, f32::NAN, f32::NAN], [2, 2]),
+            (
+                (0..2048 * 29)
+                    .map(|i| {
+                        let r = i / 29;
+                        if r % 37 == 0 {
+                            0.0
+                        } else if r % 199 == 0 {
+                            500.0 * ((i as f32) * 0.13).sin()
+                        } else {
+                            ((i as f32) * 0.07).sin() + 0.5 * ((r as f32) * 0.11).cos()
+                        }
+                    })
+                    .collect(),
+                [2048, 29],
+            ),
+            (
+                (0..131072 * 4)
+                    .map(|i| {
+                        let r = i / 4;
+                        if r % 97 == 0 {
+                            0.0
+                        } else {
+                            ((i as f32) * 0.031).sin() * (1.0 + (r % 13) as f32)
+                        }
+                    })
+                    .collect(),
+                [131072, 4],
+            ),
+        ];
+
+        for (idx, (data, shape)) in cases.into_iter().enumerate() {
+            let input = Tensor::<2>::from_data(TensorData::new(data, shape), &device);
+            let actual = clip_cotangents(&input)
+                .expect("gpu clip")
+                .into_data()
+                .try_into_vec::<f32>()
+                .expect("f32 vec");
+            let expected = clip_cotangents_reference(&input)
+                .expect("cpu ref clip")
+                .into_data()
+                .try_into_vec::<f32>()
+                .expect("f32 vec");
+            assert_eq!(actual.len(), expected.len(), "case {idx}");
+            for (elem, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+                if e.is_nan() {
+                    assert!(a.is_nan(), "case {idx} elem {elem}: expected NaN, got {a}");
+                } else if e.is_infinite() {
+                    assert_eq!(a, e, "case {idx} elem {elem}: expected {e}, got {a}");
+                } else {
+                    let tol = e.abs().max(1.0) * 1e-5;
+                    assert!(
+                        (a - e).abs() <= tol,
+                        "case {idx} elem {elem}: got {a}, expected {e} (diff {})",
+                        (a - e).abs()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    #[test]
+    fn gpu_clip_preserves_autodiff_gradient() {
+        let device = surprise_kernel::default_metal_device().expect("native Metal device");
+        let data = vec![
+            0.0f32, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 3.0, 100.0, 0.0, 0.0, 50.0,
+        ];
+        let base = Tensor::<2>::from_data(TensorData::new(data, [6, 2]), &device);
+        let cot = Tensor::<2>::from_data(
+            TensorData::new((0..12).map(|i| ((i as f32) * 0.37).cos()).collect(), [6, 2]),
+            &device,
+        );
+
+        let x_gpu = base.clone().autodiff().require_grad();
+        let y_gpu = clip_cotangents(&x_gpu).expect("gpu autodiff clip");
+        let g_gpu = (y_gpu.clone() * cot.clone().autodiff()).sum().backward();
+        let gx_gpu = x_gpu
+            .grad(&g_gpu)
+            .expect("gpu grad")
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("f32");
+
+        let x_ref = base.autodiff().require_grad();
+        let y_ref = clip_cotangents_reference(&x_ref).expect("ref autodiff clip");
+        let g_ref = (y_ref.clone() * cot.autodiff()).sum().backward();
+        let gx_ref = x_ref
+            .grad(&g_ref)
+            .expect("ref grad")
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("f32");
+
+        for (i, (&a, &e)) in gx_gpu.iter().zip(gx_ref.iter()).enumerate() {
+            if e.is_nan() {
+                assert!(a.is_nan(), "elem {i}: expected NaN, got {a}");
+            } else {
+                assert!(
+                    (a - e).abs() <= 1e-5 * e.abs().max(1.0),
+                    "elem {i}: {a} vs {e}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    #[test]
+    fn fused_td_lambda_matches_reference_on_metal() {
+        let device = surprise_kernel::default_metal_device().expect("native Metal device");
+        let (horizon, worlds) = (64usize, 517usize);
+        let rew: Vec<f32> = (0..horizon * worlds)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.5 + 0.1)
+            .collect();
+        let next_v: Vec<f32> = (0..horizon * worlds)
+            .map(|i| ((i as f32) * 0.07).cos() * 2.0)
+            .collect();
+        let term: Vec<bool> = (0..horizon * worlds).map(|i| i % 29 == 0).collect();
+        let done: Vec<bool> = (0..horizon * worlds)
+            .map(|i| i % 29 == 0 || i % 17 == 0)
+            .collect();
+
+        let reward = Tensor::<2>::from_data(TensorData::new(rew, [horizon, worlds]), &device);
+        let next_value =
+            Tensor::<2>::from_data(TensorData::new(next_v, [horizon, worlds]), &device);
+        let terminal =
+            Tensor::<2, Bool>::from_data(TensorData::new(term, [horizon, worlds]), &device);
+        let done_t =
+            Tensor::<2, Bool>::from_data(TensorData::new(done, [horizon, worlds]), &device);
+
+        let fused = surprise_kernel::ops::try_td_lambda(&reward, &terminal, &done_t, &next_value)
+            .expect("Metal td_lambda supported");
+        let expected = td_lambda_reference(&reward, &terminal, &done_t, &next_value);
+        let err = (fused - expected).abs().max().into_scalar::<f32>();
+        assert!(err < 1e-5, "td_lambda max err {err}");
     }
 }

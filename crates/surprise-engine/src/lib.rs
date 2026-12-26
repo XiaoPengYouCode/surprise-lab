@@ -23,8 +23,6 @@ mod ray;
 mod ray_burn;
 #[cfg(target_os = "macos")]
 mod ray_metal;
-#[cfg(target_os = "macos")]
-mod tracking_dsl;
 mod tracking_obs;
 mod tracking_reward;
 
@@ -35,8 +33,7 @@ pub use ray::{
 
 pub use tracking_obs::{
     TrackingObsConfig, TrackingObsForwardOut, TrackingObsInputs, TrackingObsVjpInputs,
-    TrackingObsVjpOut, fold_history_grad_metal, obs_history_shift_push, tracking_obs_forward,
-    tracking_obs_vjp,
+    TrackingObsVjpOut, tracking_obs_forward, tracking_obs_vjp,
 };
 pub use tracking_reward::{
     SLOT_ACTION_RATE_SUM_L2, SLOT_BODY_ANG_VEL, SLOT_BODY_LIN_VEL, SLOT_BODY_ORI, SLOT_BODY_POS,
@@ -100,7 +97,7 @@ pub struct Kinematics {
 }
 
 #[cfg(target_os = "macos")]
-pub use forest::{ForestEngine, ForestTape, gather_goal_window};
+pub use forest::{ForestEngine, ForestTape};
 
 #[cfg(not(target_os = "macos"))]
 #[derive(Debug)]
@@ -208,28 +205,4 @@ impl ForestEngine {
     ) -> Result<(Tensor<2>, Tensor<2>)> {
         Err(Error::Unsupported)
     }
-
-    pub fn rotation_error(&self, _: &Tensor<2>, _: &Tensor<2>) -> Result<Tensor<1>> {
-        Err(Error::Unsupported)
-    }
-
-    pub fn rotation_error_vjp(
-        &self,
-        _: &Tensor<2>,
-        _: &Tensor<2>,
-        _: &Tensor<1>,
-    ) -> Result<(Tensor<2>, Tensor<2>)> {
-        Err(Error::Unsupported)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn gather_goal_window(
-    _: &Tensor<2>,
-    _: &Tensor<1, burn::tensor::Int>,
-    _: &Tensor<1, burn::tensor::Int>,
-    _: usize,
-    _: usize,
-) -> Option<Tensor<2>> {
-    None
 }

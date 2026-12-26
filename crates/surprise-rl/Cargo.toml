@@ -13,11 +13,6 @@ metal = [
     "surprise-lab/metal",
     "surprise-kernel/metal",
     "burn/metal",
-    "burn/extension",
-    "dep:burn-autodiff",
-    "dep:burn-cubecl",
-    "dep:burn-dispatch",
-    "dep:cubecl",
 ]
 
 [dependencies]
@@ -30,12 +25,6 @@ surprise-kernel.workspace = true
 surprise-lab.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-burn-autodiff = { workspace = true, optional = true }
-burn-cubecl = { workspace = true, optional = true }
-burn-dispatch = { workspace = true, optional = true }
-cubecl = { workspace = true, features = ["metal-native"], optional = true }
 
 [dev-dependencies]
 burn = { workspace = true, features = ["flex", "rayon", "simd"] }

@@ -381,14 +381,15 @@ impl ObsHistory {
                 frame_dim: self.frame_dim,
             };
         }
-        let stacked =
-            if let Some(fast) = surprise_engine::obs_history_shift_push(&self.stacked, &frame) {
-                fast
-            } else {
-                let total_dim = self.history_len * self.frame_dim;
-                let kept = self.stacked.clone().slice_dim(1, self.frame_dim..total_dim);
-                cat(vec![kept, frame])
-            };
+        let stacked = if let Some(fast) =
+            surprise_kernel::history::obs_history_shift_push(&self.stacked, &frame)
+        {
+            fast
+        } else {
+            let total_dim = self.history_len * self.frame_dim;
+            let kept = self.stacked.clone().slice_dim(1, self.frame_dim..total_dim);
+            cat(vec![kept, frame])
+        };
         Self {
             stacked,
             history_len: self.history_len,

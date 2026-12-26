@@ -2459,10 +2459,7 @@ mod tests {
                 .expect("cached decoder prods");
             assert_eq!(prods.len(), 2);
             #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-            if matches!(
-                d.clone().without_autodiff().as_dispatch(),
-                burn_dispatch::DispatchDevice::Cube(cubecl::Device::Metal(_))
-            ) {
+            if surprise_kernel::is_metal_device(&d) {
                 assert!(
                     learner
                         .actor

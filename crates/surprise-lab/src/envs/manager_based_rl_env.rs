@@ -306,7 +306,7 @@ fn fold_history_grad(
         return (None, None);
     }
 
-    if let Some((d_frame, next_pending)) = surprise_engine::fold_history_grad_metal(
+    if let Some((d_frame, next_pending)) = surprise_kernel::history::fold_history_grad_metal(
         stacked_grad,
         pending.as_ref(),
         was_reset,

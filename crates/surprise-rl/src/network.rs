@@ -307,7 +307,6 @@ impl Mlp {
         (x, prods)
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
     fn input_vjp_from_prods(
         &self,
         prods: &[(Tensor<2>, Option<Tensor<2>>)],
@@ -323,25 +322,17 @@ impl Mlp {
             if let Some((gain, bias)) = &layer.norm {
                 prod_idx = prod_idx.checked_sub(1)?;
                 let (prod, stats) = &prods[prod_idx];
-                if prod.dims() != g.dims()
-                    || !crate::cube_activation::supported_fused(
-                        prod,
-                        &layer.bias.value,
-                        &gain.value,
-                        &bias.value,
-                        g.dtype(),
-                    )
-                {
+                if prod.dims() != g.dims() {
                     return None;
                 }
-                g = crate::cube_activation::input_vjp_fused(
+                g = surprise_kernel::activation::input_vjp_fused(
                     prod,
                     &layer.bias.value,
                     &gain.value,
                     &bias.value,
                     &g,
                     stats.as_ref(),
-                );
+                )?;
             }
             g = cast_if_needed(g, precision).matmul(layer.weight_for(precision).transpose());
         }
@@ -349,16 +340,6 @@ impl Mlp {
             return None;
         }
         Some(cast_if_needed(g, DType::F32))
-    }
-
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal")))]
-    fn input_vjp_from_prods(
-        &self,
-        _prods: &[(Tensor<2>, Option<Tensor<2>>)],
-        _cotangent: &Tensor<2>,
-        _precision: DType,
-    ) -> Option<Tensor<2>> {
-        None
     }
 }
 
@@ -369,20 +350,13 @@ fn normalized_silu_fused_saving_stats(
     norm_bias: &Tensor<2>,
     out_dtype: DType,
 ) -> (Tensor<2>, Option<Tensor<2>>) {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-    if !prod.is_autodiff()
-        && !lin_bias.is_autodiff()
-        && !gain.is_autodiff()
-        && !norm_bias.is_autodiff()
-        && crate::cube_activation::supported_fused(&prod, lin_bias, gain, norm_bias, out_dtype)
-    {
-        let (out, stats) = crate::cube_activation::apply_fused_saving_stats(
-            prod,
-            lin_bias.clone(),
-            gain.clone(),
-            norm_bias.clone(),
-            out_dtype,
-        );
+    if let Some((out, stats)) = surprise_kernel::activation::apply_fused_saving_stats(
+        prod.clone(),
+        lin_bias.clone(),
+        gain.clone(),
+        norm_bias.clone(),
+        out_dtype,
+    ) {
         return (out, Some(stats));
     }
     (
@@ -396,23 +370,22 @@ fn normalized_silu_fused(
     lin_bias: &Tensor<2>,
     gain: &Tensor<2>,
     norm_bias: &Tensor<2>,
-    #[allow(unused_variables)] out_dtype: DType,
+    out_dtype: DType,
 ) -> Tensor<2> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-    if crate::cube_activation::supported_fused(&prod, lin_bias, gain, norm_bias, out_dtype) {
-        return crate::cube_activation::apply_fused(
-            prod,
-            lin_bias.clone(),
-            gain.clone(),
-            norm_bias.clone(),
-            out_dtype,
-        );
+    if let Some(out) = surprise_kernel::activation::apply_fused(
+        prod.clone(),
+        lin_bias.clone(),
+        gain.clone(),
+        norm_bias.clone(),
+        out_dtype,
+    ) {
+        return out;
     }
     let h = cast_if_needed(prod, DType::F32) + lin_bias.clone();
     reference_activation(h, gain, norm_bias)
 }
 
-pub(super) fn reference_activation(h: Tensor<2>, gain: &Tensor<2>, bias: &Tensor<2>) -> Tensor<2> {
+fn reference_activation(h: Tensor<2>, gain: &Tensor<2>, bias: &Tensor<2>) -> Tensor<2> {
     let mean = h.clone().mean_dim(1);
     let var = (h.clone().square().mean_dim(1) - mean.clone().square()).clamp_min(0.);
     activation::silu((h - mean) / (var + 1e-5).sqrt() * gain.clone() + bias.clone())

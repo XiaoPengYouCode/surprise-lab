@@ -537,19 +537,15 @@ pub struct AlignedBodies {
 }
 
 /// Geodesic squared rotation error `[N, B, 1]` between quaternions `q` and `r`,
-/// dispatching to `ForestEngine::rotation_error` on untracked forward passes when available.
-pub fn rotation_error(view: &EnvView<'_>, q: &Tensor<3>, r: &Tensor<3>) -> LabResult<Tensor<3>> {
-    if !q.is_tracked()
-        && !r.is_tracked()
-        && let Some(forest) = view.forest
-    {
+/// dispatching to `surprise_kernel::quat::rotation_error` on untracked Metal passes.
+pub fn rotation_error(_view: &EnvView<'_>, q: &Tensor<3>, r: &Tensor<3>) -> LabResult<Tensor<3>> {
+    if !q.is_tracked() && !r.is_tracked() {
         let [n, bodies, _] = q.dims();
         let q_flat = q.clone().reshape([n * bodies, 4]).inner();
         let r_flat = r.clone().reshape([n * bodies, 4]).inner();
-        return Ok(forest
-            .rotation_error(&q_flat, &r_flat)
-            .map_err(|err| LabError::Backend(Box::new(err)))?
-            .reshape([n, bodies, 1]));
+        if let Some(err) = surprise_kernel::quat::rotation_error(&q_flat, &r_flat) {
+            return Ok(err.reshape([n, bodies, 1]));
+        }
     }
     Ok(angle_squared(q, r))
 }
@@ -1301,7 +1297,7 @@ impl MotionCommand {
     /// for device-resident `frames`, padded purely on-device at each clip's end.
     #[must_use]
     pub fn static_actor_goal_at_tensor(&self, frames: &Tensor<1, Int>) -> Tensor<2> {
-        let gathered = if let Some(fast) = surprise_engine::gather_goal_window(
+        let gathered = if let Some(fast) = surprise_kernel::gather::gather_goal_window(
             &self.library.goal,
             &self.clip_end_table,
             frames,

@@ -5628,6 +5628,7 @@ name = "surprise-kernel"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "burn-autodiff",
  "burn-cubecl",
  "burn-dispatch",
  "cubecl",
@@ -5665,11 +5666,7 @@ name = "surprise-rl"
 version = "0.1.0"
 dependencies = [
  "burn",
- "burn-autodiff",
- "burn-cubecl",
- "burn-dispatch",
  "chrono",
- "cubecl",
  "serde",
  "serde_json",
  "surprise-board-sdk",

@@ -13,12 +13,6 @@ pub use error::{Error, Result};
 
 mod checkpoint;
 pub use checkpoint::Checkpoint;
-#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-mod cube_activation;
-#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-mod cube_clip;
-#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-mod cube_ops;
 mod learner;
 mod network;
 mod optim;

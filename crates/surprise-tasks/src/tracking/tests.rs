@@ -1932,7 +1932,7 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
     let pend = Tensor::from_data(TensorData::new(pend_v.clone(), [n, (l - 1) * fd]), &d);
     let was_reset = Tensor::<1, Bool>::from_bool(TensorData::new(reset_b.clone(), [n]), &d);
 
-    let (df_t, np_t) = surprise_engine::fold_history_grad_metal(
+    let (df_t, np_t) = surprise_kernel::history::fold_history_grad_metal(
         Some(&inc),
         Some(&pend),
         Some(&was_reset),
