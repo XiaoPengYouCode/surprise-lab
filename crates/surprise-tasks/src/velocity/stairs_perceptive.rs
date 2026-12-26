@@ -28,7 +28,7 @@ use surprise_lab::sensors::{
 };
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
-use surprise_rl::{LrScheduleCfg, OBS_DEPTH};
+use surprise_rl::{LrScheduleCfg, OBS_CRITIC, OBS_DEPTH, OBS_POLICY};
 
 pub const TASK_ID: &str = "Surprise-Stairs-Perceptive-v0";
 
@@ -170,7 +170,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
             enable_corruption: true,
             groups: vec![
                 ObsGroupCfg {
-                    name: "policy".into(),
+                    name: OBS_POLICY.into(),
                     history_len: 1,
                     enable_corruption: true,
                     terms: policy_terms,
@@ -182,7 +182,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                     terms: depth_terms,
                 },
                 ObsGroupCfg {
-                    name: "critic".into(),
+                    name: OBS_CRITIC.into(),
                     history_len: 1,
                     enable_corruption: false,
                     terms: critic_terms,

@@ -842,8 +842,8 @@ impl OnPolicyRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::OBS_DEPTH;
     use crate::config::{ArchCfg, CriticCfg, RunnerCfg};
+    use crate::{OBS_CRITIC, OBS_DEPTH, OBS_POLICY};
     use burn::tensor::{Bool, Tensor};
     use surprise_lab::Result as LabResult;
     use surprise_lab::envs::{
@@ -864,13 +864,13 @@ mod tests {
     impl ToyPointEnv {
         fn new(num_envs: usize, device: &Device) -> Self {
             let obs_spec = ObsGroupsSpec::new()
-                .with_group(ObsGroupSpec::vector("policy", 2))
+                .with_group(ObsGroupSpec::vector(OBS_POLICY, 2))
                 .with_group(ObsGroupSpec::from_terms(
                     OBS_DEPTH,
                     1,
                     vec![ObsTermSpec::depth_image("depth", 4, 4)],
                 ))
-                .with_group(ObsGroupSpec::vector("critic", 2));
+                .with_group(ObsGroupSpec::vector(OBS_CRITIC, 2));
             Self {
                 num_envs,
                 obs_spec,
@@ -883,9 +883,9 @@ mod tests {
         fn observe(&self) -> ObsBatch {
             let depth = Tensor::zeros([self.num_envs, 16], &self.device);
             BTreeMap::from([
-                ("policy".into(), self.state.clone()),
+                (OBS_POLICY.into(), self.state.clone()),
                 (OBS_DEPTH.into(), depth),
-                ("critic".into(), self.state.clone()),
+                (OBS_CRITIC.into(), self.state.clone()),
             ])
         }
     }
@@ -947,7 +947,7 @@ mod tests {
         ) -> LabResult<(Tensor<2>, Self::StateCotangent)> {
             let mut d_next =
                 reached.clone() * (-2.0) * grads.d_reward.clone().unsqueeze_dim::<2>(1);
-            if let Some(d_critic) = grads.d_obs.get("critic") {
+            if let Some(d_critic) = grads.d_obs.get(OBS_CRITIC) {
                 d_next = d_next + d_critic.clone();
             }
             if let Some(carry) = next_state_grad {
@@ -962,8 +962,8 @@ mod tests {
             d_obs: &ObsBatch,
             mut state_grad: Self::StateCotangent,
         ) -> LabResult<Self::StateCotangent> {
-            if let Some(d_pol) = d_obs.get("policy") {
-                state_grad = state_grad + d_pol.clone().slice_dim(1, 0..2);
+            if let Some(d_pol) = d_obs.get(OBS_POLICY) {
+                state_grad = state_grad + d_pol.clone();
             }
             Ok(state_grad)
         }

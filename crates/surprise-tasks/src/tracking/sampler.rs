@@ -32,7 +32,7 @@ impl Sampler {
     }
 
     /// Constructs a [`Sampler`] with optional sagittal mirroring (`2 * num_bins`) and optional
-    /// per-bin prior weights (`len == num_bins`, e.g. from [`MotionSamplingCfg`]).
+    /// per-bin prior weights (`len == num_bins`, e.g. from [`crate::tracking::mdp::commands::MotionSamplingCfg`]).
     pub fn with_options(
         valid: &[bool],
         mirrored: bool,

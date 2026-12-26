@@ -22,7 +22,7 @@ use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_op
 use surprise_rl::config::Dimensions;
 use surprise_rl::runner::{HookEvalReport, TrainingHooks};
 use surprise_rl::{
-    ACTOR_HIDDEN, Checkpoint, Error as RlError, Learner, Result as RlResult, Update,
+    ACTOR_HIDDEN, ActorArch, Checkpoint, Error as RlError, Learner, Result as RlResult, Update,
 };
 
 /// Returns `true` when `cfg` configures a `"mimic::motion"` command term.
@@ -195,10 +195,24 @@ impl PersistentMotionProbeEnv {
         let mut world_terminated =
             Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), &device);
 
+        let ActorArch::DualStream {
+            history_group,
+            goal_group,
+            ..
+        } = &learner.spec().actor
+        else {
+            return Err(RlError::UnsupportedArch {
+                expected: "DualStream",
+                actual: learner.spec().actor.label().into(),
+            });
+        };
+
         for step in 0..horizon {
             surprise_rl::signal::check_interrupted()?;
-            let actions =
-                learner.ema_act(required_obs(&obs, "history")?, required_obs(&obs, "goal")?)?;
+            let actions = learner.ema_act(
+                required_obs(&obs, history_group)?,
+                required_obs(&obs, goal_group)?,
+            )?;
             let out = self.env.step(&actions)?;
             if out.terminated.dims() != [n] || out.truncated.dims() != [n] {
                 return Err(RlError::Invalid(format!(

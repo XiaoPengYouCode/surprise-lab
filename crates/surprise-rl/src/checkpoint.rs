@@ -138,15 +138,6 @@ impl Checkpoint {
         T::try_from(*value).map_err(|_| Error::Invalid(format!("invalid checkpoint scalar {name}")))
     }
 
-    pub fn optional_scalar<T: TryFrom<Scalar>>(&self, name: &str) -> Result<Option<T>> {
-        let Some(value) = self.scalars.get(name) else {
-            return Ok(None);
-        };
-        T::try_from(*value)
-            .map(Some)
-            .map_err(|_| Error::Invalid(format!("invalid checkpoint scalar {name}")))
-    }
-
     /// Reads the validated [`PolicySpec`] stored in this checkpoint.
     pub fn policy_spec(&self) -> Result<PolicySpec> {
         unpack_policy_spec(&self.tensors)

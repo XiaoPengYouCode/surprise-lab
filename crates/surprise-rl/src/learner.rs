@@ -556,7 +556,7 @@ impl Learner {
         Ok(self.ema.apply_recurrent(obs, visual, hidden, DType::F32))
     }
 
-    /// Performs one Muon/Adam actor + TD(λ) critic update for a [`PolicyArch::Recurrent`] learner.
+    /// Performs one Muon/Adam actor + TD(λ) critic update for a [`ActorArch::Recurrent`] learner.
     pub fn update_recurrent(
         &mut self,
         batch: &RecurrentBatch,
@@ -1162,7 +1162,7 @@ impl Learner {
         self.update_with_regression_rows(batch, action_scale, chunk_rows, REGRESSION_ROWS)
     }
 
-    /// Performs one Muon/Adam actor + TD(λ) critic update for a [`PolicyArch::FeedForward`] learner.
+    /// Performs one Muon/Adam actor + TD(λ) critic update for a [`ActorArch::FeedForward`] learner.
     pub fn update_feedforward(
         &mut self,
         batch: &FeedForwardBatch,
@@ -1440,7 +1440,6 @@ impl Learner {
         let ActorArch::Recurrent {
             obs_dim,
             recurrent_hidden,
-            obs_norm,
             ref visual,
             ..
         } = self.spec.actor
@@ -1637,9 +1636,7 @@ impl Learner {
         }
         let actor_loss = mean_loss_tensor(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
-        if obs_norm {
-            self.update_obs_normalizer(&obs_flat_raw, chunk_rows);
-        }
+        self.update_obs_normalizer(&obs_flat_raw, chunk_rows);
         self.finish_critic_and_step(
             &batch.critic_pre,
             &batch.critic_post,
@@ -2620,7 +2617,7 @@ mod tests {
                 .expect("cached decoder prods");
             assert_eq!(prods.len(), 2);
             #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-            if surprise_kernel::is_metal_device(&d) {
+            if surprise_kernel::is_metal_device(d) {
                 assert!(
                     learner
                         .actor

@@ -800,17 +800,13 @@ impl Actor {
     }
 
     pub(crate) fn normalize_obs(&self, obs: &Tensor<2>) -> Tensor<2> {
-        self.normalize_proprio(obs)
-    }
-
-    pub(crate) fn normalize_proprio(&self, proprio: &Tensor<2>) -> Tensor<2> {
         match (&self.obs_mean, &self.obs_var) {
             (Some(mean), Some(var)) => {
-                let x = cast_if_needed(proprio.clone(), DType::F32);
+                let x = cast_if_needed(obs.clone(), DType::F32);
                 ((x - mean.clone().unsqueeze_dim(0)) / (var.clone().unsqueeze_dim(0) + 1e-5).sqrt())
                     .clamp(-10., 10.)
             }
-            _ => proprio.clone(),
+            _ => obs.clone(),
         }
     }
 
@@ -818,7 +814,7 @@ impl Actor {
         match &self.core {
             ActorCore::DualStream { encoder, .. } => encoder.apply(ref_frames, precision).tanh(),
             ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
-                unreachable!("encode_frames() is only valid for MimicDualStream actors")
+                unreachable!("encode_frames() is only valid for DualStream actors")
             }
         }
     }
@@ -847,7 +843,7 @@ impl Actor {
                 precision,
             ),
             ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
-                unreachable!("decode_frames() is only valid for MimicDualStream actors")
+                unreachable!("decode_frames() is only valid for DualStream actors")
             }
         }
     }
@@ -872,9 +868,7 @@ impl Actor {
                 precision,
             ),
             ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
-                unreachable!(
-                    "decode_frames_saving_prods() is only valid for MimicDualStream actors"
-                )
+                unreachable!("decode_frames_saving_prods() is only valid for DualStream actors")
             }
         }
     }
@@ -890,9 +884,7 @@ impl Actor {
                 decoder.input_vjp_from_prods(prods, cotangent, precision)
             }
             ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
-                unreachable!(
-                    "decode_input_vjp_from_prods() is only valid for MimicDualStream actors"
-                )
+                unreachable!("decode_input_vjp_from_prods() is only valid for DualStream actors")
             }
         }
     }
@@ -984,9 +976,9 @@ impl Actor {
                 head,
             } => {
                 let depth = visual.expect("visual input required when depth CNN is enabled");
-                let norm_proprio = cast_if_needed(self.normalize_proprio(obs), DType::F32);
+                let norm_obs = cast_if_needed(self.normalize_obs(obs), DType::F32);
                 let z = cnn.forward(depth);
-                let gru_in = Tensor::cat(vec![norm_proprio, z.clone()], 1);
+                let gru_in = Tensor::cat(vec![norm_obs, z.clone()], 1);
                 let h_next = gru.step(&gru_in, hidden, precision);
                 (head.apply(&h_next, precision), h_next, Some(z))
             }
@@ -1007,21 +999,21 @@ impl Actor {
 
     pub(crate) fn apply_recurrent_from_visual(
         &self,
-        proprio: &Tensor<2>,
+        obs: &Tensor<2>,
         visual_latent: Option<&Tensor<2>>,
         hidden: &Tensor<2>,
         precision: DType,
     ) -> (Tensor<2>, Tensor<2>) {
-        let norm_proprio = self.normalize_proprio(proprio);
+        let norm_obs = self.normalize_obs(obs);
         let gru_in = match visual_latent {
             Some(z) => Tensor::cat(
                 vec![
-                    cast_if_needed(norm_proprio, DType::F32),
+                    cast_if_needed(norm_obs, DType::F32),
                     cast_if_needed(z.clone(), DType::F32),
                 ],
                 1,
             ),
-            None => norm_proprio,
+            None => norm_obs,
         };
         self.step_recurrent_encoded(&gru_in, hidden, precision)
     }
@@ -1041,14 +1033,10 @@ impl Actor {
                 let vis = visual_seq.expect("visual sequence required when depth CNN is enabled");
                 let vis_dim = vis.dims()[2];
                 let flat_vis = vis.clone().reshape([horizon * batch, vis_dim]);
-                let norm_proprio = cast_if_needed(self.normalize_proprio(&flat), DType::F32);
+                let norm_obs = cast_if_needed(self.normalize_obs(&flat), DType::F32);
                 let z = cnn.forward(&flat_vis);
                 let latent_dim = z.dims()[1];
-                Tensor::cat(vec![norm_proprio, z], 1).reshape([
-                    horizon,
-                    batch,
-                    obs_dim + latent_dim,
-                ])
+                Tensor::cat(vec![norm_obs, z], 1).reshape([horizon, batch, obs_dim + latent_dim])
             }
             ActorCore::Recurrent {
                 depth_cnn: None, ..
