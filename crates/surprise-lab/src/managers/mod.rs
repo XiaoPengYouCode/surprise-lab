@@ -41,12 +41,13 @@ pub use reward_manager::{
     CompiledRewardTerm, FusedRewardEvaluator, FusedRewardVjp, RewardFn, RewardManager, RewardOutput,
 };
 pub use term_registry::{
-    CommandCompileFn, CommandFactory, CompileContext, FusedObsCompileFn, FusedRewardCompileFn,
-    ObsCompileFn, ObsFactory, ObsFn, ObsVjpDotCompileFn, ObsVjpDotFn, RewardCompileFn,
-    RewardFactory, TermRegistry, TerminationCompileFn, TerminationFactory, compile_command_term,
-    compile_fused_obs, compile_fused_reward, compile_obs_term, compile_obs_term_full,
-    compile_reward_term, compile_termination_term, parse_params, register_command_term,
-    register_fused_obs_compiler, register_fused_reward_compiler, register_obs_term,
+    CommandCompileFn, CommandFactory, CompileContext, CompiledObsTermMeta, FusedObsCompileFn,
+    FusedRewardCompileFn, ObsCompileFn, ObsFactory, ObsFn, ObsShapeFn, ObsVjpDotCompileFn,
+    ObsVjpDotFn, RewardCompileFn, RewardFactory, TermRegistry, TerminationCompileFn,
+    TerminationFactory, compile_command_term, compile_fused_obs, compile_fused_reward,
+    compile_obs_term, compile_obs_term_full, compile_reward_term, compile_termination_term,
+    parse_params, register_command_term, register_fused_obs_compiler,
+    register_fused_reward_compiler, register_obs_term, register_obs_term_with_shape,
     register_obs_term_with_vjp_dot, register_reward_term, register_termination_term,
     validate_command_term, validate_obs_term, validate_reward_term, validate_termination_term,
 };

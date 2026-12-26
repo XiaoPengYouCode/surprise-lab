@@ -219,6 +219,12 @@ pub fn check_interrupted() -> crate::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Error;
@@ -242,6 +248,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn guard_captures_sigint_and_restores_state_on_drop() {
+        let _test_guard = test_lock();
         let _outer = install();
         let _inner = install();
         assert_eq!(interrupted(), None);

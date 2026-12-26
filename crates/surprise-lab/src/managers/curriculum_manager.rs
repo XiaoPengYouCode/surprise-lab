@@ -36,6 +36,7 @@ pub struct CurriculumManager {
     command_vel_scale: f32,
     dr_scale: f32,
     reward_multipliers: BTreeMap<String, f64>,
+    last_metrics: BTreeMap<String, f64>,
     last_update: u64,
 }
 
@@ -84,6 +85,7 @@ impl CurriculumManager {
             command_vel_scale,
             dr_scale,
             reward_multipliers,
+            last_metrics: BTreeMap::new(),
             last_update: 0,
         })
     }
@@ -98,6 +100,11 @@ impl CurriculumManager {
         metrics: &BTreeMap<String, f64>,
     ) -> CurriculumSnapshot {
         self.last_update = update_idx;
+        for (k, &v) in metrics {
+            if v.is_finite() {
+                self.last_metrics.insert(k.clone(), v);
+            }
+        }
         for entry in &self.cfg.terms {
             match &entry.term {
                 CurriculumTerm::CommandVelRange {
@@ -111,7 +118,12 @@ impl CurriculumManager {
                     match max_lin_vel_err {
                         Some(thresh) => {
                             let key = metric_key.as_deref().unwrap_or("vel/lin_err");
-                            if let Some(err) = metrics.get(key).map(|&v| v as f32)
+                            let err = metrics
+                                .get(key)
+                                .copied()
+                                .or_else(|| self.last_metrics.get(key).copied())
+                                .map(|v| v as f32);
+                            if let Some(err) = err
                                 && err.is_finite()
                                 && err <= *thresh
                             {
@@ -247,6 +259,7 @@ impl CurriculumManager {
         self.command_vel_scale = state.command_vel_scale;
         self.dr_scale = state.dr_scale;
         self.reward_multipliers = restored_multipliers;
+        self.last_metrics.clear();
         self.last_update = state.last_update;
         Ok(())
     }

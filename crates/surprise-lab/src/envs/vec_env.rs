@@ -6,8 +6,9 @@
 //! first-order policy optimization (SurprisePO / SHAC / BPTT).
 
 use crate::Result;
-use burn::tensor::{Bool, Tensor};
+use burn::tensor::{Bool, Device, Tensor};
 use std::collections::BTreeMap;
+use surprise_kernel::random::Key;
 
 /// Execution mode selecting training noise/randomization vs deterministic evaluation.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -16,12 +17,157 @@ pub enum Mode {
     Eval,
 }
 
-/// Shape metadata for one named observation group (e.g., `"policy"`, `"goal"`, `"critic"`).
+/// Semantic modality hint for an observation term inside an [`ObsGroupSpec`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ObsModality {
+    /// Standard 1D feature vector (proprioception, commands, privileged state, etc.).
+    #[default]
+    Vector,
+    /// 2D single-channel spatial depth image with shape `[height, width]`.
+    DepthImage,
+    /// Pre-encoded compact latent vector (e.g., visual or history embedding).
+    Latent,
+}
+
+/// Shape and modality metadata for a single observation term within an [`ObsGroupSpec`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObsTermSpec {
+    pub name: String,
+    pub dim: usize,
+    /// Logical unflattened shape of this term (e.g., `[dim]` for vectors, `[height, width]` for depth images).
+    pub shape: Vec<usize>,
+    pub modality: ObsModality,
+}
+
+impl ObsTermSpec {
+    /// Creates a 1D vector observation term with shape `[dim]`.
+    #[must_use]
+    pub fn vector(name: impl Into<String>, dim: usize) -> Self {
+        Self {
+            name: name.into(),
+            dim,
+            shape: vec![dim],
+            modality: ObsModality::Vector,
+        }
+    }
+
+    /// Creates a 2D depth image observation term with shape `[height, width]` and flattened dim `height * width`.
+    #[must_use]
+    pub fn depth_image(name: impl Into<String>, height: usize, width: usize) -> Self {
+        Self {
+            name: name.into(),
+            dim: height.saturating_mul(width),
+            shape: vec![height, width],
+            modality: ObsModality::DepthImage,
+        }
+    }
+
+    /// Creates a 1D pre-encoded latent observation term with shape `[dim]`.
+    #[must_use]
+    pub fn latent(name: impl Into<String>, dim: usize) -> Self {
+        Self {
+            name: name.into(),
+            dim,
+            shape: vec![dim],
+            modality: ObsModality::Latent,
+        }
+    }
+
+    /// Creates an observation term with an explicit logical `shape` and [`ObsModality`].
+    #[must_use]
+    pub fn with_shape(
+        name: impl Into<String>,
+        shape: impl Into<Vec<usize>>,
+        modality: ObsModality,
+    ) -> Self {
+        let shape = shape.into();
+        let dim = if shape.is_empty() {
+            0
+        } else {
+            shape.iter().copied().fold(1usize, usize::saturating_mul)
+        };
+        Self {
+            name: name.into(),
+            dim,
+            shape,
+            modality,
+        }
+    }
+
+    /// Returns `[height, width]` when this term has a 2D shape.
+    #[must_use]
+    pub fn image_hw(&self) -> Option<[usize; 2]> {
+        match self.shape.as_slice() {
+            &[h, w] => Some([h, w]),
+            _ => None,
+        }
+    }
+}
+
+/// Shape and per-term metadata for one named observation group (e.g., `"policy"`, `"goal"`, `"critic"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObsGroupSpec {
     pub name: String,
     pub dim: usize,
     pub history_len: usize,
+    /// Ordered per-frame terms composing one step of this group (`sum(t.dim) * history_len == dim`).
+    pub terms: Vec<ObsTermSpec>,
+}
+
+impl ObsGroupSpec {
+    /// Creates a single-frame vector observation group with one `"obs"` term of width `dim`.
+    #[must_use]
+    pub fn vector(name: impl Into<String>, dim: usize) -> Self {
+        Self {
+            name: name.into(),
+            dim,
+            history_len: 1,
+            terms: vec![ObsTermSpec::vector("obs", dim)],
+        }
+    }
+
+    /// Creates a history-stacked vector observation group (`dim = step_dim * history_len`).
+    #[must_use]
+    pub fn stacked(name: impl Into<String>, step_dim: usize, history_len: usize) -> Self {
+        let history_len = history_len.max(1);
+        Self {
+            name: name.into(),
+            dim: step_dim.saturating_mul(history_len),
+            history_len,
+            terms: vec![ObsTermSpec::vector("obs", step_dim)],
+        }
+    }
+
+    /// Creates an observation group from ordered per-frame [`ObsTermSpec`] entries.
+    #[must_use]
+    pub fn from_terms(
+        name: impl Into<String>,
+        history_len: usize,
+        terms: impl Into<Vec<ObsTermSpec>>,
+    ) -> Self {
+        let history_len = history_len.max(1);
+        let terms = terms.into();
+        let step_dim: usize = terms.iter().map(|t| t.dim).sum();
+        Self {
+            name: name.into(),
+            dim: step_dim.saturating_mul(history_len),
+            history_len,
+            terms,
+        }
+    }
+
+    /// Single-frame flattened width before history stacking.
+    #[must_use]
+    pub fn step_dim(&self) -> usize {
+        self.dim / self.history_len.max(1)
+    }
+
+    /// Looks up a term inside this group by exact name.
+    #[must_use]
+    pub fn term(&self, name: &str) -> Option<&ObsTermSpec> {
+        self.terms.iter().find(|t| t.name == name)
+    }
 }
 
 /// Ordered collection of observation group specifications exposed by a [`VecEnv`].
@@ -31,6 +177,19 @@ pub struct ObsGroupsSpec {
 }
 
 impl ObsGroupsSpec {
+    /// Creates an empty [`ObsGroupsSpec`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends an [`ObsGroupSpec`] to this specification.
+    #[must_use]
+    pub fn with_group(mut self, group: ObsGroupSpec) -> Self {
+        self.groups.push(group);
+        self
+    }
+
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&ObsGroupSpec> {
         self.groups.iter().find(|g| g.name == name)
@@ -41,6 +200,13 @@ impl ObsGroupsSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionSpec {
     pub dim: usize,
+}
+
+impl ActionSpec {
+    #[must_use]
+    pub const fn new(dim: usize) -> Self {
+        Self { dim }
+    }
 }
 
 /// Named batched observation tensors (`[num_envs, group_dim]`) keyed by group name.
@@ -121,6 +287,44 @@ pub trait VecEnv {
     fn drain_metrics(&mut self) -> BTreeMap<String, f64> {
         BTreeMap::new()
     }
+
+    /// Per-action physical scaling vector `[action_dim]` used by policy trust-region updates
+    /// (defaults to all ones).
+    fn action_scale(&self, device: &Device) -> Tensor<1> {
+        Tensor::ones([self.action_spec().dim], device)
+    }
+
+    /// Returns `true` when this environment runs active curriculum schedules (default `false`).
+    fn has_curriculum(&self) -> bool {
+        false
+    }
+
+    /// Returns the current observation batch before the training loop begins (defaults to
+    /// `self.reset(None)` so custom environments require no extra boilerplate).
+    fn current_obs(&mut self) -> Result<ObsBatch> {
+        self.reset(None)
+    }
+
+    /// Optional one-time training startup hook (e.g., staggering initial episode lengths).
+    fn on_training_start(&mut self, _key: Key) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optional per-rollout preparation hook (e.g., pre-sampling a GPU reset pool).
+    fn prepare_rollout(&mut self, _key: Key) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optional serialized environment configuration written into `env_cfg.resolved.json`.
+    fn resolved_config_json(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Drops transient physics scratchpad buffers back to the device memory pool (default no-op).
+    fn drop_work_scratch(&self) {}
+
+    /// Releases cached scratchpad buffers and asks the device pool to reclaim empty pages (default no-op).
+    fn release_scratch(&self) {}
 }
 
 /// First-order differentiable extension of [`VecEnv`] for multi-step BPTT / SHAC / SurprisePO.

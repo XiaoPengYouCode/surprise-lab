@@ -8,6 +8,7 @@
 use crate::assets::model::Model;
 use crate::envs::env_view::EnvView;
 use crate::envs::manager_based_rl_env_cfg::{ObservationManagerCfg, RewardTermCfg};
+use crate::envs::vec_env::ObsModality;
 use crate::error::{Error, Result};
 use crate::managers::action_manager::ActionManager;
 use crate::managers::command_manager::{CommandManager, CommandTerm};
@@ -65,6 +66,23 @@ pub type TerminationCompileFn =
 /// Returns `(func, feature_dim)`.
 pub type ObsCompileFn =
     Arc<dyn Fn(&CompileContext<'_>, &serde_json::Value) -> Result<(ObsFn, usize)> + Send + Sync>;
+
+/// Optional factory closure computing a structured `(shape, modality)` for an observation term.
+pub type ObsShapeFn = Arc<
+    dyn Fn(&CompileContext<'_>, &serde_json::Value) -> Result<(Vec<usize>, ObsModality)>
+        + Send
+        + Sync,
+>;
+
+/// Compiled observation term bundle returned by [`compile_obs_term_full`].
+pub struct CompiledObsTermMeta {
+    pub func: ObsFn,
+    pub vjp_dot: Option<ObsVjpDotFn>,
+    pub dim: usize,
+    pub shape: Vec<usize>,
+    pub modality: ObsModality,
+    pub needs_kinematics: bool,
+}
 
 /// Factory closure compiling a command term from JSON parameters.
 pub type CommandCompileFn = Arc<
@@ -171,6 +189,7 @@ pub struct CommandFactory {
 struct RegisteredObsFactory {
     factory: ObsFactory,
     compile_vjp_dot: Option<ObsVjpDotCompileFn>,
+    compile_shape: Option<ObsShapeFn>,
 }
 
 #[derive(Default)]
@@ -228,6 +247,7 @@ pub fn register_obs_term(id: &'static str, factory: ObsFactory) {
         RegisteredObsFactory {
             factory,
             compile_vjp_dot: None,
+            compile_shape: None,
         },
     );
 }
@@ -245,6 +265,25 @@ pub fn register_obs_term_with_vjp_dot(
         RegisteredObsFactory {
             factory,
             compile_vjp_dot: Some(compile_vjp_dot),
+            compile_shape: None,
+        },
+    );
+}
+
+/// Registers an observation term factory under `id` together with a structured [`ObsShapeFn`]
+/// reporting non-flat logical shapes (e.g., `[height, width]` depth images) and [`ObsModality`].
+pub fn register_obs_term_with_shape(
+    id: &'static str,
+    factory: ObsFactory,
+    compile_shape: ObsShapeFn,
+) {
+    let mut guard = registry().write().unwrap_or_else(PoisonError::into_inner);
+    guard.observations.insert(
+        id.to_owned(),
+        RegisteredObsFactory {
+            factory,
+            compile_vjp_dot: None,
+            compile_shape: Some(compile_shape),
         },
     );
 }
@@ -410,17 +449,16 @@ pub fn compile_obs_term(
     func: &str,
     params: &serde_json::Value,
 ) -> Result<(ObsFn, usize, bool)> {
-    let (obs_fn, _vjp_dot, dim, needs_kinematics) = compile_obs_term_full(ctx, func, params)?;
-    Ok((obs_fn, dim, needs_kinematics))
+    let meta = compile_obs_term_full(ctx, func, params)?;
+    Ok((meta.func, meta.dim, meta.needs_kinematics))
 }
 
-/// Compiles a registered observation term `func`, returning
-/// `(func, vjp_dot, dim, needs_kinematics)`.
+/// Compiles a registered observation term `func`, returning structured [`CompiledObsTermMeta`].
 pub fn compile_obs_term_full(
     ctx: &CompileContext<'_>,
     func: &str,
     params: &serde_json::Value,
-) -> Result<(ObsFn, Option<ObsVjpDotFn>, usize, bool)> {
+) -> Result<CompiledObsTermMeta> {
     ensure_builtins();
     let registered = {
         let guard = registry().read().unwrap_or_else(PoisonError::into_inner);
@@ -439,7 +477,33 @@ pub fn compile_obs_term_full(
         .compile_vjp_dot
         .map(|compile_fn| compile_fn(ctx, params))
         .transpose()?;
-    Ok((obs_fn, vjp_dot, dim, registered.factory.needs_kinematics))
+    let (shape, modality) = match registered.compile_shape {
+        Some(shape_fn) => {
+            let (shape, modality) = shape_fn(ctx, params)?;
+            let prod = if shape.is_empty() {
+                0
+            } else {
+                shape.iter().copied().fold(1usize, usize::saturating_mul)
+            };
+            if prod != dim {
+                return Err(Error::ShapeMismatch {
+                    context: "observation term shape",
+                    expected: format!("product == {dim}"),
+                    actual: format!("{shape:?} (product {prod})"),
+                });
+            }
+            (shape, modality)
+        }
+        None => (vec![dim], ObsModality::Vector),
+    };
+    Ok(CompiledObsTermMeta {
+        func: obs_fn,
+        vjp_dot,
+        dim,
+        shape,
+        modality,
+        needs_kinematics: registered.factory.needs_kinematics,
+    })
 }
 
 /// Compiles a registered command term `func`.
@@ -486,6 +550,14 @@ impl TermRegistry {
         compile_vjp_dot: ObsVjpDotCompileFn,
     ) {
         register_obs_term_with_vjp_dot(id, factory, compile_vjp_dot);
+    }
+
+    pub fn register_obs_term_with_shape(
+        id: &'static str,
+        factory: ObsFactory,
+        compile_shape: ObsShapeFn,
+    ) {
+        register_obs_term_with_shape(id, factory, compile_shape);
     }
 
     pub fn register_command_term(id: &'static str, factory: CommandFactory) {
@@ -536,7 +608,7 @@ impl TermRegistry {
         ctx: &CompileContext<'_>,
         func: &str,
         params: &serde_json::Value,
-    ) -> Result<(ObsFn, Option<ObsVjpDotFn>, usize, bool)> {
+    ) -> Result<CompiledObsTermMeta> {
         compile_obs_term_full(ctx, func, params)
     }
 

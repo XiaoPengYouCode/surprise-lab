@@ -95,6 +95,12 @@ pub trait PhysicsBackend {
     ) -> Result<Option<(Tensor<2>, Tensor<2>)>> {
         Ok(None)
     }
+
+    /// Drops transient solver scratchpad buffers back to the device memory pool (default no-op).
+    fn drop_work_scratch(&self) {}
+
+    /// Releases cached scratchpad buffers and asks the device pool to reclaim empty pages (default no-op).
+    fn release_scratch(&self) {}
 }
 
 impl PhysicsBackend for Arc<surprise_engine::ForestEngine> {
@@ -148,6 +154,14 @@ impl PhysicsBackend for Arc<surprise_engine::ForestEngine> {
         grad: &surprise_engine::Kinematics,
     ) -> Result<Option<(Tensor<2>, Tensor<2>)>> {
         Ok(Some(self.as_ref().kinematics_vjp(state, domain, grad)?))
+    }
+
+    fn drop_work_scratch(&self) {
+        self.as_ref().drop_work_scratch();
+    }
+
+    fn release_scratch(&self) {
+        self.as_ref().release_scratch();
     }
 }
 
@@ -582,7 +596,6 @@ pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     last_sensor_key: Option<Key>,
     last_was_reset: Option<Tensor<1, Bool>>,
     reset_epoch: u64,
-    last_lin_vel_err: f32,
 }
 
 impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
@@ -879,7 +892,6 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             last_sensor_key: None,
             last_was_reset: None,
             reset_epoch: 0,
-            last_lin_vel_err: 0.0,
         };
 
         let init_key = Key::seed(seed);
@@ -1052,12 +1064,6 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     #[must_use]
     pub fn current_qpos(&self) -> &Tensor<2> {
         &self.state.qpos
-    }
-
-    /// Returns the mean body-frame 2D linear velocity tracking error recorded on the last drain.
-    #[must_use]
-    pub fn last_lin_vel_err(&self) -> f32 {
-        self.last_lin_vel_err
     }
 
     /// Configures whether completed worlds automatically reset inside `step` / `step_diff`.
@@ -2526,11 +2532,39 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
 
     fn drain_metrics(&mut self) -> BTreeMap<String, f64> {
         let _ = self.deferred_metrics.flush_into(&mut self.metrics);
-        let out = self.metrics.drain();
-        if let Some(&err) = out.get("vel/lin_err") {
-            self.last_lin_vel_err = err as f32;
-        }
-        out
+        self.metrics.drain()
+    }
+
+    fn action_scale(&self, _device: &Device) -> Tensor<1> {
+        self.actions.action_scale_tensor()
+    }
+
+    fn has_curriculum(&self) -> bool {
+        !self.env_cfg.curriculum.terms.is_empty()
+    }
+
+    fn current_obs(&mut self) -> Result<ObsBatch> {
+        Ok(self.obs_batch_from_buffers())
+    }
+
+    fn on_training_start(&mut self, key: Key) -> Result<()> {
+        self.randomize_episode_lengths(key)
+    }
+
+    fn prepare_rollout(&mut self, key: Key) -> Result<()> {
+        self.prepare_reset_pool(key)
+    }
+
+    fn resolved_config_json(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(&self.env_cfg).ok()
+    }
+
+    fn drop_work_scratch(&self) {
+        self.backend.drop_work_scratch();
+    }
+
+    fn release_scratch(&self) {
+        self.backend.release_scratch();
     }
 }
 

@@ -10,7 +10,7 @@ use crate::envs::env_view::EnvView;
 use crate::envs::manager_based_rl_env_cfg::{
     JointMask, ObsGroupCfg, ObsTermCfg, ObservationManagerCfg,
 };
-use crate::envs::vec_env::{Mode, ObsBatch, ObsGroupSpec, ObsGroupsSpec};
+use crate::envs::vec_env::{Mode, ObsBatch, ObsGroupSpec, ObsGroupsSpec, ObsModality, ObsTermSpec};
 use crate::error::{Error, Result};
 use crate::managers::term_registry::{CompileContext, ObsFn, ObsVjpDotFn, TermRegistry};
 use crate::terrains::{GeneratedTerrain, TerrainGeometry};
@@ -466,6 +466,8 @@ impl ClipBounds for (f32, f32) {
 pub struct CompiledObsTerm {
     pub name: String,
     pub dim: usize,
+    pub shape: Vec<usize>,
+    pub modality: ObsModality,
     pub noise: f32,
     pub scale: f32,
     pub clip: Option<(f32, f32)>,
@@ -570,19 +572,20 @@ fn compile_term(
             reason: format!("invalid clip [{lo}, {hi}] for `{}`", entry.name),
         });
     }
-    let (func, vjp_dot, dim, needs_kinematics) =
-        TermRegistry::compile_obs_term_full(ctx, &entry.func, &entry.params)?;
+    let meta = TermRegistry::compile_obs_term_full(ctx, &entry.func, &entry.params)?;
     Ok((
         CompiledObsTerm {
             name: entry.name.clone(),
-            dim,
+            dim: meta.dim,
+            shape: meta.shape,
+            modality: meta.modality,
             noise: entry.noise,
             scale: entry.scale,
             clip,
-            func,
-            vjp_dot,
+            func: meta.func,
+            vjp_dot: meta.vjp_dot,
         },
-        needs_kinematics,
+        meta.needs_kinematics,
     ))
 }
 
@@ -696,10 +699,21 @@ impl ObsManager {
             }
             let compiled = compile_group(group_cfg, cfg.enable_corruption, ctx)?;
             needs_kinematics |= compiled.needs_kinematics;
+            let term_specs: Vec<ObsTermSpec> = compiled
+                .terms
+                .iter()
+                .map(|t| ObsTermSpec {
+                    name: t.name.clone(),
+                    dim: t.dim,
+                    shape: t.shape.clone(),
+                    modality: t.modality,
+                })
+                .collect();
             spec_groups.push(ObsGroupSpec {
                 name: compiled.name.clone(),
                 dim: compiled.total_dim,
                 history_len: compiled.history_len,
+                terms: term_specs,
             });
             group_order.push(compiled.name.clone());
             groups.insert(compiled.name.clone(), compiled);
@@ -789,8 +803,10 @@ impl ObsManager {
                     reason: format!("total_dim overflow adding `{name}` to group `{group}`"),
                 })?;
         grp.terms.push(CompiledObsTerm {
-            name,
+            name: name.clone(),
             dim,
+            shape: vec![dim],
+            modality: ObsModality::Vector,
             noise: 0.0,
             scale: 1.0,
             clip: None,
@@ -801,6 +817,7 @@ impl ObsManager {
         grp.total_dim = new_total_dim;
         if let Some(spec_entry) = self.spec.groups.iter_mut().find(|g| g.name == group) {
             spec_entry.dim = new_total_dim;
+            spec_entry.terms.push(ObsTermSpec::vector(name, dim));
         }
         self.fused = None;
         Ok(())

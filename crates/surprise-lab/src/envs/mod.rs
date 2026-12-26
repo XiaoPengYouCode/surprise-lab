@@ -29,5 +29,5 @@ pub use manager_based_rl_env_cfg::{
 };
 pub use vec_env::{
     ActionSpec, CurriculumSnapshot, DiffVecEnv, Mode, ObsBatch, ObsGroupSpec, ObsGroupsSpec,
-    StepGrads, StepOutput, VecEnv,
+    ObsModality, ObsTermSpec, StepGrads, StepOutput, VecEnv,
 };

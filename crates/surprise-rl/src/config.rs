@@ -1,6 +1,7 @@
 //! Runner configuration, CLI/programmatic overrides, schedule validation, and
-//! [`PolicySpec`] / [`ActionLayout`] derivation from a compiled [`ManagerBasedRlEnv`].
+//! [`PolicySpec`] / [`ActionLayout`] derivation from generic [`ObsGroupsSpec`] / [`ActionSpec`].
 
+use crate::runner::StartMode;
 use crate::{
     ActionKind, ActionLayout, Error, HORIZON, LrScheduleCfg, PolicyArch, PolicySpec, Result,
     UPDATES, WORLDS,
@@ -9,10 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use surprise_lab::assets::Model;
-use surprise_lab::envs::mdp::observations::{
-    FUNC_RAY_CASTER_CAMERA_DEPTH, RayCasterCameraDepthParams,
+use surprise_lab::envs::{
+    ActionSpec, ManagerBasedRlEnv, ObsGroupsSpec, ObsModality, PhysicsBackend, VecEnv,
 };
-use surprise_lab::envs::{ManagerBasedRlEnv, PhysicsBackend, VecEnv};
 
 /// Algorithm / runner hyperparameters paired with an environment task.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,6 +129,111 @@ impl RunnerCfg {
         }
         spec.with_obs_norm(self.obs_normalization)
     }
+
+    /// Derives and validates a [`PolicySpec`] purely from an environment's generic
+    /// [`ObsGroupsSpec`] and [`ActionSpec`].
+    ///
+    /// Works identically for [`ManagerBasedRlEnv`] and any custom [`VecEnv`] implementation:
+    /// - Dual-stream `MimicDualStream` when both `"history"` and `"goal"` groups exist.
+    /// - Single-stream `FeedForward` or `Recurrent` using `"policy"`, attaching a 2D depth CNN
+    ///   when `self.depth_latent_dim` is set and `"policy"` ends with a single
+    ///   [`ObsModality::DepthImage`] term with 2D shape `[height, width]`.
+    pub fn build_policy_spec(
+        &self,
+        obs_spec: &ObsGroupsSpec,
+        action_spec: &ActionSpec,
+    ) -> Result<PolicySpec> {
+        let critic_dim = obs_spec
+            .get("critic")
+            .ok_or_else(|| {
+                Error::Invalid("environment missing required `critic` observation group".into())
+            })?
+            .dim;
+        let act_dim = action_spec.dim;
+        let spec = if let (Some(history), Some(goal)) =
+            (obs_spec.get("history"), obs_spec.get("goal"))
+        {
+            PolicySpec::mimic(history.dim, goal.dim, critic_dim, act_dim)
+        } else {
+            let policy_group = obs_spec.get("policy").ok_or_else(|| {
+                Error::Invalid(
+                    "environment must define either (`history`, `goal`) or `policy` observation group"
+                        .into(),
+                )
+            })?;
+            let policy_dim = policy_group.dim;
+            let mut spec = self.policy_spec(policy_dim, critic_dim, act_dim);
+            if let Some(latent_dim) = self.depth_latent_dim.filter(|&d| d > 0) {
+                if self.recurrent_hidden.unwrap_or(0) == 0 {
+                    return Err(Error::Invalid(
+                        "depth_latent_dim requires recurrent_hidden > 0 (pass --depth-latent 0 to disable the depth CNN)".into(),
+                    ));
+                }
+                if policy_group.history_len != 1 {
+                    return Err(Error::Invalid(format!(
+                        "depth CNN requires `policy` history_len == 1 (got {})",
+                        policy_group.history_len
+                    )));
+                }
+                let depth_indices: Vec<usize> = policy_group
+                    .terms
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, term)| {
+                        (term.modality == ObsModality::DepthImage).then_some(idx)
+                    })
+                    .collect();
+                if depth_indices.len() != 1 {
+                    return Err(Error::Invalid(format!(
+                        "depth CNN requires exactly 1 `DepthImage` term in `policy` obs_spec (found {})",
+                        depth_indices.len()
+                    )));
+                }
+                let depth_idx = depth_indices[0];
+                if depth_idx + 1 != policy_group.terms.len() {
+                    return Err(Error::Invalid(
+                        "`DepthImage` term must be the last term in `policy` observation group"
+                            .into(),
+                    ));
+                }
+                let depth_term = &policy_group.terms[depth_idx];
+                let [h, w] = depth_term.image_hw().ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "`DepthImage` term `{}` must have 2D shape [height, width], got {:?}",
+                        depth_term.name, depth_term.shape
+                    ))
+                })?;
+                if h < 4 || w < 4 {
+                    return Err(Error::Invalid(format!(
+                        "invalid depth image shape [{h}, {w}] for depth CNN (expected >= 4x4)"
+                    )));
+                }
+                let depth_dim = h
+                    .checked_mul(w)
+                    .ok_or_else(|| Error::Invalid("depth image dimensions overflow".into()))?;
+                if depth_term.dim != depth_dim {
+                    return Err(Error::Invalid(format!(
+                        "trailing `policy` depth term `{}` dim {} does not match shape {h}x{w} ({depth_dim})",
+                        depth_term.name, depth_term.dim
+                    )));
+                }
+                if depth_dim >= policy_dim {
+                    return Err(Error::Invalid(format!(
+                        "depth image dim {depth_dim} ({h}x{w}) must be < policy obs dim {policy_dim}"
+                    )));
+                }
+                spec = spec.with_depth_cnn(h, w, latent_dim);
+            }
+            spec
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Convenience wrapper calling [`Self::build_policy_spec`] on any [`VecEnv`].
+    pub fn policy_spec_for_env<E: VecEnv>(&self, env: &E) -> Result<PolicySpec> {
+        self.build_policy_spec(env.obs_spec(), env.action_spec())
+    }
 }
 
 /// CLI or programmatic policy/runner overrides applied onto a resolved task's [`RunnerCfg`].
@@ -239,115 +344,18 @@ impl TrainSchedule<'_> {
         }
         Ok(dims)
     }
-}
 
-/// Derives the [`PolicySpec`] directly from a compiled [`ManagerBasedRlEnv`]'s observation
-/// groups and action dimensions:
-/// - Dual-stream `MimicDualStream` when both `"history"` and `"goal"` groups exist.
-/// - Single-stream `FeedForward` or `Recurrent` (honoring `runner_cfg`) using `"policy"`.
-pub fn policy_spec_for_env<B: PhysicsBackend>(
-    env: &ManagerBasedRlEnv<B>,
-    runner_cfg: &RunnerCfg,
-) -> Result<PolicySpec> {
-    let critic_dim = env
-        .obs()
-        .group("critic")
-        .ok_or_else(|| {
-            Error::Invalid("environment missing required `critic` observation group".into())
-        })?
-        .total_dim;
-    let act_dim = env.action_spec().dim;
-    if let (Some(history), Some(goal)) = (env.obs().group("history"), env.obs().group("goal")) {
-        Ok(PolicySpec::mimic(
-            history.total_dim,
-            goal.total_dim,
-            critic_dim,
-            act_dim,
-        ))
-    } else {
-        let policy_group = env.obs().group("policy").ok_or_else(|| {
-            Error::Invalid(
-                "environment must define either (`history`, `goal`) or `policy` observation group"
-                    .into(),
-            )
-        })?;
-        let policy_dim = policy_group.total_dim;
-        let spec = runner_cfg.policy_spec(policy_dim, critic_dim, act_dim);
-        if let Some(latent_dim) = runner_cfg.depth_latent_dim.filter(|&d| d > 0) {
-            if runner_cfg.recurrent_hidden.unwrap_or(0) == 0 {
-                return Err(Error::Invalid(
-                    "depth_latent_dim requires recurrent_hidden > 0 (pass --depth-latent 0 to disable the depth CNN)".into(),
-                ));
-            }
-            let policy_group_cfg = env.env_cfg().observations.group("policy").ok_or_else(|| {
-                Error::Invalid("environment config missing `policy` observation group".into())
-            })?;
-            if policy_group_cfg.history_len != 1 || policy_group.history_len != 1 {
-                return Err(Error::Invalid(format!(
-                    "depth CNN requires `policy` history_len == 1 (got cfg={}, compiled={})",
-                    policy_group_cfg.history_len, policy_group.history_len
-                )));
-            }
-            let depth_indices: Vec<usize> = policy_group_cfg
-                .terms
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, term)| {
-                    (term.func == FUNC_RAY_CASTER_CAMERA_DEPTH).then_some(idx)
-                })
-                .collect();
-            if depth_indices.len() != 1 {
-                return Err(Error::Invalid(format!(
-                    "depth CNN requires exactly 1 `{FUNC_RAY_CASTER_CAMERA_DEPTH}` term in `policy` (found {})",
-                    depth_indices.len()
-                )));
-            }
-            let depth_idx = depth_indices[0];
-            if depth_idx + 1 != policy_group_cfg.terms.len()
-                || policy_group.terms.len() != policy_group_cfg.terms.len()
-            {
-                return Err(Error::Invalid(format!(
-                    "`{FUNC_RAY_CASTER_CAMERA_DEPTH}` must be the last term in `policy` observation group"
-                )));
-            }
-            let depth_term = &policy_group_cfg.terms[depth_idx];
-            let params: RayCasterCameraDepthParams =
-                serde_json::from_value(depth_term.params.clone()).map_err(|e| {
-                    Error::Invalid(format!(
-                        "invalid `{FUNC_RAY_CASTER_CAMERA_DEPTH}` params: {e}"
-                    ))
-                })?;
-            let [h, w] = env
-                .sensors()
-                .ray_caster_camera_shape(params.sensor.as_deref())
-                .ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "missing ray_caster_camera sensor {:?} for depth CNN",
-                        params.sensor
-                    ))
-                })?;
-            if h < 4 || w < 4 {
-                return Err(Error::Invalid(format!(
-                    "invalid depth image shape [{h}, {w}] for depth CNN (expected >= 4x4)"
-                )));
-            }
-            let depth_dim = h
-                .checked_mul(w)
-                .ok_or_else(|| Error::Invalid("depth image dimensions overflow".into()))?;
-            if policy_group.terms.last().map(|t| t.dim) != Some(depth_dim) {
-                return Err(Error::Invalid(format!(
-                    "compiled trailing `policy` obs dim {:?} does not match depth image dim {depth_dim} ({h}x{w})",
-                    policy_group.terms.last().map(|t| t.dim)
-                )));
-            }
-            if depth_dim >= policy_dim {
-                return Err(Error::Invalid(format!(
-                    "depth image dim {depth_dim} ({h}x{w}) must be < policy obs dim {policy_dim}"
-                )));
-            }
-            return Ok(spec.with_depth_cnn(h, w, latent_dim));
+    /// Parses the mutually exclusive `(resume, init_policy)` CLI pair into a [`StartMode`].
+    pub fn start_mode(&self) -> Result<StartMode> {
+        match (self.resume, self.init_policy) {
+            (Some(_), Some(_)) => Err(Error::InvalidSchedule {
+                field: "resume",
+                reason: "cannot specify both resume and init_policy".into(),
+            }),
+            (Some(path), None) => Ok(StartMode::Resume(path.to_path_buf())),
+            (None, Some(path)) => Ok(StartMode::WarmStart(path.to_path_buf())),
+            (None, None) => Ok(StartMode::Fresh),
         }
-        Ok(spec)
     }
 }
 

@@ -1,5 +1,7 @@
 //! Shared CubeCL `Vec3` / `Quat` device math helpers used by Metal kernels across
 //! `surprise-kernel`, `surprise-engine`, and `surprise-tasks`.
+// CubeCL `#[cube]` methods cannot implement `std::ops::{Add, Sub, Mul, Div}` traits directly.
+#![allow(clippy::should_implement_trait)]
 
 use cubecl::prelude::*;
 

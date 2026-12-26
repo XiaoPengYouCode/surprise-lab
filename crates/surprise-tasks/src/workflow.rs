@@ -32,10 +32,10 @@ use surprise_lab::terrains::TerrainCfg;
 use surprise_lab::utils::geometry::{Kinematics, conjugate, part, rotate, unit_root, yaw};
 use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt};
 use surprise_rl::config::{
-    Dimensions, RunnerCfg, RunnerOverrides, TrainSchedule, policy_arch_label, policy_spec_for_env,
+    Dimensions, RunnerCfg, RunnerOverrides, TrainSchedule, action_layout_for_env, policy_arch_label,
 };
 use surprise_rl::io::put_json;
-use surprise_rl::runner::{BackendInfo, NoopHooks, OnPolicyRunner, TrainingHooks};
+use surprise_rl::runner::{BackendInfo, NoopHooks, OnPolicyRunner, RunConfig, TrainingHooks};
 use surprise_rl::{Checkpoint, Learner, LrScheduleCfg, RobotMetadata};
 
 /// Resolved task bundle consumed by `train`, `evaluate`, and `record`.
@@ -155,16 +155,20 @@ pub fn apply_mirror_override(
     Ok(())
 }
 
-fn forest_backend_info(forest: &ForestEngine) -> BackendInfo {
-    BackendInfo {
-        label: format!("SurpriseEngine Forest CubeCL Metal ({})", forest.robot_id()),
-        robot_metadata: RobotMetadata {
-            robot_id: forest.robot_id().to_owned(),
-            model_hash: forest.model_hash().to_owned(),
-            layout_hash: forest.layout_hash().to_owned(),
-            substeps: forest.substeps(),
-        },
+fn forest_robot_metadata(forest: &ForestEngine) -> RobotMetadata {
+    RobotMetadata {
+        robot_id: forest.robot_id().to_owned(),
+        model_hash: forest.model_hash().to_owned(),
+        layout_hash: forest.layout_hash().to_owned(),
+        substeps: forest.substeps(),
     }
+}
+
+fn forest_backend_info(forest: &ForestEngine) -> BackendInfo {
+    BackendInfo::new(
+        format!("SurpriseEngine Forest CubeCL Metal ({})", forest.robot_id()),
+        forest_robot_metadata(forest),
+    )
 }
 
 struct MotionEvalRuntime {
@@ -509,28 +513,39 @@ fn train_impl(
         custom,
     )?;
     let backend_info = forest_backend_info(env.backend());
+    let policy_spec = resolved.runner_cfg.policy_spec_for_env(&env)?;
+    let action_layout = action_layout_for_env(&env)?;
+    let start_mode = train_sched.start_mode()?;
+    let until = train_sched
+        .until_update
+        .unwrap_or(resolved.runner_cfg.updates);
 
-    let mut hooks: Box<dyn TrainingHooks<Arc<ForestEngine>>> =
+    let run_cfg = RunConfig::new(
+        &resolved.task_id,
+        policy_spec,
+        action_layout,
+        dims,
+        until,
+        output_root,
+    )
+    .with_chunk_rows(chunk_rows)
+    .with_lr_schedule(resolved.runner_cfg.lr_schedule)
+    .with_seed(schedule.seed)
+    .with_start_mode(start_mode)
+    .with_experiment_name(resolved.runner_cfg.experiment_name.clone())
+    .with_backend(backend_info)
+    .with_commands(command_funcs(env.env_cfg()))
+    .with_nominal_z(env.nominal_z())
+    .with_num_actuators(env.model().num_actuators());
+
+    let mut hooks: Box<dyn TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>>> =
         if env.commands().first_of_type::<MotionCommand>().is_some() {
             Box::new(TrackingHooks::from_env(&env, schedule.seed, base_policy)?)
         } else {
             Box::new(NoopHooks)
         };
 
-    OnPolicyRunner::run(
-        &mut env,
-        &resolved.task_id,
-        &resolved.runner_cfg,
-        &train_sched,
-        dims,
-        chunk_rows,
-        &backend_info,
-        output_root,
-        &device,
-        hooks.as_mut(),
-        |forest| forest.drop_work_scratch(),
-        |forest| forest.release_scratch(),
-    )?;
+    OnPolicyRunner::new(run_cfg)?.run_with_hooks(&mut env, &device, hooks.as_mut())?;
     Ok(())
 }
 
@@ -648,10 +663,9 @@ fn evaluate_impl(
             mc.set_starts(starts)?;
         }
 
-        let spec = policy_spec_for_env(&env, &resolved.runner_cfg)?;
-        let info = forest_backend_info(env.backend());
-        let meta = info.robot_metadata;
-        let backend_label = info.label;
+        let spec = resolved.runner_cfg.policy_spec_for_env(&env)?;
+        let meta = forest_robot_metadata(env.backend());
+        let backend_label = forest_backend_info(env.backend()).label;
         let mut learner = Learner::with_spec(0, spec, &device)?.with_robot_metadata(meta.clone());
         learner.load_policy(checkpoint)?;
         let mut hidden = init_hidden_opt(&learner, env.num_envs(), &device)?;
@@ -728,10 +742,9 @@ fn evaluate_impl(
     )?;
     env.set_auto_reset(false);
     env.set_skip_critic_obs(true);
-    let spec = policy_spec_for_env(&env, &resolved.runner_cfg)?;
-    let info = forest_backend_info(env.backend());
-    let meta = info.robot_metadata;
-    let backend_label = info.label;
+    let spec = resolved.runner_cfg.policy_spec_for_env(&env)?;
+    let meta = forest_robot_metadata(env.backend());
+    let backend_label = forest_backend_info(env.backend()).label;
     let mut learner = Learner::with_spec(0, spec, &device)?.with_robot_metadata(meta.clone());
     learner.load_policy(checkpoint)?;
 
@@ -1131,8 +1144,8 @@ fn record_impl(
         let nq = env.model().qpos();
         env.set_auto_reset(false);
         env.set_skip_critic_obs(true);
-        let spec = policy_spec_for_env(&env, &resolved.runner_cfg)?;
-        let meta = forest_backend_info(env.backend()).robot_metadata;
+        let spec = resolved.runner_cfg.policy_spec_for_env(&env)?;
+        let meta = forest_robot_metadata(env.backend());
         let mut learner = Learner::with_spec(0, spec, &device)?.with_robot_metadata(meta.clone());
         learner.load_policy(checkpoint)?;
         let hz = (1.0 / env.env_cfg().sim.control_dt).round().max(1.0) as u64;
@@ -1300,8 +1313,8 @@ fn record_impl(
         build_env_runtime_with_base(data, robot, resolved.env_cfg, 1, Mode::Eval, 1, custom)?;
     env.set_auto_reset(false);
     env.set_skip_critic_obs(true);
-    let spec = policy_spec_for_env(&env, &resolved.runner_cfg)?;
-    let meta = forest_backend_info(env.backend()).robot_metadata;
+    let spec = resolved.runner_cfg.policy_spec_for_env(&env)?;
+    let meta = forest_robot_metadata(env.backend());
     let mut learner = Learner::with_spec(0, spec, &device)?.with_robot_metadata(meta.clone());
     learner.load_policy(checkpoint)?;
 

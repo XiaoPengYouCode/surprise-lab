@@ -353,6 +353,10 @@ impl PeriodicMotionEvalEnv {
         for (k, &v) in &summary.metrics {
             tracker_scalars.insert(k.clone(), v);
         }
+        let extra_summary = summary
+            .metrics
+            .get("tracking/joint_abs_err")
+            .map(|err| format!("jnt_err={err:.4}"));
         Ok(HookEvalReport {
             survived_clips,
             total_clips,
@@ -363,6 +367,7 @@ impl PeriodicMotionEvalEnv {
             eval_s,
             metrics: summary.metrics,
             tracker_scalars,
+            extra_summary,
         })
     }
 }
@@ -423,7 +428,7 @@ impl TrackingHooks {
     }
 }
 
-impl TrainingHooks<Arc<ForestEngine>> for TrackingHooks {
+impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for TrackingHooks {
     fn restore_checkpoint(
         &mut self,
         ckpt: &Checkpoint,

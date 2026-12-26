@@ -1210,7 +1210,7 @@ pub(crate) fn register_terms() {
         },
     );
 
-    register_obs_term(
+    crate::managers::term_registry::register_obs_term_with_shape(
         FUNC_RAY_CASTER_CAMERA_DEPTH,
         ObsFactory {
             validate: |raw| {
@@ -1275,6 +1275,17 @@ pub(crate) fn register_terms() {
             }),
             needs_kinematics: false,
         },
+        Arc::new(|ctx, raw| {
+            let p: RayCasterCameraDepthParams = parse_params(FUNC_RAY_CASTER_CAMERA_DEPTH, raw)?;
+            let [h, w] = ctx
+                .sensors
+                .ray_caster_camera_shape(p.sensor.as_deref())
+                .ok_or_else(|| Error::UnknownSensor {
+                    kind: "ray_caster_camera sensor",
+                    name: p.sensor.unwrap_or_else(|| "ray_caster_camera".into()),
+                })?;
+            Ok((vec![h, w], crate::envs::vec_env::ObsModality::DepthImage))
+        }),
     );
 }
 
