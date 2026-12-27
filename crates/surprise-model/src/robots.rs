@@ -18,7 +18,7 @@ use crate::model::EngineModel;
 #[cfg(feature = "mujoco")]
 use crate::model::{GeomType, JointType};
 
-/// Canonical robot identifiers natively supported by `surprise-mimic`.
+/// Canonical robot identifiers natively supported by `surprise-lab`.
 pub const KNOWN_ROBOTS: &[&str] = &[
     "g1",
     "rp1",

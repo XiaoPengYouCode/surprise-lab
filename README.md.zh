@@ -1,6 +1,6 @@
-# surprise-mimic
+# surprise-lab
 
-在 Apple Silicon 上使用 Burn 和 CubeCL Metal 可微物理训练人形及轮足机器人控制策略。[项目首页](https://xiaopengyoucode.github.io/surprise-mimic/) · [English](README.md) · [NablaMimic 论文](https://arxiv.org/abs/2610.41654)
+在 Apple Silicon 上使用 Burn 和 CubeCL Metal 可微物理训练人形及轮足机器人控制策略。[项目首页](https://xiaopengyoucode.github.io/surprise-lab/) · [English](README.md) · [NablaMimic 论文](https://arxiv.org/abs/2610.41654)
 
 ## 工作区
 
@@ -25,7 +25,7 @@
 
 ## 引用
 
-`surprise-mimic` 是 Rust 移植版。引用原始动作跟踪方法、策略优化器或可微物理引擎时，请使用对应的上游条目。
+`surprise-lab` 是 Rust 移植版。引用原始动作跟踪方法、策略优化器或可微物理引擎时，请使用对应的上游条目。
 
 - NablaMimic 介绍动作跟踪方法。[论文](https://arxiv.org/abs/2610.41654) · [上游引用](https://github.com/sailab-ai/NablaMimic#-citation)
 - NablaPO 介绍策略优化器。[论文](https://arxiv.org/abs/2611.39503) · [上游引用](https://github.com/sailab-ai/NablaPO#-citation)

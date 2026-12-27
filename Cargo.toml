@@ -14,7 +14,7 @@ resolver = "3"
 edition = "2024"
 version = "0.1.0"
 license = "Apache-2.0"
-repository = "https://github.com/XiaoPengYouCode/surprise-mimic"
+repository = "https://github.com/XiaoPengYouCode/surprise-lab"
 
 [workspace.dependencies]
 burn = { version = "=0.22.1", default-features = false }

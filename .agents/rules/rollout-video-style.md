@@ -1,9 +1,9 @@
 ---
 trigger: model_decision
-description: Preferred rollout recording and studio video rendering style for surprise-mimic (full-clip --follow playback, 1.5-2.0s live-physics tail without static frame freezing, studio ghost+actual overlay).
+description: Preferred rollout recording and studio video rendering style for surprise-lab (full-clip --follow playback, 1.5-2.0s live-physics tail without static frame freezing, studio ghost+actual overlay).
 ---
 
-# Rollout Video Style (`surprise-mimic`)
+# Rollout Video Style (`surprise-lab`)
 
 When recording and rendering **any** policy rollout video in this repository — whether the rollout **succeeds or fails** — follow these conventions:
 

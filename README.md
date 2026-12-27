@@ -1,6 +1,6 @@
-# surprise-mimic
+# surprise-lab
 
-Train humanoid and wheel-legged robot control policies on Apple Silicon using Burn and CubeCL Metal differentiable physics. [Project site](https://xiaopengyoucode.github.io/surprise-mimic/) · [中文](README.md.zh) · [NablaMimic paper](https://arxiv.org/abs/2610.41654)
+Train humanoid and wheel-legged robot control policies on Apple Silicon using Burn and CubeCL Metal differentiable physics. [Project site](https://xiaopengyoucode.github.io/surprise-lab/) · [中文](README.md.zh) · [NablaMimic paper](https://arxiv.org/abs/2610.41654)
 
 ## Workspace
 
@@ -25,7 +25,7 @@ Run `cargo x tasks` to list registered tasks and `cargo test --locked --workspac
 
 ## Cite
 
-`surprise-mimic` is the Rust port. Cite the upstream work for the motion-tracking method, policy optimizer, and differentiable simulator.
+`surprise-lab` is the Rust port. Cite the upstream work for the motion-tracking method, policy optimizer, and differentiable simulator.
 
 - NablaMimic describes the motion-tracking method. [Paper](https://arxiv.org/abs/2610.41654) · [Upstream citation](https://github.com/sailab-ai/NablaMimic#-citation)
 - NablaPO describes the policy optimizer. [Paper](https://arxiv.org/abs/2611.39503) · [Upstream citation](https://github.com/sailab-ai/NablaPO#-citation)
