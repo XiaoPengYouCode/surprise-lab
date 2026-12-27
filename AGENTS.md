@@ -26,7 +26,6 @@
 - **Fused reward/obs parity**: Reward and observation math in `crates/surprise-tasks/src/tracking/mdp/` has fused Metal counterparts in `crates/surprise-tasks/src/tracking/fused_{obs,reward}.rs`. Whenever you change tracking reward/obs math, keep both paths aligned and verify with `cargo test -p surprise-tasks --lib fused_metal`.
 - **Pinned CubeCL patch**: `Cargo.toml` pins `cubecl*` via `[patch.crates-io]` for Metal BF16-to-FP32 accumulation. Do not unpin or bump `burn`/`cubecl` versions without explicit approval and full parity testing.
 - **Preprocessed 50 Hz `.npz` motion format**: `MotionLibrary::load_for_model` only loads preprocessed **50 Hz `wxyz` `.npz`** clips (recursively discovering subdirectories such as `lafan1/`, `omnixtreme/`, `stand_balance/`). Each `.npz` contains `qpos` (`[T, 7 + nj]` float32/float64, `[px, py, pz, qw, qx, qy, qz, j_0..j_{nj-1}]`, matching `runs/models/<id>.json` joint order) and optional `fps = 50` / `dt = 0.02`. Convert legacy 30 Hz `xyzw` CSVs offline via `python3 tools/convert_csv_to_npz.py <in_dir> <out_dir>`.
-- **Rollout videos**: Follow `.agents/rules/rollout-video-style.md` (full-clip `cargo x record --follow`, 1.5–2.0 s live-physics tail, studio render via `../surprise-mimic-render`).
 
 ## Boundaries
 - **Minimal diffs on experiment tweaks**: When modifying a task preset, reward weight, or hyperparameter, change only the config and directly affected existing assertions. Do not add new test cases unless requested.
