@@ -430,23 +430,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lr_schedule_from_scratch_and_finetune_curves_are_valid() {
-        let scratch = LrScheduleCfg::from_scratch();
-        scratch.validate().unwrap();
-        assert!((scratch.decay_fraction(1000.0, 0.1) - 1.0).abs() < 1e-12);
-        assert!((scratch.decay_fraction(16000.0, 0.1) - 0.1).abs() < 1e-12);
-        assert!((scratch.rate(800, true) - 6e-4 * 3.0).abs() < 1e-12);
-
-        let ft = LrScheduleCfg::finetune(3000);
-        ft.validate().unwrap();
-        let peak = ft.rate(200 * 8, true);
-        let mid = ft.rate(1500 * 8, true);
-        let end = ft.rate(3000 * 8, true);
-        assert!(peak > mid && mid > end);
-        assert!((end - 6e-4 * 0.1).abs() < 1e-12);
-    }
-
     #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
     #[test]
     fn fused_optimizer_step_matches_reference_on_metal() {

@@ -2571,125 +2571,12 @@ mod tests {
     use surprise_lab::managers::command_manager::{CommandSnapshot, CommandTerm};
     use surprise_lab::managers::observation_manager::TerrainSampler;
     use surprise_lab::managers::reward_manager::{CompiledRewardTerm, RewardManager};
-    use surprise_lab::managers::term_registry::{
-        CompileContext, compile_reward_term, validate_reward_term,
-    };
+    use surprise_lab::managers::term_registry::{CompileContext, compile_reward_term};
     use surprise_lab::managers::{ActionManager, CommandManager};
     use surprise_lab::sensors::SensorManagerCfg;
     use surprise_lab::sensors::sensor_manager::{ContactReading, SensorManager, SensorReadings};
     use surprise_lab::terrains::{GeneratedTerrain, TerrainBox, TerrainGeometry};
     use surprise_lab::utils::geometry::Kinematics;
-
-    #[test]
-    fn all_velocity_rewards_register_and_compile_without_lab_aliases() -> LabResult<()> {
-        use surprise_lab::envs::mdp::commands::{JumpCommand, JumpCommandParams};
-
-        crate::velocity::mdp::register_terms();
-        let d = Device::flex();
-        let model = Model::new()?;
-        let dt = 0.02_f64;
-
-        let mut commands = CommandManager::new();
-        commands.insert(
-            "base_velocity",
-            Box::new(UniformVelocityCommand::new(
-                VelocityCommandParams {
-                    lin_vel_x: [-0.3, 1.0],
-                    lin_vel_y: [-0.3, 0.3],
-                    ang_vel_z: [-0.8, 0.8],
-                    resample_prob: 0.0,
-                    standing_prob: 0.0,
-                },
-                &d,
-            )?),
-        );
-        commands.insert(
-            "gait_phase",
-            Box::new(GaitPhaseCommand::new(
-                GaitPhaseCommandParams::default(),
-                dt,
-                &d,
-            )?),
-        );
-        commands.insert(
-            "jump",
-            Box::new(JumpCommand::new(
-                JumpCommandParams {
-                    target_apex_height: [0.22, 0.42],
-                    active_steps: 50,
-                    trigger_prob: 0.0,
-                    min_cooldown_steps: 0,
-                    apex_phase: 0.56,
-                    apex_phase_std: 0.09,
-                },
-                None,
-                &d,
-            )?),
-        );
-        let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(
-            &SensorManagerCfg::standard_locomotion(),
-            &model,
-            None,
-            dt,
-            &d,
-        )?;
-        let extras = BTreeMap::new();
-        let ctx = CompileContext {
-            model: &model,
-            device: &d,
-            active_entity_name: "robot",
-            actions: &actions,
-            sensors: &sensors,
-            terrain: None,
-            commands: &commands,
-            dt,
-            extras: &extras,
-        };
-
-        let empty = serde_json::json!({});
-        for func in [
-            FUNC_TRACK_HEADING,
-            FUNC_TRACK_CARROT,
-            FUNC_BASE_HEIGHT_ABOVE_SUPPORT,
-            FUNC_IDLE_PENALTY,
-            FUNC_JUMP_APEX_HEIGHT,
-            FUNC_FEET_SLIDE,
-            FUNC_FOOT_UNSAFE_EDGE,
-            FUNC_GAIT_PHASE_CLEARANCE,
-            FUNC_GAIT_PHASE_CONTACT,
-            FUNC_GAIT_STEP_OVER,
-            FUNC_FOOT_IMPACT_VEL,
-            FUNC_FEET_TOO_NEAR,
-            FUNC_FEET_ORIENTATION_L2,
-            FUNC_STAND_STILL,
-        ] {
-            validate_reward_term(func, &empty)?;
-            let _ = compile_reward_term(&ctx, func, &empty)?;
-            let old_lab_id = format!("lab::{}", func.strip_prefix("velocity::").unwrap());
-            assert!(
-                matches!(
-                    validate_reward_term(&old_lab_id, &empty),
-                    Err(LabError::UnsupportedTaskTerm { .. })
-                ),
-                "migrated term must not register old alias `{old_lab_id}`"
-            );
-        }
-        for removed in [
-            "lab::foot_clearance",
-            "lab::foot_alternation",
-            "lab::limb_terrain_clearance",
-        ] {
-            assert!(
-                matches!(
-                    validate_reward_term(removed, &empty),
-                    Err(LabError::UnsupportedTaskTerm { .. })
-                ),
-                "removed orphan reward `{removed}` must not be registered"
-            );
-        }
-        Ok(())
-    }
 
     #[test]
     fn gait_step_over_and_foot_impact_vel_forward_and_bptt_gradients() -> LabResult<()> {

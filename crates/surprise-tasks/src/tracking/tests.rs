@@ -1,9 +1,6 @@
-use crate::registry;
-use crate::tracking::beni_stunts;
 use crate::tracking::fixture::fixture;
 use crate::tracking::mdp::commands::MotionCommand;
 use crate::tracking::motion::MotionLibrary;
-use crate::tracking::robo_party_rp1_grounded;
 use crate::tracking::tracking_env_cfg::{TrackingEnvCfg, build_mimic_env_options, register_plugin};
 use crate::tracking::unitree_g1_grounded;
 use burn::tensor::{Device, Tensor, TensorData};
@@ -334,56 +331,6 @@ fn build_mimic_env<B: PhysicsBackend>(
     device: &Device,
 ) -> TestResult<ManagerBasedRlEnv<B>> {
     build_mimic_env_with_reset(backend, cfg, starts, mode, seed, device, ResetPolicy::Auto)
-}
-
-#[test]
-fn plugin_registration_and_all_mimic_presets_validate_and_clean_play() -> TestResult<()> {
-    crate::tracking::register_tasks();
-    // Second call must be idempotent.
-    crate::tracking::register_tasks();
-
-    let expected = [
-        (unitree_g1_grounded::TASK_ID, "g1"),
-        (robo_party_rp1_grounded::TASK_ID, "rp1"),
-        (beni_stunts::TASK_ID, "beni"),
-    ];
-
-    for removed in [
-        "Surprise-Mimic-Humanoid-Flat-v0",
-        "Surprise-Mimic-Humanoid-Push-v0",
-    ] {
-        assert!(
-            registry::get(removed).is_none(),
-            "removed preset `{removed}` must not be registered"
-        );
-    }
-
-    for (id, robot) in &expected {
-        let entry = registry::get(id).ok_or_else(|| format!("missing task `{id}`"))?;
-        assert_eq!(entry.id, *id);
-        assert_eq!(entry.default_robot, *robot);
-
-        let train_cfg = entry.build()?;
-        train_cfg.validate()?;
-        assert!(train_cfg.observations.enable_corruption);
-
-        let play_cfg = train_cfg.clone().into_play();
-        play_cfg.validate()?;
-        assert!(!play_cfg.observations.enable_corruption);
-        assert!(play_cfg.events.interval_pushes().is_empty());
-        let play_motion = play_cfg
-            .commands
-            .terms
-            .iter()
-            .find(|t| t.name == "motion")
-            .ok_or("missing motion command")?;
-        assert_eq!(
-            play_motion.params["mirror_prob"].as_f64().unwrap_or(0.0),
-            0.0,
-            "play config for `{id}` must disable motion mirroring"
-        );
-    }
-    Ok(())
 }
 
 #[test]

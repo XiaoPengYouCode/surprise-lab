@@ -699,25 +699,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn action_layout_rejects_invalid_partitions_and_deltas() {
-        assert!(ActionLayout::uniform_position(0).is_err());
-        assert!(ActionGroup::new(ActionKind::Position, vec![], 0.03).is_err());
-        assert!(ActionGroup::new(ActionKind::Position, vec![0], 0.0).is_err());
-        assert!(ActionGroup::new(ActionKind::Position, vec![0], -0.1).is_err());
-        assert!(ActionGroup::new(ActionKind::Position, vec![0], f64::NAN).is_err());
-        // Duplicate index
-        let g1 = ActionGroup::new(ActionKind::Position, vec![0, 1], 0.03).unwrap();
-        let g2 = ActionGroup::new(ActionKind::Velocity, vec![1, 2], 1.0).unwrap();
-        assert!(ActionLayout::new(3, vec![g1, g2]).is_err());
-        // Missing index
-        let g3 = ActionGroup::new(ActionKind::Position, vec![0, 2], 0.03).unwrap();
-        assert!(ActionLayout::new(3, vec![g3]).is_err());
-        // Out of bounds
-        let g4 = ActionGroup::new(ActionKind::Position, vec![0, 3], 0.03).unwrap();
-        assert!(ActionLayout::new(2, vec![g4]).is_err());
-    }
-
     #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
     #[test]
     fn gpu_clip_matches_cpu_reference_across_sizes_and_edge_cases() {

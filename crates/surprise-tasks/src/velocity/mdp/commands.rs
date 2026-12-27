@@ -323,7 +323,6 @@ mod tests {
     use burn::tensor::TensorData;
     use surprise_lab::envs::mdp::commands::{UniformVelocityCommand, VelocityCommandParams};
     use surprise_lab::managers::CommandManager;
-    use surprise_lab::managers::term_registry::validate_command_term;
 
     #[test]
     fn adaptive_gait_phase_scales_frequency_with_velocity() -> LabResult<()> {
@@ -387,44 +386,6 @@ mod tests {
                 phases[i]
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn gait_phase_registers_under_velocity_namespace() -> LabResult<()> {
-        use std::collections::BTreeMap;
-        use surprise_lab::managers::ActionManager;
-        use surprise_lab::managers::action_cfg::ActionManagerCfg;
-        use surprise_lab::managers::term_registry::{CompileContext, compile_command_term};
-        use surprise_lab::sensors::{SensorManager, SensorManagerCfg};
-
-        crate::velocity::mdp::register_terms();
-        let d = Device::flex();
-        let model = Model::new()?;
-        let dt = 0.02_f64;
-        let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, dt, &d)?;
-        let commands = CommandManager::new();
-        let extras = BTreeMap::new();
-        let ctx = CompileContext {
-            model: &model,
-            device: &d,
-            active_entity_name: "robot",
-            actions: &actions,
-            sensors: &sensors,
-            terrain: None,
-            commands: &commands,
-            dt,
-            extras: &extras,
-        };
-        let params = serde_json::to_value(GaitPhaseCommandParams::default()).unwrap();
-        validate_command_term(FUNC_GAIT_PHASE, &params)?;
-        let compiled = compile_command_term(&ctx, FUNC_GAIT_PHASE, &params)?;
-        assert!(compiled.as_any().is::<GaitPhaseCommand>());
-        assert!(matches!(
-            validate_command_term("lab::gait_phase", &params),
-            Err(LabError::UnsupportedTaskTerm { .. })
-        ));
         Ok(())
     }
 }

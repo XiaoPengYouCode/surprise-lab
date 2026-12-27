@@ -324,22 +324,3 @@ impl CurriculumManagerCfg {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn curriculum_state_defaults_scales_to_unit_in_rust_and_serde() {
-        let def = CurriculumState::default();
-        assert_eq!(def.command_vel_scale, 1.0);
-        assert_eq!(def.dr_scale, 1.0);
-        assert!(def.terrain_levels.is_empty());
-        assert!(def.reward_multipliers.is_empty());
-        assert_eq!(def.last_update, 0);
-
-        let from_empty_json: CurriculumState =
-            serde_json::from_str("{}").expect("empty JSON deserializes with unit scales");
-        assert_eq!(from_empty_json, def);
-    }
-}

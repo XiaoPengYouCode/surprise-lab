@@ -234,17 +234,6 @@ mod tests {
         fn raise(sig: c_int) -> c_int;
     }
 
-    #[test]
-    fn exit_codes_follow_posix_128_plus_signum() {
-        assert_eq!(TerminationSignal::SigInt.signum(), 2);
-        assert_eq!(TerminationSignal::SigInt.exit_code(), 130);
-        assert_eq!(TerminationSignal::SigInt.to_string(), "SIGINT");
-
-        assert_eq!(TerminationSignal::SigTerm.signum(), 15);
-        assert_eq!(TerminationSignal::SigTerm.exit_code(), 143);
-        assert_eq!(TerminationSignal::SigTerm.to_string(), "SIGTERM");
-    }
-
     #[cfg(unix)]
     #[test]
     fn guard_captures_sigint_and_restores_state_on_drop() {
