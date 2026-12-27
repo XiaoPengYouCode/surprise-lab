@@ -8,17 +8,20 @@ use crate::velocity::cfg::{
     locomotion_runner_cfg,
 };
 use crate::velocity::driver::VelocityDriver;
+use crate::velocity::mdp as vel_mdp;
+use crate::velocity::mdp::commands::GaitPhaseCommandParams;
+use crate::velocity::mdp::rewards::{
+    BaseHeightAboveSupportParams, FootImpactVelParams, FootUnsafeEdgeParams,
+    GaitPhaseClearanceParams, GaitPhaseContactParams, GaitStepOverParams, IdlePenaltyParams,
+    TrackCarrotParams,
+};
 use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{
     JointMask, ObsGroupCfg, ObservationManagerCfg, SimCfg, WeightedTerm,
 };
 use surprise_lab::envs::mdp;
-use surprise_lab::envs::mdp::commands::{GaitPhaseCommandParams, VelocityCommandParams};
-use surprise_lab::envs::mdp::rewards::{
-    BaseHeightAboveSupportParams, FootImpactVelParams, FootUnsafeEdgeParams,
-    GaitPhaseClearanceParams, GaitPhaseContactParams, GaitStepOverParams, IdlePenaltyParams,
-    TrackCarrotParams, TrackVelParams, UndesiredContactsParams,
-};
+use surprise_lab::envs::mdp::commands::VelocityCommandParams;
+use surprise_lab::envs::mdp::rewards::{TrackVelParams, UndesiredContactsParams};
 use surprise_lab::managers::action_cfg::ActionManagerCfg;
 use surprise_lab::managers::curriculum_cfg::CurriculumManagerCfg;
 use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
@@ -38,7 +41,7 @@ pub const TASK_ID: &str = "Surprise-Stairs-Perceptive-v0";
 pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     let sim = SimCfg::default();
     let mut policy_terms = humanoid_policy_terms();
-    policy_terms.push(mdp::observations::gait_phase("gait_phase", None, None));
+    policy_terms.push(vel_mdp::observations::gait_phase("gait_phase", None, None));
     let depth_terms = vec![
         mdp::observations::ray_caster_camera_depth(
             "depth_front",
@@ -50,7 +53,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     ];
     let mut critic_terms = humanoid_critic_terms();
     critic_terms.extend([
-        mdp::observations::gait_phase("gait_phase", None, None),
+        vel_mdp::observations::gait_phase("gait_phase", None, None),
         mdp::observations::ray_caster_height_scan(
             "terrain_scan",
             0.75,
@@ -192,7 +195,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                 },
             )),
             extra: vec![
-                mdp::rewards::base_height_above_support(
+                vel_mdp::rewards::base_height_above_support(
                     "base_height",
                     1.5,
                     BaseHeightAboveSupportParams {
@@ -202,7 +205,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                         contact_temp: 0.01,
                     },
                 ),
-                mdp::rewards::idle_penalty(
+                vel_mdp::rewards::idle_penalty(
                     "idle_penalty",
                     -3.0,
                     IdlePenaltyParams {
@@ -215,8 +218,8 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                 mdp::rewards::torso_ang_vel_xy_l2("torso_ang_vel_xy", -0.12),
                 mdp::rewards::action_acc_l2("action_acc", -0.5),
                 mdp::rewards::joint_vel_l2("joint_vel", -0.02, JointMask::All),
-                mdp::rewards::feet_slide("feet_slide", -0.4, None),
-                mdp::rewards::gait_phase_contact(
+                vel_mdp::rewards::feet_slide("feet_slide", -0.4, None),
+                vel_mdp::rewards::gait_phase_contact(
                     "gait_phase_contact",
                     1.2,
                     GaitPhaseContactParams {
@@ -226,7 +229,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                         velocity_command_name: None,
                     },
                 ),
-                mdp::rewards::gait_phase_clearance(
+                vel_mdp::rewards::gait_phase_clearance(
                     "gait_phase_clearance",
                     -40.0,
                     GaitPhaseClearanceParams {
@@ -241,7 +244,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                         velocity_command_name: None,
                     },
                 ),
-                mdp::rewards::gait_step_over(
+                vel_mdp::rewards::gait_step_over(
                     "gait_step_over",
                     -15.0,
                     GaitStepOverParams {
@@ -249,21 +252,21 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                         ..GaitStepOverParams::default()
                     },
                 ),
-                mdp::rewards::foot_impact_vel(
+                vel_mdp::rewards::foot_impact_vel(
                     "foot_impact_vel",
                     -0.5,
                     FootImpactVelParams::default(),
                 ),
-                mdp::rewards::feet_too_near("feet_too_near", -2.0, 0.18),
-                mdp::rewards::feet_orientation_l2("feet_orientation", -0.3),
-                mdp::rewards::stand_still("stand_still", -1.5, None),
-                mdp::rewards::foot_unsafe_edge(
+                vel_mdp::rewards::feet_too_near("feet_too_near", -2.0, 0.18),
+                vel_mdp::rewards::feet_orientation_l2("feet_orientation", -0.3),
+                vel_mdp::rewards::stand_still("stand_still", -1.5, None),
+                vel_mdp::rewards::foot_unsafe_edge(
                     "foot_unsafe_edge",
                     -0.35,
                     FootUnsafeEdgeParams::default(),
                 ),
-                mdp::rewards::track_heading("track_heading", -1.5, None),
-                mdp::rewards::track_carrot("track_carrot", -1.5, TrackCarrotParams::default()),
+                vel_mdp::rewards::track_heading("track_heading", -1.5, None),
+                vel_mdp::rewards::track_carrot("track_carrot", -1.5, TrackCarrotParams::default()),
                 mdp::rewards::joint_deviation_l1(
                     "joint_deviation_hip",
                     -1.0,
@@ -327,11 +330,12 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::velocity::mdp::commands::GaitPhaseCommand;
     use burn::tensor::{Bool, Device, Tensor, TensorData};
     use std::collections::BTreeMap;
     use surprise_kernel::random::Key;
     use surprise_lab::assets::model::Model;
-    use surprise_lab::envs::mdp::commands::{GaitPhaseCommand, UniformVelocityCommand};
+    use surprise_lab::envs::mdp::commands::UniformVelocityCommand;
     use surprise_lab::envs::{EnvState, EnvView, Mode};
     use surprise_lab::managers::command_manager::{CommandSnapshot, CommandTerm};
     use surprise_lab::managers::observation_manager::TerrainSampler;

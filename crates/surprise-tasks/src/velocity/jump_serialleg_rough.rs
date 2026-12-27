@@ -8,13 +8,12 @@ use crate::velocity::cfg::{
     serialleg_policy_terms, serialleg_push_events,
 };
 use crate::velocity::jump_driver::JumpDriver;
+use crate::velocity::mdp::rewards::JumpApexHeightParams;
 use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::mdp::commands::{JumpCommandParams, VelocityCommandParams};
-use surprise_lab::envs::mdp::rewards::{
-    BaseHeightTargetParams, JumpApexHeightParams, TrackVelParams,
-};
+use surprise_lab::envs::mdp::rewards::{BaseHeightTargetParams, TrackVelParams};
 use surprise_lab::managers::action_cfg::ActionManagerCfg;
 use surprise_lab::managers::curriculum_cfg::CurriculumManagerCfg;
 use surprise_lab::managers::metrics_cfg::{MetricKind, MetricTermCfg, MetricsManagerCfg};
@@ -92,9 +91,8 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
             jump_apex_height: Some(WeightedTerm::new(
                 35.0,
                 JumpApexHeightParams {
-                    broad_std: Some(0.28),
-                    sharp_std: Some(0.09),
-                    std: None,
+                    broad_std: 0.28,
+                    sharp_std: 0.09,
                     command_name: None,
                 },
             )),

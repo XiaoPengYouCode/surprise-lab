@@ -33,7 +33,7 @@ pub fn register_builtin_terms() {
 
 /// Evaluates per-world root Z height above the local terrain surface `[N]`.
 #[must_use]
-pub(crate) fn relative_root_z(view: &EnvView<'_>) -> Tensor<1> {
+pub fn relative_root_z(view: &EnvView<'_>) -> Tensor<1> {
     let z = part(&view.next.qpos, 2, 1);
     match view.terrain {
         Some(terrain) => (z - terrain.root_ground_z(&view.next.qpos)).squeeze_dim::<1>(1),
@@ -42,7 +42,7 @@ pub(crate) fn relative_root_z(view: &EnvView<'_>) -> Tensor<1> {
 }
 
 /// Validates an optional sensor name string is non-empty when provided.
-pub(crate) fn validate_opt_sensor_name(
+pub fn validate_opt_sensor_name(
     field: &'static str,
     sensor: Option<&str>,
     owner_name: &str,
@@ -60,7 +60,7 @@ pub(crate) fn validate_opt_sensor_name(
 
 /// Validates that a contact sensor exists in `sensors` (checking `default_fallback` then default
 /// `"contact_feet"` when `sensor` is `None`).
-pub(crate) fn validate_contact_sensor(
+pub fn validate_contact_sensor(
     sensors: &SensorManager,
     sensor: Option<&str>,
     default_fallback: Option<&str>,
@@ -88,7 +88,7 @@ pub(crate) fn validate_contact_sensor(
 /// Resolves a contact sensor reading from `sensors` (checking `default_fallback` then default
 /// `"contact_feet"` when `sensor` is `None`).
 #[must_use]
-pub(crate) fn resolve_contact_reading<'a>(
+pub fn resolve_contact_reading<'a>(
     sensors: Option<&'a SensorReadings>,
     sensor: Option<&str>,
     default_fallback: Option<&str>,

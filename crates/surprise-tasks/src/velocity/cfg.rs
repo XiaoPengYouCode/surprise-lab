@@ -1,6 +1,9 @@
 //! Shared strongly-typed locomotion environment configuration schema
 //! ([`LocomotionVelocityEnvCfg`]).
 
+use crate::velocity::mdp as vel_mdp;
+use crate::velocity::mdp::commands::GaitPhaseCommandParams;
+use crate::velocity::mdp::rewards::JumpApexHeightParams;
 use serde::{Deserialize, Serialize};
 use surprise_lab::envs::manager_based_rl_env_cfg::{
     CommandManagerCfg, CommandTermCfg, EventManagerCfg, EventMode, EventTerm, EventTermCfg,
@@ -9,12 +12,10 @@ use surprise_lab::envs::manager_based_rl_env_cfg::{
     WeightedTerm,
 };
 use surprise_lab::envs::mdp;
-use surprise_lab::envs::mdp::commands::{
-    GaitPhaseCommandParams, JumpCommandParams, VelocityCommandParams,
-};
+use surprise_lab::envs::mdp::commands::{JumpCommandParams, VelocityCommandParams};
 use surprise_lab::envs::mdp::rewards::{
-    BaseHeightTargetParams, FeetAirTimeParams, JumpApexHeightParams, TorsoClearanceParams,
-    TrackVelParams, UndesiredContactsParams,
+    BaseHeightTargetParams, FeetAirTimeParams, TorsoClearanceParams, TrackVelParams,
+    UndesiredContactsParams,
 };
 use surprise_lab::envs::mdp::terminations::IllegalContactParams;
 use surprise_lab::managers::action_cfg::ActionManagerCfg;
@@ -44,6 +45,7 @@ impl LocomotionCommandsCfg {
     /// Converts typed locomotion command fields into a [`CommandManagerCfg`].
     #[must_use]
     pub fn into_command_manager_cfg(self) -> CommandManagerCfg {
+        vel_mdp::register_terms();
         let mut terms = Vec::new();
         if let Some(params) = self.base_velocity {
             terms.push(mdp::commands::velocity_2d("base_velocity", params));
@@ -52,7 +54,7 @@ impl LocomotionCommandsCfg {
             terms.push(mdp::commands::jump("jump", params));
         }
         if let Some(params) = self.gait_phase {
-            terms.push(mdp::commands::gait_phase("gait_phase", params));
+            terms.push(vel_mdp::commands::gait_phase("gait_phase", params));
         }
         terms.extend(self.extra);
         if terms.is_empty() {
@@ -99,6 +101,7 @@ impl LocomotionRewardsCfg {
     /// Converts typed locomotion reward fields into a deterministic [`RewardManagerCfg`].
     #[must_use]
     pub fn into_reward_manager_cfg(self) -> RewardManagerCfg {
+        vel_mdp::register_terms();
         let mut terms = Vec::new();
         if let Some(term) = self.track_lin_vel_xy {
             terms.push(mdp::rewards::track_lin_vel_xy(
@@ -174,27 +177,11 @@ impl LocomotionRewardsCfg {
             ));
         }
         if let Some(term) = self.jump_apex_height {
-            if term.params.std.is_some() {
-                terms.push(RewardTermCfg::new(
-                    "jump_apex_height",
-                    term.weight,
-                    mdp::rewards::FUNC_JUMP_APEX_HEIGHT,
-                    serde_json::json!({
-                        "broad_std": term.params.broad_std,
-                        "sharp_std": term.params.sharp_std,
-                        "std": term.params.std,
-                        "command_name": term.params.command_name,
-                    }),
-                ));
-            } else {
-                terms.push(mdp::rewards::jump_apex_height(
-                    "jump_apex_height",
-                    term.weight,
-                    term.params.broad_std.unwrap_or(0.28),
-                    term.params.sharp_std.unwrap_or(0.09),
-                    term.params.command_name,
-                ));
-            }
+            terms.push(vel_mdp::rewards::jump_apex_height(
+                "jump_apex_height",
+                term.weight,
+                term.params,
+            ));
         }
         if let Some(term) = self.feet_air_time {
             terms.push(mdp::rewards::feet_air_time(
@@ -314,6 +301,7 @@ impl LocomotionVelocityEnvCfg {
     /// Lowers this strongly-typed locomotion config into a declarative [`ManagerBasedRlEnvCfg`].
     #[must_use]
     pub fn into_env_cfg(self) -> ManagerBasedRlEnvCfg {
+        vel_mdp::register_terms();
         ManagerBasedRlEnvCfg {
             task_id: self.task_id,
             sim: self.sim,

@@ -1751,12 +1751,6 @@ impl ManagerBasedRlEnvCfg {
                     },
                     "rewards.feet_air_time.sensor",
                 )),
-                mdp::rewards::FUNC_FEET_SLIDE => Some((
-                    ExpectedSensorKind::Contact {
-                        require_air_time: false,
-                    },
-                    "rewards.feet_slide.sensor",
-                )),
                 mdp::rewards::FUNC_UNDESIRED_CONTACTS => Some((
                     ExpectedSensorKind::Contact {
                         require_air_time: false,
@@ -1868,13 +1862,16 @@ mod tests {
         ));
 
         let mut wrong_kind = minimal_env_cfg();
-        wrong_kind
-            .rewards
-            .upsert(mdp::rewards::feet_slide("slide", -0.1, Some("imu".into())));
+        wrong_kind.rewards.upsert(mdp::rewards::undesired_contacts(
+            "undesired",
+            -0.1,
+            1.0,
+            Some("imu".into()),
+        ));
         assert!(matches!(
             wrong_kind.validate(),
             Err(Error::InvalidConfig {
-                field: "rewards.feet_slide.sensor",
+                field: "rewards.undesired_contacts.sensor",
                 ..
             })
         ));

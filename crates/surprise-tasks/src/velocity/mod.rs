@@ -10,6 +10,7 @@ pub mod jump_driver;
 pub mod jump_serialleg;
 pub mod jump_serialleg_rough;
 pub mod locomotion_serialleg_rma;
+pub mod mdp;
 pub mod stairs_perceptive;
 pub mod standup_driver;
 pub mod standup_serialleg;
@@ -28,9 +29,11 @@ use std::sync::Once;
 
 static VELOCITY_INIT: Once = Once::new();
 
-/// Mounts all 10 locomotion tasks into [`crate::registry`]. Idempotent and thread-safe.
+/// Registers all `"velocity::*"` MDP terms and mounts all 10 locomotion tasks into
+/// [`crate::registry`]. Idempotent and thread-safe.
 pub fn register_tasks() {
     VELOCITY_INIT.call_once(|| {
+        mdp::register_terms();
         velocity_flat::register();
         velocity_rough::register();
         stairs_perceptive::register();
