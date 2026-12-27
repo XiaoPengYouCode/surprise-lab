@@ -1,9 +1,9 @@
 use crate::driver::{EvalContext, RecordContext, TaskDriver, TrainContext, TrainSession};
 use crate::velocity::driver::{
-    VelocityRecordHook, VelocityRecordSequence, expand_rough_columns, parse_velocity_clip,
-    record_velocity_sequences, run_velocity_eval_report,
+    VelocityDriver, VelocityRecordHook, VelocityRecordSequence, expand_rough_columns,
+    parse_velocity_clip, record_velocity_sequences, run_velocity_eval_report,
 };
-use crate::velocity::hooks::{LocomotionEvalHooks, eval_command_grid};
+use crate::velocity::hooks::eval_command_grid;
 use crate::{Error, Result};
 use burn::tensor::{Bool, Device, Tensor, TensorData};
 use serde_json::json;
@@ -263,21 +263,7 @@ impl TaskDriver for JumpDriver {
         ctx: TrainContext<'_>,
         shared: SharedRuntime,
     ) -> Result<TrainSession> {
-        let hooks = Box::new(LocomotionEvalHooks::new(ctx.custom.clone()));
-        let env = ManagerBasedRlEnv::with_options(
-            shared.forest,
-            shared.model,
-            shared.env_cfg,
-            ctx.dims.worlds,
-            Mode::Train,
-            ctx.seed,
-            &shared.device,
-            EnvBuildOptions {
-                custom: ctx.custom,
-                ..EnvBuildOptions::default()
-            },
-        )?;
-        Ok(TrainSession { env, hooks })
+        VelocityDriver.build_train_session(ctx, shared)
     }
 
     fn evaluate(&self, ctx: EvalContext<'_>, shared: SharedRuntime) -> Result<()> {

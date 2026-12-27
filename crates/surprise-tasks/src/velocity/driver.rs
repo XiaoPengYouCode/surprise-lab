@@ -1,5 +1,5 @@
 //! [`TaskDriver`] for 2D velocity-commanded locomotion tasks, plus reusable grid evaluation and
-//! single-env recording helpers extensible via [`VelocityRecordHook`].
+//! single-env recording helpers extensible via `VelocityRecordHook`.
 
 use crate::driver::{EvalContext, RecordContext, TaskDriver, TrainContext, TrainSession};
 use crate::velocity::hooks::{
@@ -273,11 +273,11 @@ pub(crate) fn parse_velocity_clip(
         commands.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 100));
         return Ok(Some(expand_rough_columns(&env_cfg.terrain, commands)));
     }
-    if let Some((_, cmd)) = grid.iter().find(|(n, _)| n.eq_ignore_ascii_case(raw)) {
+    if let Some((name, cmd)) = grid.iter().find(|(n, _)| n.eq_ignore_ascii_case(raw)) {
         let total_horizon = env_cfg.sim.resolved_eval_horizon();
         let commands = single_command_clip_schedule(*cmd, total_horizon);
         return Ok(Some(vec![VelocityRecordSequence {
-            name: raw.to_owned(),
+            name: (*name).to_owned(),
             commands,
             tile_override: None,
         }]));
@@ -295,7 +295,7 @@ pub(crate) fn record_velocity_sequences<H: VelocityRecordHook>(
     }
     let mut seen_names = BTreeSet::new();
     for (seq, _) in &sequences {
-        if !seen_names.insert(seq.name.as_str()) {
+        if !seen_names.insert(seq.name.to_ascii_lowercase()) {
             return Err(Error::Invalid(format!("duplicate clip {}", seq.name)));
         }
     }
