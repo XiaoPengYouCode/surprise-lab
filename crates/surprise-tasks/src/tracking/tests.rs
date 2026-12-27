@@ -16,7 +16,7 @@ use surprise_kernel::random::Key;
 use surprise_lab::assets::{ClearanceBox, Model, RobotSpec};
 use surprise_lab::envs::{
     DiffVecEnv, Domain, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, Physics, PhysicsBackend,
-    PhysicsDr, StepGrads, StepResult, VecEnv,
+    PhysicsDr, ResetPolicy, StepGrads, StepResult, VecEnv,
 };
 use surprise_lab::utils::geometry::part;
 
@@ -295,17 +295,19 @@ impl PhysicsBackend for IdentityPhysicsBackend {
     }
 }
 
-fn build_mimic_env<B: PhysicsBackend>(
+fn build_mimic_env_with_reset<B: PhysicsBackend>(
     backend: B,
     cfg: ManagerBasedRlEnvCfg,
     starts: &[u32],
     mode: Mode,
     seed: u64,
     device: &Device,
+    reset_policy: ResetPolicy,
 ) -> TestResult<ManagerBasedRlEnv<B>> {
     let model = Model::new()?;
     let library = Arc::new(fixture(device)?);
-    let options = build_mimic_env_options(library, &model, device, None)?;
+    let options =
+        build_mimic_env_options(library, &model, device, None)?.with_reset_policy(reset_policy);
     let mut env = ManagerBasedRlEnv::with_options(
         backend,
         model,
@@ -321,6 +323,17 @@ fn build_mimic_env<B: PhysicsBackend>(
         .set_starts(starts.to_vec())?;
     let _ = env.reset(None)?;
     Ok(env)
+}
+
+fn build_mimic_env<B: PhysicsBackend>(
+    backend: B,
+    cfg: ManagerBasedRlEnvCfg,
+    starts: &[u32],
+    mode: Mode,
+    seed: u64,
+    device: &Device,
+) -> TestResult<ManagerBasedRlEnv<B>> {
+    build_mimic_env_with_reset(backend, cfg, starts, mode, seed, device, ResetPolicy::Auto)
 }
 
 #[test]
@@ -411,7 +424,7 @@ fn motion_tracking_env_reset_step_metrics_and_multistep_bptt_match_fd() -> TestR
     assert_eq!(crit_dim, 417);
     assert_eq!(act_dim, 29);
 
-    let init_obs = env.current_obs();
+    let init_obs = env.current_obs()?;
     assert_eq!(init_obs["history"].dims(), [2, hist_dim]);
     assert_eq!(init_obs["goal"].dims(), [2, goal_dim]);
     assert_eq!(init_obs["critic"].dims(), [2, crit_dim]);
@@ -621,16 +634,16 @@ fn auto_reset_false_masks_dead_and_nan_worlds_in_mimic_env() -> TestResult<()> {
     let d = Device::flex();
     let mode = Arc::new(AtomicU8::new(CorruptWorld0Backend::NAN_WORLD0));
 
-    let mut env = build_mimic_env(
+    let mut env = build_mimic_env_with_reset(
         CorruptWorld0Backend::new(Arc::clone(&mode)),
         TrackingEnvCfg::flat().into_play(),
         &[2, 5],
         Mode::Eval,
         13,
         &d,
-    )?
-    .with_auto_reset(false);
-    let mut healthy_ref = build_mimic_env(
+        ResetPolicy::Manual,
+    )?;
+    let mut healthy_ref = build_mimic_env_with_reset(
         MockPhysicsBackend {
             dt: 0.02,
             vel_decay: 0.95,
@@ -640,8 +653,8 @@ fn auto_reset_false_masks_dead_and_nan_worlds_in_mimic_env() -> TestResult<()> {
         Mode::Eval,
         13,
         &d,
-    )?
-    .with_auto_reset(false);
+        ResetPolicy::Manual,
+    )?;
 
     let act_dim = env.action_spec().dim;
     let act2 = Tensor::zeros([2, act_dim], &d);
@@ -728,7 +741,8 @@ fn torso_clearance_and_push_robot_gating() -> TestResult<()> {
     no_clearance.rewards.torso_clearance = None;
     no_clearance.terminations.torso_clearance = None;
     let model_flat = Model::from_spec(&spec)?;
-    let opts_flat = build_mimic_env_options(Arc::clone(&lib), &model_flat, &device, None)?;
+    let opts_flat = build_mimic_env_options(Arc::clone(&lib), &model_flat, &device, None)?
+        .with_reset_policy(ResetPolicy::Manual);
     let mut env_flat = ManagerBasedRlEnv::with_options(
         IdentityPhysicsBackend,
         model_flat,
@@ -738,8 +752,7 @@ fn torso_clearance_and_push_robot_gating() -> TestResult<()> {
         1,
         &device,
         opts_flat,
-    )?
-    .with_auto_reset(false);
+    )?;
     let act1 = Tensor::zeros([1, env_flat.action_spec().dim], &device);
     let out_flat = env_flat.step(&act1)?;
     assert_eq!(floats(out_flat.terminated.float())?, vec![0.0]);
@@ -761,7 +774,8 @@ fn torso_clearance_and_push_robot_gating() -> TestResult<()> {
     ));
     with_clearance.terminations.torso_clearance = Some(0.002);
     let model_beni = Model::from_spec(&spec)?;
-    let opts_beni = build_mimic_env_options(Arc::clone(&lib), &model_beni, &device, None)?;
+    let opts_beni = build_mimic_env_options(Arc::clone(&lib), &model_beni, &device, None)?
+        .with_reset_policy(ResetPolicy::Manual);
     let mut env_beni = ManagerBasedRlEnv::with_options(
         IdentityPhysicsBackend,
         model_beni,
@@ -771,8 +785,7 @@ fn torso_clearance_and_push_robot_gating() -> TestResult<()> {
         1,
         &device,
         opts_beni,
-    )?
-    .with_auto_reset(false);
+    )?;
     let out_beni = env_beni.step(&act1)?;
     assert_eq!(floats(out_beni.terminated.float())?, vec![1.0]);
     let beni_metrics = env_beni.drain_metrics();
@@ -850,7 +863,7 @@ fn motion_command_gpu_splice_and_reset_pool_parity() -> TestResult<()> {
         .commands_mut()
         .get_mut::<MotionCommand>("motion")?
         .prepare_reset_frames(&[1, 4])?;
-    env_pooled.prepare_reset_pool(Key::seed(99))?;
+    env_pooled.prepare_rollout(Key::seed(99))?;
     env_direct
         .commands_mut()
         .get_mut::<MotionCommand>("motion")?
@@ -1017,10 +1030,10 @@ fn motion_goal_vjp_dot_matches_full_autodiff() -> TestResult<()> {
         let sg_fast = env_fast.obs_vjp(&tape_fast, &d_obs, sg_fast_init)?;
         let sg_ref = env_ref.obs_vjp(&tape_ref, &d_obs, sg_ref_init)?;
 
-        let fast_dq = floats(sg_fast.qpos)?;
-        let ref_dq = floats(sg_ref.qpos)?;
-        let fast_dv = floats(sg_fast.qvel)?;
-        let ref_dv = floats(sg_ref.qvel)?;
+        let fast_dq = floats(sg_fast.qpos().clone())?;
+        let ref_dq = floats(sg_ref.qpos().clone())?;
+        let fast_dv = floats(sg_fast.qvel().clone())?;
+        let ref_dv = floats(sg_ref.qvel().clone())?;
 
         let max_dq_signal = fast_dq.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
         assert!(

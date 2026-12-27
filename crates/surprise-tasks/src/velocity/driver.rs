@@ -102,10 +102,9 @@ pub(crate) fn run_velocity_eval_report(
         EnvBuildOptions {
             custom,
             ..EnvBuildOptions::default()
-        },
+        }
+        .for_eval(),
     )?;
-    env.set_auto_reset(false);
-    env.set_skip_critic_obs(true);
     let EvalLearner {
         learner,
         meta,
@@ -312,10 +311,9 @@ pub(crate) fn record_velocity_sequences<H: VelocityRecordHook>(
         EnvBuildOptions {
             custom: ctx.custom,
             ..EnvBuildOptions::default()
-        },
+        }
+        .for_eval(),
     )?;
-    env.set_auto_reset(false);
-    env.set_skip_critic_obs(true);
     let EvalLearner { learner, meta, .. } =
         load_eval_learner(&env, ctx.runner_cfg, ctx.checkpoint)?;
 

@@ -315,10 +315,9 @@ impl TaskDriver for JumpDriver {
             EnvBuildOptions {
                 custom: ctx.custom,
                 ..EnvBuildOptions::default()
-            },
-        )?
-        .with_auto_reset(false);
-        j_env.set_skip_critic_obs(true);
+            }
+            .for_eval(),
+        )?;
 
         let mut results = Vec::with_capacity(self.eval.scenarios.len());
         for scenario in &self.eval.scenarios {

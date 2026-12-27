@@ -19,7 +19,7 @@ pub use env_view::{
 };
 pub use manager_based_rl_env::{
     Domain, EnvBuildOptions, ManagerBasedCotangent, ManagerBasedRlEnv, ManagerBasedRlEnvTape,
-    Physics, PhysicsBackend, PhysicsDr, StepResult,
+    Physics, PhysicsBackend, PhysicsDr, ResetPolicy, RewardEval, StepResult,
 };
 pub use manager_based_rl_env_cfg::{
     CommandManagerCfg, CommandTermCfg, EventManagerCfg, EventMode, EventTerm, EventTermCfg,

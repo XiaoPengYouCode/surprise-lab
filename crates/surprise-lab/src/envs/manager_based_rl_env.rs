@@ -176,7 +176,30 @@ impl<B: PhysicsBackend> KinematicsQuery for B {
     }
 }
 
-/// Optional runtime extensions and user hooks passed to [`ManagerBasedRlEnv::with_options`].
+/// Episode termination reset behavior during [`VecEnv::step`] and [`DiffVecEnv::step_diff`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResetPolicy {
+    /// Automatically reset completed worlds at the end of each step (training default).
+    #[default]
+    Auto,
+    /// Leave completed worlds un-reset until explicitly reset and mask dead worlds out of
+    /// drained metrics (evaluation and trajectory recording).
+    Manual,
+}
+
+/// Whether reward terms are evaluated during forward steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RewardEval {
+    /// Evaluate all configured reward terms (required for differentiable [`DiffVecEnv::step_diff`]).
+    #[default]
+    Enabled,
+    /// Skip reward evaluation and return zeros (lean survival/termination probes; rejected by
+    /// [`DiffVecEnv::step_diff`] to prevent forward/VJP gradient mismatch).
+    Skipped,
+}
+
+/// Optional runtime extensions, execution policy, and user hooks passed to
+/// [`ManagerBasedRlEnv::with_options`].
 #[derive(Default)]
 pub struct EnvBuildOptions {
     /// Open extension bag forwarded to [`CompileContext::extras`] so downstream task plugins
@@ -186,6 +209,45 @@ pub struct EnvBuildOptions {
     pub custom: CustomTerms,
     /// Optional frozen/residual base controller supplying dynamic per-step PD setpoints.
     pub base_controller: Option<Box<dyn BaseController>>,
+    /// Whether completed worlds auto-reset on step or remain frozen until explicit reset.
+    pub reset_policy: ResetPolicy,
+    /// Optional observation group name omitted during resets and steps (e.g., `"critic"` during
+    /// evaluation or rollout recording).
+    pub skip_obs_group: Option<String>,
+    /// Whether reward terms are evaluated during forward steps.
+    pub reward_eval: RewardEval,
+}
+
+impl EnvBuildOptions {
+    /// Configures standard evaluation / trajectory-recording defaults: manual resets and skipping
+    /// the `"critic"` observation group.
+    #[must_use]
+    pub fn for_eval(mut self) -> Self {
+        self.reset_policy = ResetPolicy::Manual;
+        self.skip_obs_group = Some("critic".to_owned());
+        self
+    }
+
+    /// Sets [`Self::reset_policy`].
+    #[must_use]
+    pub fn with_reset_policy(mut self, policy: ResetPolicy) -> Self {
+        self.reset_policy = policy;
+        self
+    }
+
+    /// Sets [`Self::skip_obs_group`].
+    #[must_use]
+    pub fn with_skip_obs_group(mut self, group: impl Into<String>) -> Self {
+        self.skip_obs_group = Some(group.into());
+        self
+    }
+
+    /// Sets [`Self::reward_eval`].
+    #[must_use]
+    pub fn with_reward_eval(mut self, reward_eval: RewardEval) -> Self {
+        self.reward_eval = reward_eval;
+        self
+    }
 }
 
 fn sanitize(t: Tensor<1>) -> Tensor<1> {
@@ -453,6 +515,85 @@ fn splice_env_state(
     next
 }
 
+/// Pre-step sensor snapshot and RNG key recorded right after physics so `obs_vjp` can
+/// differentiate kinematic IMU readings back through the previous step's velocity.
+#[derive(Clone)]
+struct PrevSensorStep {
+    state: SensorState,
+    key: Key,
+}
+
+/// Mask and observation RNG key of the most recent reset applied to the current state.
+#[derive(Clone)]
+struct LastReset {
+    mask: Tensor<1, Bool>,
+    obs_key: Key,
+}
+
+/// Coupled step-to-step provenance carried between forward steps and BPTT `obs_vjp`.
+#[derive(Clone)]
+struct StepProvenance {
+    prev_sensor: Option<PrevSensorStep>,
+    last_fk: Option<surprise_engine::Kinematics>,
+    last_obs_key: Key,
+    last_reset: Option<LastReset>,
+}
+
+impl StepProvenance {
+    fn new(seed: u64) -> Self {
+        Self {
+            prev_sensor: None,
+            last_fk: None,
+            last_obs_key: Key::seed(seed),
+            last_reset: None,
+        }
+    }
+
+    fn set_reset(&mut self, mask: Tensor<1, Bool>, obs_key: Key) {
+        self.last_reset = Some(LastReset { mask, obs_key });
+    }
+
+    fn merge_reset(&mut self, mask: &Tensor<1, Bool>, obs_key: Key) {
+        let merged = match self.last_reset.take() {
+            Some(prev) => prev.mask.bool_or(mask.clone()),
+            None => mask.clone(),
+        };
+        self.last_reset = Some(LastReset {
+            mask: merged,
+            obs_key,
+        });
+    }
+
+    fn clear_reset(&mut self) {
+        self.last_reset = None;
+    }
+
+    fn reset_mask(&self) -> Option<&Tensor<1, Bool>> {
+        self.last_reset.as_ref().map(|r| &r.mask)
+    }
+
+    fn has_distinct_reset_obs_key(&self) -> bool {
+        self.last_reset
+            .as_ref()
+            .is_some_and(|r| r.obs_key != self.last_obs_key)
+    }
+}
+
+/// Per-world horizontal progress tracked only when terrain-level curriculum is active.
+struct TerrainProgress {
+    spawn_xy: Vec<[f32; 2]>,
+    cmd_dist: Vec<f32>,
+}
+
+impl TerrainProgress {
+    fn new(num_envs: usize) -> Self {
+        Self {
+            spawn_xy: vec![[0.0, 0.0]; num_envs],
+            cmd_dist: vec![0.0; num_envs],
+        }
+    }
+}
+
 /// Pre-sampled reset bundle cached for one training rollout window to avoid repeated GPU resets
 /// whenever a subset of worlds finishes within the horizon.
 struct ResetPool {
@@ -471,21 +612,33 @@ struct ResetPool {
 /// Differentiable state cotangent carried backward across time steps in [`ManagerBasedRlEnv`].
 #[derive(Clone)]
 pub struct ManagerBasedCotangent {
-    pub qpos: Tensor<2>,
-    pub qvel: Tensor<2>,
-    pub previous: Tensor<2>,
-    pub prev_previous: Tensor<2>,
-    pub action_delay_grad: Vec<Tensor<2>>,
-    pub action_filter_grad: Tensor<2>,
+    qpos: Tensor<2>,
+    qvel: Tensor<2>,
+    previous: Tensor<2>,
+    prev_previous: Tensor<2>,
+    action_delay_grad: Vec<Tensor<2>>,
+    action_filter_grad: Tensor<2>,
     /// Contiguous pending observation history frame gradients `[N, (L - 1) * D]`
     /// (oldest-to-newest) keyed by observation group name (for any group with `history_len > 1`).
-    pub history_grads: BTreeMap<String, Tensor<2>>,
+    history_grads: BTreeMap<String, Tensor<2>>,
     /// Per-IMU world-frame previous linear velocity gradients `[N, 3]` carried from step `t + 1`'s
     /// `obs_vjp` (`ImuLinAcc`) back into step `t`'s `prev_state` kinematics.
-    pub imu_prev_vel_grad: BTreeMap<String, Tensor<2>>,
+    imu_prev_vel_grad: BTreeMap<String, Tensor<2>>,
 }
 
 impl ManagerBasedCotangent {
+    /// Generalized position cotangent `[num_envs, nq]`.
+    #[must_use]
+    pub fn qpos(&self) -> &Tensor<2> {
+        &self.qpos
+    }
+
+    /// Generalized velocity cotangent `[num_envs, nv]`.
+    #[must_use]
+    pub fn qvel(&self) -> &Tensor<2> {
+        &self.qvel
+    }
+
     fn leaves(s: &EnvState) -> EnvState {
         EnvState {
             qpos: leaf(&s.qpos),
@@ -511,29 +664,24 @@ impl ManagerBasedCotangent {
 /// Tape recorded by [`ManagerBasedRlEnv::step_diff`] for [`DiffVecEnv::step_vjp`] and
 /// [`DiffVecEnv::obs_vjp`].
 pub struct ManagerBasedRlEnvTape<T> {
-    pub prev_state: EnvState,
-    pub prev_action_state: ActionState,
-    pub prev_sensor_state: SensorState,
-    pub prev_prev_sensor_state: Option<SensorState>,
-    pub prev_sensor_key: Option<Key>,
-    pub prev_sensor_readings: SensorReadings,
-    pub next_sensor_readings: SensorReadings,
-    pub prev_command_snap: BTreeMap<String, CommandSnapshot>,
-    pub post_command_snap: BTreeMap<String, CommandSnapshot>,
-    pub base_ctrl: Option<Tensor<2>>,
-    pub raw_action: Tensor<2>,
-    pub ctrl: Tensor<2>,
-    pub reached: Physics,
-    pub physics_tape: T,
-    pub dr: Option<PhysicsDr>,
-    pub done: Tensor<1, Bool>,
-    pub prev_obs_key: Key,
-    pub prev_reset_obs_key: Option<Key>,
-    pub prev_was_reset: Option<Tensor<1, Bool>>,
-    pub prev_fk: Option<surprise_engine::Kinematics>,
-    pub reached_fk: Option<surprise_engine::Kinematics>,
-    pub detached_cache: DetachedStepCache,
-    pub step_key: Key,
+    prev_state: EnvState,
+    prev_action_state: ActionState,
+    prev_sensor_state: SensorState,
+    prev_sensor_readings: SensorReadings,
+    next_sensor_readings: SensorReadings,
+    prev_command_snap: BTreeMap<String, CommandSnapshot>,
+    post_command_snap: BTreeMap<String, CommandSnapshot>,
+    base_ctrl: Option<Tensor<2>>,
+    raw_action: Tensor<2>,
+    ctrl: Tensor<2>,
+    reached: Physics,
+    physics_tape: T,
+    dr: Option<PhysicsDr>,
+    done: Tensor<1, Bool>,
+    prev_provenance: StepProvenance,
+    reached_fk: Option<surprise_engine::Kinematics>,
+    detached_cache: DetachedStepCache,
+    step_key: Key,
 }
 
 struct FinishStepResult {
@@ -552,7 +700,7 @@ struct FinishStepResult {
 /// `rewards`, `terminations`, `curriculum`, `metrics`) alongside batched simulation, action,
 /// sensor, observation-history, and domain-randomization state.
 pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
-    pub backend: B,
+    backend: B,
     model: Model,
     env_cfg: ManagerBasedRlEnvCfg,
     device: Device,
@@ -560,9 +708,10 @@ pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     num_envs: usize,
     seed: u64,
     step_count: u64,
-    auto_reset: bool,
-    skip_critic_obs: bool,
-    skip_rewards: bool,
+    reset_epoch: u64,
+    reset_policy: ResetPolicy,
+    skip_obs_group: Option<String>,
+    reward_eval: RewardEval,
     nominal_z: f64,
     nominal_qpos: Tensor<2>,
     soft_lo: Tensor<2>,
@@ -588,22 +737,15 @@ pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     curriculum: CurriculumManager,
     metrics: MetricsManager,
     deferred_metrics: DeferredMetrics,
-    // State & tape buffers:
+    // Runtime state & caches:
     state: EnvState,
     action_state: ActionState,
     sensor_state: SensorState,
-    prev_sensor_state: Option<SensorState>,
     dr: Option<PhysicsDrBatch>,
     active_mask: Option<Tensor<1, Bool>>,
-    episode_spawn_xy: Vec<[f32; 2]>,
-    episode_cmd_dist: Vec<f32>,
+    terrain_progress: Option<TerrainProgress>,
     reset_pool: Option<ResetPool>,
-    last_fk: Option<surprise_engine::Kinematics>,
-    last_obs_key: Key,
-    last_reset_obs_key: Option<Key>,
-    last_sensor_key: Option<Key>,
-    last_was_reset: Option<Tensor<1, Bool>>,
-    reset_epoch: u64,
+    provenance: StepProvenance,
 }
 
 impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
@@ -811,7 +953,9 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             })?;
         }
 
-        let needs_kinematics = obs.needs_kinematics() || any_reward_needs_kin || any_term_needs_kin;
+        let needs_kinematics = obs.needs_kinematics()
+            || (options.reward_eval == RewardEval::Enabled && any_reward_needs_kin)
+            || any_term_needs_kin;
 
         let kin = Kinematics::new(&model, device)?;
         let clearance_targets = compile_clearance_targets(&model, device);
@@ -848,6 +992,11 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             Key::seed(seed),
         )?;
 
+        let terrain_progress = env_cfg
+            .curriculum
+            .has_terrain_levels()
+            .then(|| TerrainProgress::new(num_envs));
+
         let mut env = Self {
             backend,
             model,
@@ -857,9 +1006,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             num_envs,
             seed,
             step_count: 0,
-            auto_reset: true,
-            skip_critic_obs: false,
-            skip_rewards: false,
+            reset_epoch: 0,
+            reset_policy: options.reset_policy,
+            skip_obs_group: options.skip_obs_group,
+            reward_eval: options.reward_eval,
             nominal_z,
             nominal_qpos,
             soft_lo,
@@ -887,18 +1037,11 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             state: placeholder_state,
             action_state: placeholder_action,
             sensor_state: placeholder_sensor,
-            prev_sensor_state: None,
             dr: None,
             active_mask: None,
-            episode_spawn_xy: vec![[0.0, 0.0]; num_envs],
-            episode_cmd_dist: vec![0.0; num_envs],
+            terrain_progress,
             reset_pool: None,
-            last_fk: None,
-            last_obs_key: Key::seed(seed),
-            last_reset_obs_key: None,
-            last_sensor_key: None,
-            last_was_reset: None,
-            reset_epoch: 0,
+            provenance: StepProvenance::new(seed),
         };
 
         let init_key = Key::seed(seed);
@@ -913,10 +1056,6 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     #[must_use]
     pub fn backend(&self) -> &B {
         &self.backend
-    }
-
-    pub fn backend_mut(&mut self) -> &mut B {
-        &mut self.backend
     }
 
     #[must_use]
@@ -944,17 +1083,15 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         &self.state
     }
 
-    pub fn state_mut(&mut self) -> &mut EnvState {
-        self.last_fk = None;
-        &mut self.state
-    }
-
     #[must_use]
     pub fn commands(&self) -> &CommandManager {
         &self.commands
     }
 
+    /// Returns mutable access to [`CommandManager`] for task-specific command scheduling
+    /// (e.g., motion clip start selection or jump triggers), invalidating any cached reset pool.
     pub fn commands_mut(&mut self) -> &mut CommandManager {
+        self.reset_pool = None;
         &mut self.commands
     }
 
@@ -983,26 +1120,14 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         &self.rewards
     }
 
-    pub fn rewards_mut(&mut self) -> &mut RewardManager {
-        &mut self.rewards
-    }
-
     #[must_use]
     pub fn terminations(&self) -> &TerminationManager {
         &self.terminations
     }
 
-    pub fn terminations_mut(&mut self) -> &mut TerminationManager {
-        &mut self.terminations
-    }
-
     #[must_use]
     pub fn curriculum(&self) -> &CurriculumManager {
         &self.curriculum
-    }
-
-    pub fn curriculum_mut(&mut self) -> &mut CurriculumManager {
-        &mut self.curriculum
     }
 
     #[must_use]
@@ -1050,21 +1175,9 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         self.actions.action_scales()
     }
 
-    /// Returns the per-action scale tensor used by learners for regression weighting.
-    #[must_use]
-    pub fn action_scale(&self) -> Tensor<1> {
-        self.actions.action_scale_tensor()
-    }
-
     #[must_use]
     pub fn action_velocity_flags(&self) -> &[bool] {
         self.actions.action_velocity_flags()
-    }
-
-    /// Returns the current stacked observation batch without mutating environment state.
-    #[must_use]
-    pub fn current_obs(&self) -> ObsBatch {
-        self.obs_batch_from_buffers()
     }
 
     /// Returns the current batched generalized coordinates `[num_envs, nq]`.
@@ -1073,66 +1186,14 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         &self.state.qpos
     }
 
-    /// Configures whether completed worlds automatically reset inside `step` / `step_diff`.
-    /// Disable for deterministic evaluation or `--follow` trajectory recording.
-    pub fn set_auto_reset(&mut self, enabled: bool) {
-        self.auto_reset = enabled;
-        self.active_mask = if enabled {
-            None
-        } else {
-            Some(Self::all_active_mask(self.num_envs, &self.device))
-        };
-    }
-
-    /// Builder-style configuration for [`Self::set_auto_reset`].
-    #[must_use]
-    pub fn with_auto_reset(mut self, enabled: bool) -> Self {
-        self.set_auto_reset(enabled);
-        self
-    }
-
-    /// Configures whether the `"critic"` observation group is skipped during forward steps and
-    /// resets (useful during evaluation or rollout recording where only actor observations are
-    /// consumed).
-    pub fn set_skip_critic_obs(&mut self, skip: bool) {
-        if self.skip_critic_obs != skip {
-            self.skip_critic_obs = skip;
-            self.reset_pool = None;
-            if skip {
-                self.histories.remove("critic");
-            }
-        }
-    }
-
-    /// Builder-style configuration for [`Self::set_skip_critic_obs`].
-    #[must_use]
-    pub fn with_skip_critic_obs(mut self, skip: bool) -> Self {
-        self.set_skip_critic_obs(skip);
-        self
-    }
-
     pub fn set_terrain_level_all(&mut self, level: usize) {
         self.curriculum.set_terrain_level_all(level);
         self.reset_pool = None;
     }
 
-    /// Configures whether reward evaluation is skipped during forward steps (returning zero
-    /// rewards while still evaluating observations and terminations). Useful for lean failure
-    /// probes that only inspect survival and termination frames.
-    pub fn set_skip_rewards(&mut self, skip: bool) {
-        self.skip_rewards = skip;
-    }
-
-    /// Builder-style configuration for [`Self::set_skip_rewards`].
-    #[must_use]
-    pub fn with_skip_rewards(mut self, skip: bool) -> Self {
-        self.set_skip_rewards(skip);
-        self
-    }
-
     /// Randomizes initial episode ages in `0..max_episode_steps` (matching `rsl_rl`
     /// `OnPolicyRunner`) so parallel worlds do not time out in lockstep during training.
-    pub fn randomize_episode_lengths(&mut self, key: Key) -> Result<()> {
+    fn randomize_episode_lengths(&mut self, key: Key) -> Result<()> {
         let max_steps = self.max_episode_steps.max(1);
         let vals: Vec<i32> = key
             .randints(u32::try_from(self.num_envs)?, max_steps)
@@ -1144,7 +1205,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
     /// Overwrites the active velocity commands `[num_envs, 3]` on the first registered
     /// [`UniformVelocityCommand`]. Call [`Self::refresh_current_obs`] if you want
-    /// [`Self::current_obs`] to reflect the new command immediately before the next step.
+    /// [`VecEnv::current_obs`] to reflect the new command immediately before the next step.
     pub fn set_velocity_commands(&mut self, cmd: Tensor<2>) -> Result<()> {
         let [rows, cols] = cmd.dims();
         if rows != self.num_envs || cols != 3 {
@@ -1205,7 +1266,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         );
         let frames = self
             .obs
-            .compute_filtered(&view, key, self.obs_skip_group())?;
+            .compute_filtered(&view, key, self.skip_obs_group.as_deref())?;
         for (name, frame) in frames {
             if let Some(hist) = self.histories.get_mut(&name) {
                 *hist = hist.replace_latest(frame);
@@ -1214,15 +1275,15 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 self.histories.insert(name, ObsHistory::reset(frame, len)?);
             }
         }
-        self.last_fk = fk_full;
-        self.last_obs_key = key;
+        self.provenance.last_fk = fk_full;
+        self.provenance.last_obs_key = key;
         Ok(self.obs_batch_from_buffers())
     }
 
     /// Pre-samples one reset batch on the current curriculum tiles to reuse across `done` splices
     /// within the upcoming rollout window, eliminating redundant GPU resets whenever a world's
     /// curriculum tile has not changed mid-window.
-    pub fn prepare_reset_pool(&mut self, key: Key) -> Result<()> {
+    fn prepare_reset_pool(&mut self, key: Key) -> Result<()> {
         let spawn_tiles: Vec<usize> = (0..self.num_envs)
             .map(|w| self.curriculum.spawn_tile_index(w))
             .collect();
@@ -1283,9 +1344,9 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             pool_fk_leaves.as_ref(),
             false,
         );
-        let raw_frames = self
-            .obs
-            .compute_filtered(&view, reset_obs_key, self.obs_skip_group())?;
+        let raw_frames =
+            self.obs
+                .compute_filtered(&view, reset_obs_key, self.skip_obs_group.as_deref())?;
         let obs_frames = self.init_histories_from_frames(raw_frames)?;
         let dr = self
             .events
@@ -1298,7 +1359,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             )?
             .map(|d| PhysicsDrBatch { params: d.params });
         let command_snap = pool_commands.snapshot();
-        let spawn_xy = if self.env_cfg.curriculum.has_terrain_levels() {
+        let spawn_xy = if self.terrain_progress.is_some() {
             read_xy(&state.qpos)?
         } else {
             Vec::new()
@@ -1353,7 +1414,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
     fn can_use_gpu_reset_pool(&self) -> bool {
         self.reset_pool.is_some()
-            && !self.env_cfg.curriculum.has_terrain_levels()
+            && self.terrain_progress.is_none()
             && !self.has_custom_reset_events()
             && self
                 .base_controller
@@ -1367,7 +1428,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         mask: &Tensor<1, Bool>,
         done_vec: Option<&[bool]>,
         all_done: bool,
-    ) -> Result<()> {
+    ) -> Result<Key> {
         let Some(pool) = &self.reset_pool else {
             return Err(Error::Invalid(
                 "splice_from_reset_pool called without reset_pool".into(),
@@ -1417,17 +1478,17 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             };
         }
         self.histories = Self::splice_histories(&self.histories, mask, &pool.obs_frames);
-        self.last_reset_obs_key = Some(pool.reset_obs_key);
-        self.last_fk = match (self.last_fk.take(), &pool.fk) {
+        let reset_obs_key = pool.reset_obs_key;
+        self.provenance.last_fk = match (self.provenance.last_fk.take(), &pool.fk) {
             (Some(cur_fk), Some(pool_fk)) => Some(splice_kinematics(mask, pool_fk, cur_fk)),
             _ => None,
         };
-        Ok(())
+        Ok(reset_obs_key)
     }
 
-    fn apply_masked_reset_pool_gpu(&mut self, mask: &Tensor<1, Bool>) -> Result<ObsBatch> {
-        self.splice_from_reset_pool(mask, None, false)?;
-        Ok(self.obs_batch_from_buffers())
+    fn apply_masked_reset_pool_gpu(&mut self, mask: &Tensor<1, Bool>) -> Result<(ObsBatch, Key)> {
+        let reset_obs_key = self.splice_from_reset_pool(mask, None, false)?;
+        Ok((self.obs_batch_from_buffers(), reset_obs_key))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1489,10 +1550,6 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             &self.kin,
         )
         .with_post_step(is_post_step)
-    }
-
-    fn obs_skip_group(&self) -> Option<&'static str> {
-        self.skip_critic_obs.then_some("critic")
     }
 
     fn init_histories_from_frames(&self, frames: ObsBatch) -> Result<BTreeMap<String, ObsHistory>> {
@@ -1831,10 +1888,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let sensor_state =
             self.sensors
                 .reset(&fresh.qpos, &fresh.qvel, self.mode, reset_key.child(2))?;
-        let episode_spawn_xy = if self.env_cfg.curriculum.has_terrain_levels() {
-            read_xy(&fresh.qpos)?
+        let spawn_xy = if self.terrain_progress.is_some() {
+            Some(read_xy(&fresh.qpos)?)
         } else {
-            vec![[0.0, 0.0]; self.num_envs]
+            None
         };
 
         let obs_key = reset_key.child(4);
@@ -1853,30 +1910,34 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             reset_fk_leaves.as_ref(),
             false,
         );
-        let raw_frames = self
-            .obs
-            .compute_filtered(&view, obs_key, self.obs_skip_group())?;
+        let raw_frames =
+            self.obs
+                .compute_filtered(&view, obs_key, self.skip_obs_group.as_deref())?;
         let histories = self.init_histories_from_frames(raw_frames)?;
 
         self.state = fresh;
-        self.last_fk = reset_fk;
         self.action_state = action_state;
         self.sensor_state = sensor_state;
-        self.prev_sensor_state = None;
-        self.last_sensor_key = None;
         self.dr = dr;
-        self.episode_spawn_xy = episode_spawn_xy;
-        self.episode_cmd_dist.fill(0.0);
+        if let (Some(progress), Some(xy)) = (&mut self.terrain_progress, spawn_xy) {
+            progress.spawn_xy = xy;
+            progress.cmd_dist.fill(0.0);
+        }
         self.histories = histories;
-        self.last_obs_key = obs_key;
-        self.last_reset_obs_key = Some(obs_key);
-        self.last_was_reset = Some(Self::all_active_mask(self.num_envs, &self.device));
+        self.provenance = StepProvenance {
+            prev_sensor: None,
+            last_fk: reset_fk,
+            last_obs_key: obs_key,
+            last_reset: Some(LastReset {
+                mask: Self::all_active_mask(self.num_envs, &self.device),
+                obs_key,
+            }),
+        };
         self.metrics.clear();
         self.deferred_metrics.clear();
-        self.active_mask = if self.auto_reset {
-            None
-        } else {
-            Some(Self::all_active_mask(self.num_envs, &self.device))
+        self.active_mask = match self.reset_policy {
+            ResetPolicy::Auto => None,
+            ResetPolicy::Manual => Some(Self::all_active_mask(self.num_envs, &self.device)),
         };
         Ok(self.obs_batch_from_buffers())
     }
@@ -1887,12 +1948,12 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         done_vec: &[bool],
         fell_flags: Option<&[bool]>,
         reset_key: Key,
-    ) -> Result<ObsBatch> {
+    ) -> Result<(ObsBatch, Option<Key>)> {
         if !done_vec.iter().any(|&d| d) {
-            return Ok(self.obs_batch_from_buffers());
+            return Ok((self.obs_batch_from_buffers(), None));
         }
 
-        let completed_terrain = if self.env_cfg.curriculum.has_terrain_levels() {
+        let completed_terrain = if let Some(progress) = &self.terrain_progress {
             let cur_xy = read_xy(&self.state.qpos)?;
             let fell_owned;
             let fell_slice = match fell_flags {
@@ -1921,13 +1982,13 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             let mut completed = Vec::new();
             for (w, &is_done) in done_vec.iter().enumerate() {
                 if is_done {
-                    let dx = cur_xy[w][0] - self.episode_spawn_xy[w][0];
-                    let dy = cur_xy[w][1] - self.episode_spawn_xy[w][1];
+                    let dx = cur_xy[w][0] - progress.spawn_xy[w][0];
+                    let dy = cur_xy[w][1] - progress.spawn_xy[w][1];
                     completed.push((
                         w,
                         EpisodeTerrainStats {
                             distance_traveled: (dx * dx + dy * dy).sqrt(),
-                            commanded_distance: self.episode_cmd_dist[w],
+                            commanded_distance: progress.cmd_dist[w],
                             fell: fell_slice.get(w).copied().unwrap_or(false),
                         },
                     ));
@@ -1951,16 +2012,16 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let startup = *self.events.startup_params();
         let preserve_custom = self.has_custom_startup_events();
 
-        if use_reset_pool {
-            self.splice_from_reset_pool(mask, Some(done_vec), all_done)?;
-            if self.env_cfg.curriculum.has_terrain_levels() {
+        let reset_obs_key = if use_reset_pool {
+            let pool_obs_key = self.splice_from_reset_pool(mask, Some(done_vec), all_done)?;
+            if let Some(progress) = &mut self.terrain_progress {
                 if let Some(pool) = &self.reset_pool
                     && pool.spawn_xy.len() == self.num_envs
                 {
                     for (w, &is_done) in done_vec.iter().enumerate() {
                         if is_done {
-                            self.episode_spawn_xy[w] = pool.spawn_xy[w];
-                            self.episode_cmd_dist[w] = 0.0;
+                            progress.spawn_xy[w] = pool.spawn_xy[w];
+                            progress.cmd_dist[w] = 0.0;
                         }
                     }
                 }
@@ -1968,6 +2029,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     self.curriculum.on_episode_end(&completed_terrain);
                 }
             }
+            pool_obs_key
         } else {
             if !completed_terrain.is_empty() {
                 self.curriculum.on_episode_end(&completed_terrain);
@@ -2080,24 +2142,24 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             );
             let raw_frames =
                 self.obs
-                    .compute_filtered(&view, reset_obs_key, self.obs_skip_group())?;
+                    .compute_filtered(&view, reset_obs_key, self.skip_obs_group.as_deref())?;
             let fresh_histories = self.init_histories_from_frames(raw_frames)?;
             self.histories = Self::splice_histories(&self.histories, mask, &fresh_histories);
-            self.last_reset_obs_key = Some(reset_obs_key);
-            self.last_fk = reset_fk;
+            self.provenance.last_fk = reset_fk;
 
-            if self.env_cfg.curriculum.has_terrain_levels() {
+            if let Some(progress) = &mut self.terrain_progress {
                 let updated_xy = read_xy(&self.state.qpos)?;
                 for (w, &is_done) in done_vec.iter().enumerate() {
                     if is_done {
-                        self.episode_spawn_xy[w] = updated_xy[w];
-                        self.episode_cmd_dist[w] = 0.0;
+                        progress.spawn_xy[w] = updated_xy[w];
+                        progress.cmd_dist[w] = 0.0;
                     }
                 }
             }
-        }
+            reset_obs_key
+        };
 
-        Ok(self.obs_batch_from_buffers())
+        Ok((self.obs_batch_from_buffers(), Some(reset_obs_key)))
     }
 
     fn advance_state(
@@ -2249,15 +2311,16 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 pre_fk_leaves.as_ref(),
                 true,
             );
-            let (reward, reward_terms) = if self.skip_rewards {
-                (Tensor::zeros([self.num_envs], &self.device), Vec::new())
-            } else {
-                let rew_out = self.rewards.compute(
-                    &pre_view,
-                    Some(self.curriculum.reward_multipliers()),
-                    self.metrics.tracks_reward_breakdown(),
-                )?;
-                (sanitize(rew_out.total), rew_out.breakdown)
+            let (reward, reward_terms) = match self.reward_eval {
+                RewardEval::Skipped => (Tensor::zeros([self.num_envs], &self.device), Vec::new()),
+                RewardEval::Enabled => {
+                    let rew_out = self.rewards.compute(
+                        &pre_view,
+                        Some(self.curriculum.reward_multipliers()),
+                        self.metrics.tracks_reward_breakdown(),
+                    )?;
+                    (sanitize(rew_out.total), rew_out.breakdown)
+                }
             };
             let (term, trunc) = self.terminations.compute(&pre_view)?;
             let pre_fk = pre_view.take_kinematics_leaves();
@@ -2270,15 +2333,15 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         };
         let done = terminated.clone().bool_or(truncated.clone());
 
-        if self.env_cfg.curriculum.has_terrain_levels()
+        if let Some(progress) = &mut self.terrain_progress
             && let Some((_, vel_cmd)) = self.commands.first_of_type::<UniformVelocityCommand>()
         {
             let dt = self.env_cfg.sim.control_dt as f32;
             let cmd_flat = part(vel_cmd.commands(), 0, 2)
                 .try_into_data()?
                 .try_into_vec_as::<f32>()?;
-            for (dist, pair) in self
-                .episode_cmd_dist
+            for (dist, pair) in progress
+                .cmd_dist
                 .iter_mut()
                 .zip(cmd_flat.as_chunks::<2>().0)
             {
@@ -2293,8 +2356,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             self.active_mask = Some(prev.bool_and(done.clone().bool_not()));
         }
 
-        self.prev_sensor_state = Some(self.sensor_state.detached());
-        self.last_sensor_key = Some(step_key.child(0));
+        self.provenance.prev_sensor = Some(PrevSensorStep {
+            state: self.sensor_state.detached(),
+            key: step_key.child(0),
+        });
         self.state = next_state;
         self.action_state = next_action_state;
         self.sensor_state = next_sensor_state;
@@ -2337,7 +2402,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 false,
             );
             self.obs
-                .compute_filtered(&obs_view, obs_key, self.obs_skip_group())?
+                .compute_filtered(&obs_view, obs_key, self.skip_obs_group.as_deref())?
         };
         let pre_histories = self.push_histories(&self.histories, pre_frames)?;
         let pre_reset_obs = Self::flatten_histories(&pre_histories);
@@ -2367,10 +2432,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         }
 
         if state_mutated_by_interval {
-            if let Some(prev_sensor) = &self.prev_sensor_state {
+            if let Some(prev_sensor) = &self.provenance.prev_sensor {
                 self.sensors.refresh_kinematics_in_place(
                     &mut self.sensor_state,
-                    prev_sensor,
+                    &prev_sensor.state,
                     &self.state.qpos,
                     &self.state.qvel,
                     qpos_mutated_by_interval,
@@ -2393,44 +2458,54 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     false,
                 );
                 self.obs
-                    .compute_filtered(&post_view, obs_key, self.obs_skip_group())?
+                    .compute_filtered(&post_view, obs_key, self.skip_obs_group.as_deref())?
             };
             self.histories = self.push_histories(&self.histories, post_frames)?;
-            self.last_fk = post_fk_full;
+            self.provenance.last_fk = post_fk_full;
         } else {
             // Zero-overhead reuse of `pre_histories` and `pre_fk_full` (no double `observe` or FK).
             self.histories = pre_histories;
-            self.last_fk = pre_fk_full.clone();
+            self.provenance.last_fk = pre_fk_full.clone();
         }
-        self.last_obs_key = obs_key;
+        self.provenance.last_obs_key = obs_key;
 
-        let obs = if self.auto_reset {
-            if self.can_use_gpu_reset_pool() {
-                self.last_was_reset = Some(done.clone());
-                self.apply_masked_reset_pool_gpu(&done)?
-            } else {
-                let done_vec = bool_vec(&done)?;
-                if done_vec.iter().any(|&d| d) {
-                    let term_vec = bool_vec(&terminated)?;
-                    self.last_was_reset = Some(done.clone());
-                    self.apply_masked_reset(&done, &done_vec, Some(&term_vec), step_key.child(3))?
+        let obs = match self.reset_policy {
+            ResetPolicy::Auto => {
+                if self.can_use_gpu_reset_pool() {
+                    let (obs, reset_obs_key) = self.apply_masked_reset_pool_gpu(&done)?;
+                    self.provenance.set_reset(done.clone(), reset_obs_key);
+                    obs
                 } else {
-                    self.last_was_reset = None;
-                    self.last_reset_obs_key = None;
-                    if state_mutated_by_interval {
-                        self.obs_batch_from_buffers()
+                    let done_vec = bool_vec(&done)?;
+                    if done_vec.iter().any(|&d| d) {
+                        let term_vec = bool_vec(&terminated)?;
+                        let (obs, reset_obs_key) = self.apply_masked_reset(
+                            &done,
+                            &done_vec,
+                            Some(&term_vec),
+                            step_key.child(3),
+                        )?;
+                        if let Some(rk) = reset_obs_key {
+                            self.provenance.set_reset(done.clone(), rk);
+                        }
+                        obs
                     } else {
-                        pre_reset_obs.clone()
+                        self.provenance.clear_reset();
+                        if state_mutated_by_interval {
+                            self.obs_batch_from_buffers()
+                        } else {
+                            pre_reset_obs.clone()
+                        }
                     }
                 }
             }
-        } else {
-            self.last_was_reset = None;
-            self.last_reset_obs_key = None;
-            if state_mutated_by_interval {
-                self.obs_batch_from_buffers()
-            } else {
-                pre_reset_obs.clone()
+            ResetPolicy::Manual => {
+                self.provenance.clear_reset();
+                if state_mutated_by_interval {
+                    self.obs_batch_from_buffers()
+                } else {
+                    pre_reset_obs.clone()
+                }
             }
         };
 
@@ -2474,15 +2549,18 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
                 if let Some(active) = self.active_mask.take() {
                     self.active_mask = Some(active.bool_or(mask.clone()));
                 }
-                self.last_was_reset = Some(match self.last_was_reset.take() {
-                    Some(prev) => prev.bool_or(mask.clone()),
-                    None => mask.clone(),
-                });
                 if self.can_use_gpu_reset_pool() {
-                    self.apply_masked_reset_pool_gpu(mask)
+                    let (obs, reset_obs_key) = self.apply_masked_reset_pool_gpu(mask)?;
+                    self.provenance.merge_reset(mask, reset_obs_key);
+                    Ok(obs)
                 } else {
                     let done_vec = bool_vec(mask)?;
-                    self.apply_masked_reset(mask, &done_vec, None, reset_key)
+                    let (obs, reset_obs_key) =
+                        self.apply_masked_reset(mask, &done_vec, None, reset_key)?;
+                    if let Some(rk) = reset_obs_key {
+                        self.provenance.merge_reset(mask, rk);
+                    }
+                    Ok(obs)
                 }
             }
         }
@@ -2580,6 +2658,12 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
     type StateCotangent = ManagerBasedCotangent;
 
     fn step_diff(&mut self, actions: &Tensor<2>) -> Result<(StepOutput, Self::Tape)> {
+        if self.reward_eval == RewardEval::Skipped {
+            return Err(Error::UnsupportedDiffFeature {
+                feature: "RewardEval::Skipped",
+                reason: "differentiable step_diff requires RewardEval::Enabled so forward rewards and VJP stay consistent",
+            });
+        }
         if self.sensors.has_delayed_imu() {
             return Err(Error::UnsupportedDiffFeature {
                 feature: "Imu(delay_steps > 0)",
@@ -2591,18 +2675,13 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         let prev_state = self.state.detached();
         let prev_action_state = self.action_state.clone();
         let prev_sensor_state = self.sensor_state.detached();
-        let prev_prev_sensor_state = self.prev_sensor_state.clone();
-        let prev_sensor_key = self.last_sensor_key;
         let prev_sensor_readings = self.sensor_state.readings.detached();
         let prev_command_snap = self.commands.snapshot();
         let base_ctrl = self
             .base_controller
             .as_ref()
             .and_then(|bc| bc.current_base_ctrl().map(|t| t.clone().inner()));
-        let prev_obs_key = self.last_obs_key;
-        let prev_reset_obs_key = self.last_reset_obs_key;
-        let prev_was_reset = self.last_was_reset.clone();
-        let prev_fk = self.last_fk.clone();
+        let prev_provenance = self.provenance.clone();
         let dr = to_engine_dr(self.dr.as_ref());
         let domain = Domain {
             friction: prev_state.friction.clone(),
@@ -2629,8 +2708,6 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             prev_state,
             prev_action_state,
             prev_sensor_state,
-            prev_prev_sensor_state,
-            prev_sensor_key,
             prev_sensor_readings,
             next_sensor_readings: finished.next_sensor_readings,
             prev_command_snap,
@@ -2642,10 +2719,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             physics_tape,
             dr,
             done: finished.done,
-            prev_obs_key,
-            prev_reset_obs_key,
-            prev_was_reset,
-            prev_fk,
+            prev_provenance,
             reached_fk: finished.reached_fk,
             detached_cache: finished.detached_cache,
             step_key,
@@ -3168,7 +3242,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 pending,
                 grp.history_len,
                 grp.step_dim,
-                tape.prev_was_reset.as_ref(),
+                tape.prev_provenance.reset_mask(),
                 self.num_envs,
                 &self.device,
             );
@@ -3197,7 +3271,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             com: tape.prev_state.com.clone(),
         };
         let prev_fk_raw = if any_obs_needs_kin {
-            match &tape.prev_fk {
+            match &tape.prev_provenance.last_fk {
                 Some(fk) => Some(fk.clone()),
                 None => self.backend.kinematics(&prev_phys, &prev_domain)?,
             }
@@ -3209,6 +3283,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
 
         // Pure analytical zero-autodiff obs_vjp fast path when fused evaluator is attached.
+        let distinct_reset_key = tape.prev_provenance.has_distinct_reset_obs_key();
         let any_needs_reset_splice = active_groups.iter().any(|(_, group_name, grp_corr, _)| {
             let has_clipped_noise = self
                 .obs
@@ -3218,10 +3293,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 && self.obs.enable_corruption()
                 && *grp_corr
                 && has_clipped_noise
-                && matches!(
-                    (&tape.prev_was_reset, tape.prev_reset_obs_key),
-                    (Some(_), Some(rk)) if rk != tape.prev_obs_key
-                )
+                && distinct_reset_key
         });
         if self.obs.has_fused_evaluator()
             && !self.sensors.has_differentiable_kinematics()
@@ -3235,7 +3307,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 &zero_ctrl,
                 &prev_commands,
                 Some(&tape.prev_sensor_readings),
-                tape.prev_obs_key,
+                tape.prev_provenance.last_obs_key,
                 raw_fk_leaves.as_ref(),
                 false,
             );
@@ -3279,26 +3351,25 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         let s = ManagerBasedCotangent::leaves(&tape.prev_state);
         let mut prev_vel_leaves: BTreeMap<String, Tensor<2>> = BTreeMap::new();
         let prev_sensors = if self.sensors.has_differentiable_kinematics() {
-            if let (Some(pp_state), Some(sensor_key)) =
-                (&tape.prev_prev_sensor_state, tape.prev_sensor_key)
-            {
+            if let Some(prev_sensor) = &tape.prev_provenance.prev_sensor {
                 for name in self.sensors.zero_delay_imu_names() {
-                    let v_prev = pp_state
+                    let v_prev = prev_sensor
+                        .state
                         .imu_prev_vels()
                         .get(name)
-                        .unwrap_or(&pp_state.prev_root_vel_world);
+                        .unwrap_or(&prev_sensor.state.prev_root_vel_world);
                     prev_vel_leaves.insert(name.to_owned(), leaf(v_prev));
                 }
                 let stepped = self.sensors.recompute_kinematic_readings(
-                    pp_state,
+                    &prev_sensor.state,
                     &s.qpos,
                     &s.qvel,
                     &tape.prev_sensor_readings,
                     Some(&prev_vel_leaves),
                     self.mode,
-                    sensor_key,
+                    prev_sensor.key,
                 )?;
-                if let Some(reset_mask) = &tape.prev_was_reset {
+                if let Some(reset_mask) = tape.prev_provenance.reset_mask() {
                     let static_r = self.sensors.recompute_static_kinematic_readings(
                         &tape.prev_sensor_state,
                         &s.qpos,
@@ -3331,7 +3402,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             &zero_ctrl,
             &prev_commands,
             Some(&prev_sensors),
-            tape.prev_obs_key,
+            tape.prev_provenance.last_obs_key,
             fk_ref,
             false,
         );
@@ -3339,7 +3410,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         let mut obj: Option<Tensor<1>> = None;
         for (idx, group_name, grp_corruption, d_frame) in active_groups {
             let idx_u32 = u32::try_from(idx)?;
-            let step_grp_key = tape.prev_obs_key.child(idx_u32);
+            let step_grp_key = tape.prev_provenance.last_obs_key.child(idx_u32);
             // Additive observation noise only affects derivatives when a term also clips;
             // otherwise d/dx(scale * (obs + eps)) is independent of eps.
             let has_clipped_noise = self
@@ -3350,18 +3421,14 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 && self.obs.enable_corruption()
                 && grp_corruption
                 && has_clipped_noise
-                && matches!(
-                    (&tape.prev_was_reset, tape.prev_reset_obs_key),
-                    (Some(_), Some(rk)) if rk != tape.prev_obs_key
-                );
+                && distinct_reset_key;
             let contrib = if needs_reset_splice
-                && let (Some(reset_mask), Some(reset_key)) =
-                    (&tape.prev_was_reset, tape.prev_reset_obs_key)
+                && let Some(last_reset) = &tape.prev_provenance.last_reset
             {
                 let stepped = self.obs.compute_group(group_name, &view, step_grp_key)?;
-                let reset_grp_key = reset_key.child(idx_u32);
+                let reset_grp_key = last_reset.obs_key.child(idx_u32);
                 let reset_f = self.obs.compute_group(group_name, &view, reset_grp_key)?;
-                let frame = splice_tensor_2(reset_mask, &reset_f, stepped);
+                let frame = splice_tensor_2(&last_reset.mask, &reset_f, stepped);
                 dot(frame, d_frame.inner())
             } else {
                 self.obs
@@ -3412,7 +3479,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
 
         for (name, v_leaf) in prev_vel_leaves {
             if let Some(mut g) = v_leaf.grad(&obs_grads) {
-                if let Some(reset_mask) = &tape.prev_was_reset {
+                if let Some(reset_mask) = tape.prev_provenance.reset_mask() {
                     g = mask_rows_zero(reset_mask, &g);
                 }
                 state_grad
@@ -3645,7 +3712,6 @@ mod tests {
             velocity_step_delta: None,
             ctrl_limit_scale_margin: None,
             clearance_boxes: Vec::new(),
-            limb_capsules: Vec::new(),
             actuated_joint_indices: vec![0, 2, 3, 5, 7, 8],
             actuator_slots: vec![0, 1, 2, 3, 4, 5],
             num_actuators: 8,
@@ -3912,8 +3978,7 @@ mod tests {
         let saved_sensor_state = env.sensor_state.clone();
         let saved_histories = env.histories.clone();
         let saved_step_count = env.step_count;
-        let saved_last_obs_key = env.last_obs_key;
-        let saved_last_was_reset = env.last_was_reset.clone();
+        let saved_provenance = env.provenance.clone();
 
         let w_pi = deterministic_weights([pol_dim, act_dim], 0.08, &d);
         let u0_vec: Vec<f32> = (0..2 * act_dim)
@@ -3978,15 +4043,14 @@ mod tests {
             probe.sensor_state = saved_sensor_state.clone();
             probe.histories = saved_histories.clone();
             probe.step_count = saved_step_count;
-            probe.last_obs_key = saved_last_obs_key;
-            probe.last_was_reset = saved_last_was_reset.clone();
+            probe.provenance = saved_provenance.clone();
 
             let u_cand = [
                 Tensor::from_data(TensorData::new(u0_cand, [2, act_dim]), &d),
                 Tensor::from_data(TensorData::new(u1_vec.clone(), [2, act_dim]), &d),
                 Tensor::from_data(TensorData::new(u2_vec.clone(), [2, act_dim]), &d),
             ];
-            let mut cur_obs = probe.current_obs();
+            let mut cur_obs = probe.current_obs()?;
             let mut total = Tensor::zeros([1], &d);
             for t in 0..3 {
                 let a_t = cur_obs["policy"].clone().matmul(w_pi.clone()) + u_cand[t].clone();
@@ -4259,13 +4323,9 @@ mod tests {
         let saved_state = env.state.clone();
         let saved_action_state = env.action_state.clone();
         let saved_sensor_state = env.sensor_state.clone();
-        let saved_prev_sensor_state = env.prev_sensor_state.clone();
-        let saved_last_sensor_key = env.last_sensor_key;
         let saved_histories = env.histories.clone();
         let saved_step_count = env.step_count;
-        let saved_last_obs_key = env.last_obs_key;
-        let saved_last_reset_obs_key = env.last_reset_obs_key;
-        let saved_last_was_reset = env.last_was_reset.clone();
+        let saved_provenance = env.provenance.clone();
 
         let w_pi = deterministic_weights([pol_dim, act_dim], 0.08, &d);
         let u0_vec: Vec<f32> = (0..2 * act_dim)
@@ -4332,20 +4392,16 @@ mod tests {
             probe.state = saved_state.clone();
             probe.action_state = saved_action_state.clone();
             probe.sensor_state = saved_sensor_state.clone();
-            probe.prev_sensor_state = saved_prev_sensor_state.clone();
-            probe.last_sensor_key = saved_last_sensor_key;
             probe.histories = saved_histories.clone();
             probe.step_count = saved_step_count;
-            probe.last_obs_key = saved_last_obs_key;
-            probe.last_reset_obs_key = saved_last_reset_obs_key;
-            probe.last_was_reset = saved_last_was_reset.clone();
+            probe.provenance = saved_provenance.clone();
 
             let u_cand = [
                 Tensor::from_data(TensorData::new(u0_cand, [2, act_dim]), &d),
                 Tensor::from_data(TensorData::new(u1_vec.clone(), [2, act_dim]), &d),
                 Tensor::from_data(TensorData::new(u2_vec.clone(), [2, act_dim]), &d),
             ];
-            let mut cur_obs = probe.current_obs();
+            let mut cur_obs = probe.current_obs()?;
             let mut total = Tensor::zeros([1], &d);
             for t in 0..3 {
                 let a_t = cur_obs["policy"].clone().matmul(w_pi.clone()) + u_cand[t].clone();
@@ -4560,7 +4616,7 @@ mod tests {
         );
 
         // Pool-backed masked reset also preserves Startup DR fields.
-        env.prepare_reset_pool(Key::seed(777))?;
+        env.prepare_rollout(Key::seed(777))?;
         let _ = env.reset(Some(&mask))?;
         assert_eq!(floats(env.state.friction.clone())?, init_friction);
         assert_eq!(floats(env.state.com.clone())?, init_com);
@@ -4593,7 +4649,7 @@ mod tests {
         );
 
         // Restoring curriculum state invalidates cached reset_pool and re-runs startup initialization.
-        env.prepare_reset_pool(Key::seed(404))?;
+        env.prepare_rollout(Key::seed(404))?;
         assert!(env.reset_pool.is_some());
         let saved_curr = env
             .curriculum_state()
@@ -4747,8 +4803,16 @@ mod tests {
             dt: 0.02,
             vel_decay: 0.95,
         };
-        let mut env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 2, Mode::Eval, 505, &d)?
-            .with_auto_reset(false);
+        let mut env = ManagerBasedRlEnv::with_options(
+            backend,
+            Model::new()?,
+            cfg,
+            2,
+            Mode::Eval,
+            505,
+            &d,
+            EnvBuildOptions::default().with_reset_policy(ResetPolicy::Manual),
+        )?;
         let _ = env.reset(None)?;
 
         let act_dim = env.action_spec().dim;
@@ -4869,7 +4933,7 @@ mod tests {
         let act_dim = env.action_spec().dim;
         let nq = env.model().qpos();
 
-        env.curriculum_mut().on_episode_end(&[(
+        env.curriculum.on_episode_end(&[(
             0,
             EpisodeTerrainStats {
                 distance_traveled: 10.0,
@@ -4877,7 +4941,7 @@ mod tests {
                 fell: false,
             },
         )]);
-        env.prepare_reset_pool(Key::seed(88))?;
+        env.prepare_rollout(Key::seed(88))?;
 
         let mut q = floats(env.state.qpos.clone())?;
         q[2] = -5.0;
@@ -5216,7 +5280,7 @@ mod tests {
         assert_eq!(fk_calls.load(Ordering::SeqCst), 1); // initial reset FK
 
         // Prepare reset pool: 1 FK for pool state.
-        env.prepare_reset_pool(Key::seed(20))?;
+        env.prepare_rollout(Key::seed(20))?;
         assert!(env.can_use_gpu_reset_pool());
         assert_eq!(fk_calls.load(Ordering::SeqCst), 2);
 
@@ -5240,7 +5304,7 @@ mod tests {
                 .ok_or_else(|| Error::Invalid("missing pose_cmd tensor".into()))?,
         )?;
         assert_eq!(tag_vals, vec![2.0, 11.0]);
-        assert!(tape.prev_fk.is_some());
+        assert!(tape.prev_provenance.last_fk.is_some());
         assert!(tape.reached_fk.is_some());
 
         // Verify is_post_step: true in reward (step_diff + step_vjp), never true in obs.
@@ -5273,7 +5337,7 @@ mod tests {
     fn skip_rewards_returns_zero_rewards_with_identical_terminations() -> Result<()> {
         let d = Device::flex();
         let cfg = test_velocity_flat_cfg().into_play();
-        let mut full_env = ManagerBasedRlEnv::new(
+        let mut full_env = ManagerBasedRlEnv::with_options(
             MockPhysicsBackend {
                 dt: 0.02,
                 vel_decay: 0.95,
@@ -5284,9 +5348,9 @@ mod tests {
             Mode::Eval,
             7,
             &d,
-        )?
-        .with_auto_reset(false);
-        let mut lean_env = ManagerBasedRlEnv::new(
+            EnvBuildOptions::default().with_reset_policy(ResetPolicy::Manual),
+        )?;
+        let mut lean_env = ManagerBasedRlEnv::with_options(
             MockPhysicsBackend {
                 dt: 0.02,
                 vel_decay: 0.95,
@@ -5297,16 +5361,23 @@ mod tests {
             Mode::Eval,
             7,
             &d,
-        )?
-        .with_auto_reset(false)
-        .with_skip_critic_obs(true)
-        .with_skip_rewards(true);
+            EnvBuildOptions::default()
+                .for_eval()
+                .with_reward_eval(RewardEval::Skipped),
+        )?;
 
         let _ = full_env.reset(None)?;
         let lean_obs0 = lean_env.reset(None)?;
         assert!(!lean_obs0.contains_key("critic"));
 
         let act = Tensor::zeros([2, full_env.action_spec().dim], &d);
+        assert!(matches!(
+            lean_env.step_diff(&act),
+            Err(Error::UnsupportedDiffFeature {
+                feature: "RewardEval::Skipped",
+                ..
+            })
+        ));
         let full_out = full_env.step(&act)?;
         let lean_out = lean_env.step(&act)?;
 

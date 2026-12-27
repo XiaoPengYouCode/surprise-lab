@@ -259,10 +259,9 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for LocomotionEvalHooks
             EnvBuildOptions {
                 custom: self.custom.clone(),
                 ..EnvBuildOptions::default()
-            },
-        )?
-        .with_auto_reset(false)
-        .with_skip_critic_obs(true);
+            }
+            .for_eval(),
+        )?;
         let outcome = run_locomotion_grid_eval(&mut eval_env, learner, &grid)?;
         Ok(Some(outcome.into_eval_report()))
     }

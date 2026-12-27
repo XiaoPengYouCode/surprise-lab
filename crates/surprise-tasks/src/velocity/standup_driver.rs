@@ -147,10 +147,9 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for StandUpEvalHooks {
             EnvBuildOptions {
                 custom: self.custom.clone(),
                 ..EnvBuildOptions::default()
-            },
-        )?
-        .with_auto_reset(false)
-        .with_skip_critic_obs(true);
+            }
+            .for_eval(),
+        )?;
         let outcome = run_standup_eval(&mut eval_env, learner)?;
         Ok(Some(outcome.into_eval_report()))
     }
@@ -197,10 +196,9 @@ impl TaskDriver for StandUpDriver {
             EnvBuildOptions {
                 custom: ctx.custom,
                 ..EnvBuildOptions::default()
-            },
+            }
+            .for_eval(),
         )?;
-        env.set_auto_reset(false);
-        env.set_skip_critic_obs(true);
         let EvalLearner {
             learner,
             meta,
@@ -283,10 +281,9 @@ impl TaskDriver for StandUpDriver {
             EnvBuildOptions {
                 custom: ctx.custom,
                 ..EnvBuildOptions::default()
-            },
+            }
+            .for_eval(),
         )?;
-        env.set_auto_reset(false);
-        env.set_skip_critic_obs(true);
         let EvalLearner { learner, meta, .. } =
             load_eval_learner(&env, ctx.runner_cfg, ctx.checkpoint)?;
 

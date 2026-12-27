@@ -8,7 +8,8 @@ use surprise_engine::{
 use surprise_lab::assets::Model;
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::{
-    ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, ObsGroupCfg, PhysicsBackend, VecEnv,
+    EnvBuildOptions, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, ObsGroupCfg, PhysicsBackend,
+    ResetPolicy, RewardEval, VecEnv,
 };
 use surprise_lab::scene::{RigidObjectCfg, RigidObjectShape};
 use surprise_lab::sensors::{
@@ -462,7 +463,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
     });
 
-    let mut env = ManagerBasedRlEnv::new(
+    let mut env = ManagerBasedRlEnv::with_options(
         PlayBackend {
             dt: cfg.sim.control_dt as f32,
         },
@@ -472,9 +473,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Eval,
         42,
         &device,
+        EnvBuildOptions::default()
+            .with_reset_policy(ResetPolicy::Manual)
+            .with_reward_eval(RewardEval::Skipped),
     )?;
-    env.set_auto_reset(false);
-    env.set_skip_rewards(true);
     let _ = env.reset(None)?;
     let act_dim = env.action_spec().dim;
     let zero_action = Tensor::zeros([num_worlds, act_dim], &device);

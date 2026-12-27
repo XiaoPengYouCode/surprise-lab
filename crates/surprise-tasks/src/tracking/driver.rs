@@ -182,7 +182,8 @@ impl TaskDriver for TrackingDriver {
             ));
         }
         let mut options =
-            build_mimic_env_options(library, &shared.model, &shared.device, base_policy)?;
+            build_mimic_env_options(library, &shared.model, &shared.device, base_policy)?
+                .for_eval();
         options.custom = ctx.custom;
         let device = shared.device;
         let mut env = ManagerBasedRlEnv::with_options(
@@ -195,8 +196,6 @@ impl TaskDriver for TrackingDriver {
             &device,
             options,
         )?;
-        env.set_auto_reset(false);
-        env.set_skip_critic_obs(true);
         let (_, mc) = env
             .commands_mut()
             .first_of_type_mut::<MotionCommand>()
@@ -314,6 +313,7 @@ impl TaskDriver for TrackingDriver {
             base_policy,
         )?;
         options.custom = ctx.custom;
+        let options = options.for_eval();
         let device = shared.device;
         let mut env = ManagerBasedRlEnv::with_options(
             shared.forest,
@@ -326,8 +326,6 @@ impl TaskDriver for TrackingDriver {
             options,
         )?;
         let nq = env.model().qpos();
-        env.set_auto_reset(false);
-        env.set_skip_critic_obs(true);
         let EvalLearner { learner, meta, .. } =
             load_eval_learner(&env, ctx.runner_cfg, ctx.checkpoint)?;
         let hz = control_hz(env.env_cfg());

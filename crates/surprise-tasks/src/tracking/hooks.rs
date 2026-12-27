@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use surprise_engine::ForestEngine;
 use surprise_kernel::random::Key;
-use surprise_lab::envs::{ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, VecEnv};
+use surprise_lab::envs::{ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, RewardEval, VecEnv};
 use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt, required_obs};
 use surprise_rl::config::Dimensions;
 use surprise_rl::runner::{EvalReport, TrainingHooks};
@@ -120,7 +120,9 @@ pub fn run_motion_probe(
     probe_cfg.metrics.terms.clear();
     let options =
         build_mimic_env_options(library, train_env.model(), train_env.device(), base_policy)
-            .map_err(|e| RlError::Invalid(e.to_string()))?;
+            .map_err(|e| RlError::Invalid(e.to_string()))?
+            .for_eval()
+            .with_reward_eval(RewardEval::Skipped);
     let mut env = ManagerBasedRlEnv::with_options(
         train_env.backend().clone(),
         train_env.model().clone(),
@@ -130,10 +132,7 @@ pub fn run_motion_probe(
         0,
         train_env.device(),
         options,
-    )?
-    .with_auto_reset(false)
-    .with_skip_critic_obs(true)
-    .with_skip_rewards(true);
+    )?;
 
     let starts: Vec<u32> = drawn.iter().map(|p| p.start).collect();
     let mirrored: Vec<bool> = drawn.iter().map(|p| p.mirrored).collect();
@@ -259,7 +258,8 @@ pub fn run_motion_eval(
     disable_mirror_for_eval(&mut eval_cfg);
     let options =
         build_mimic_env_options(library, train_env.model(), train_env.device(), base_policy)
-            .map_err(|e| RlError::Invalid(e.to_string()))?;
+            .map_err(|e| RlError::Invalid(e.to_string()))?
+            .for_eval();
     let mut env = ManagerBasedRlEnv::with_options(
         train_env.backend().clone(),
         train_env.model().clone(),
@@ -269,9 +269,7 @@ pub fn run_motion_eval(
         1,
         train_env.device(),
         options,
-    )?
-    .with_auto_reset(false)
-    .with_skip_critic_obs(true);
+    )?;
     let (_, eval_mc) = env
         .commands_mut()
         .first_of_type_mut::<MotionCommand>()
@@ -484,7 +482,7 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for TrackingHooks {
                 RlError::Invalid("missing MotionCommand in motion-tracking env".into())
             })?;
         mc.prepare_reset_samples(&frames, &mirrored)?;
-        env.prepare_reset_pool(kr.child(1))?;
+        env.prepare_rollout(kr.child(1))?;
         Ok(true)
     }
 
