@@ -6,6 +6,8 @@ use crate::velocity::cfg::{
     LocomotionVelocityEnvCfg, humanoid_critic_terms, humanoid_policy_terms, humanoid_push_events,
     locomotion_runner_cfg, policy_critic_obs,
 };
+use crate::velocity::driver::VelocityDriver;
+use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp::commands::VelocityCommandParams;
 use surprise_lab::envs::mdp::rewards::{BaseHeightTargetParams, TrackVelParams};
@@ -95,6 +97,7 @@ pub fn register() {
         "Zero-mocap body-frame 2D velocity locomotion on flat ground (ObsManager + FeedForward BPTT)",
         "g1",
         runner_cfg(),
+        Arc::new(VelocityDriver),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

@@ -15,10 +15,8 @@ pub enum Error {
     #[error("invalid schedule field `{field}`: {reason}")]
     InvalidSchedule { field: &'static str, reason: String },
 
-    #[error(
-        "task `{task_id}` uses MotionTracking dual-stream architecture and does not support --obs-norm / --actor-hidden / --critic-hidden overrides"
-    )]
-    UnsupportedRunnerOverride { task_id: String },
+    #[error("task `{task_id}` does not support override: {reason}")]
+    UnsupportedOverride { task_id: String, reason: String },
 
     #[error("{context}: expected shape {expected}, got {actual}")]
     ShapeMismatch {

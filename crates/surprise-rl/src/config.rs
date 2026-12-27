@@ -424,7 +424,7 @@ impl RunnerCfg {
 }
 
 /// CLI or programmatic overrides applied onto a resolved task's [`RunnerCfg`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunnerOverrides {
     /// Override actor EMA `EmpiricalNormalization`.
     pub obs_normalization: Option<bool>,
@@ -432,12 +432,9 @@ pub struct RunnerOverrides {
     pub actor_hidden: Option<[usize; 3]>,
     /// Override critic MLP hidden layer widths.
     pub critic_hidden: Option<[usize; 3]>,
-    /// Optional runtime sagittal-plane trajectory mirroring probability in `[0.0, 1.0]`.
-    pub mirror_prob: Option<f32>,
 }
 
 impl RunnerOverrides {
-    /// Returns `true` when no network/runner overrides are set (ignores `mirror_prob`).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.obs_normalization.is_none()

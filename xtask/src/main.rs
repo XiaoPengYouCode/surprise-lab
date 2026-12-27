@@ -211,11 +211,11 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             if !seen.insert(key) {
                 return Err("repeated --mirror".into());
             }
-            if robot.runner_overrides.mirror_prob.is_some() {
+            if robot.mirror_prob.is_some() {
                 return Err("--mirror conflicts with --mirror-prob".into());
             }
             let prob = if command == "train" { 0.5 } else { 1.0 };
-            robot.runner_overrides.mirror_prob = Some(prob);
+            robot.mirror_prob = Some(prob);
             continue;
         }
         if matches!(key, "--obs-norm" | "--no-obs-norm") {
@@ -272,7 +272,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
                 robot.base_policy = Some(Path::new(value));
             }
             ("train" | "evaluate" | "record", "--mirror-prob") => {
-                if robot.runner_overrides.mirror_prob.is_some() {
+                if robot.mirror_prob.is_some() {
                     return Err("--mirror-prob conflicts with --mirror".into());
                 }
                 let p: f32 = number(key, value)?;
@@ -281,7 +281,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
                         "invalid value for {key}: expected finite probability in [0.0, 1.0], got {p}"
                     ));
                 }
-                robot.runner_overrides.mirror_prob = Some(p);
+                robot.mirror_prob = Some(p);
             }
             ("train" | "evaluate" | "record", "--actor-hidden") => {
                 robot.runner_overrides.actor_hidden = Some(hidden_widths(key, value)?);
@@ -519,10 +519,8 @@ mod tests {
         let parse_mirror = |args: &[&str]| {
             let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
             parse(&owned).map(|t| match t {
-                Task::Train { schedule, .. } => schedule.robot.runner_overrides.mirror_prob,
-                Task::Evaluate { robot, .. } | Task::Record { robot, .. } => {
-                    robot.runner_overrides.mirror_prob
-                }
+                Task::Train { schedule, .. } => schedule.robot.mirror_prob,
+                Task::Evaluate { robot, .. } | Task::Record { robot, .. } => robot.mirror_prob,
                 _ => panic!("expected train/evaluate/record task"),
             })
         };

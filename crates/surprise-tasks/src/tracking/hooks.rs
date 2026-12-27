@@ -24,12 +24,6 @@ use surprise_rl::config::Dimensions;
 use surprise_rl::runner::{EvalReport, TrainingHooks};
 use surprise_rl::{ActorArch, Checkpoint, Error as RlError, Learner, Result as RlResult, Update};
 
-/// Returns `true` when `cfg` configures a `"mimic::motion"` command term.
-#[must_use]
-pub fn is_motion_tracking_cfg(cfg: &ManagerBasedRlEnvCfg) -> bool {
-    cfg.commands.terms.iter().any(|c| c.func == FUNC_MOTION)
-}
-
 const GAMMA: f64 = 0.99;
 
 /// Computes the per-step maximum reward normalization constant used by the adaptive frame sampler.

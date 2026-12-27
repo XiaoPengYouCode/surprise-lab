@@ -6,6 +6,8 @@ use crate::velocity::cfg::{
     LocomotionVelocityEnvCfg, locomotion_runner_cfg, policy_critic_obs, serialleg_critic_terms,
     serialleg_policy_terms, serialleg_push_events,
 };
+use crate::velocity::driver::VelocityDriver;
+use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp::commands::VelocityCommandParams;
 use surprise_lab::envs::mdp::rewards::{BaseHeightTargetParams, TrackVelParams};
@@ -99,6 +101,7 @@ pub fn register() {
         "Zero-mocap closed-chain SE3 SerialLeg velocity locomotion (6 motors + 2 gas springs, actuated encoder policy)",
         "serialleg",
         runner_cfg(),
+        Arc::new(VelocityDriver),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

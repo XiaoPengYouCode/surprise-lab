@@ -6,6 +6,7 @@
 
 pub mod base_policy;
 pub mod beni_stunts;
+pub mod driver;
 #[cfg(test)]
 pub(crate) mod fixture;
 pub(crate) mod fused_obs;

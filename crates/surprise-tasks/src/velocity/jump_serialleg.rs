@@ -7,6 +7,8 @@ use crate::velocity::cfg::{
     LocomotionVelocityEnvCfg, locomotion_runner_cfg, policy_critic_obs, serialleg_critic_terms,
     serialleg_policy_terms, serialleg_push_events,
 };
+use crate::velocity::jump_driver::JumpDriver;
+use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::mdp::commands::{JumpCommandParams, VelocityCommandParams};
@@ -120,6 +122,7 @@ pub fn register() {
         "Zero-TO differentiable standing & running jump for closed-chain SE3 SerialLeg (horizon=56 BPTT)",
         "serialleg",
         runner_cfg(),
+        Arc::new(JumpDriver::serialleg_default()),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

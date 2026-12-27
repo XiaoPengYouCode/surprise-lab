@@ -2,6 +2,7 @@
 //! pelvis and foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme).
 
 use crate::registry;
+use crate::tracking::driver::TrackingDriver;
 use crate::tracking::mdp::commands::{
     IntraGroupBalance, MotionCommandParams, MotionSamplingCfg, MotionSamplingGroup,
 };
@@ -9,6 +10,7 @@ use crate::tracking::mdp::rewards::{StdParams, TermBarrierParams};
 use crate::tracking::tracking_env_cfg::{
     TrackingEnvCfg, TrackingRewardsCfg, TrackingTerminationsCfg,
 };
+use std::sync::Arc;
 use surprise_lab::envs::{EventManagerCfg, SimCfg, WeightedTerm};
 use surprise_lab::managers::{ActionManagerCfg, CurriculumManagerCfg, MetricsManagerCfg};
 use surprise_lab::scene::InteractiveSceneCfg;
@@ -88,6 +90,7 @@ pub fn register() {
         "RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
         "rp1",
         runner_cfg(),
+        Arc::new(TrackingDriver),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

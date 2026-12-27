@@ -6,6 +6,8 @@ use crate::velocity::cfg::{
     LocomotionVelocityEnvCfg, locomotion_runner_cfg, policy_critic_obs, serialleg_critic_terms,
     serialleg_policy_terms, serialleg_push_events,
 };
+use crate::velocity::driver::VelocityDriver;
+use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{
     EventMode, EventTerm, EventTermCfg, JointMask, SimCfg, WeightedTerm,
 };
@@ -142,6 +144,7 @@ pub fn register() {
         "Sim-to-real RMA rough locomotion for SE3 SerialLeg (history=5, 6-dim DR, action delay, illegal_contact)",
         "serialleg",
         runner_cfg(),
+        Arc::new(VelocityDriver),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

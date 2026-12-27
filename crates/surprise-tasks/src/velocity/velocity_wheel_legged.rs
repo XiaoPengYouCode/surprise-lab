@@ -6,6 +6,8 @@ use crate::velocity::cfg::{
     LocomotionCommandsCfg, LocomotionRewardsCfg, LocomotionTerminationsCfg,
     LocomotionVelocityEnvCfg, humanoid_push_events, locomotion_runner_cfg, policy_critic_obs,
 };
+use crate::velocity::driver::VelocityDriver;
+use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::mdp::commands::VelocityCommandParams;
@@ -125,6 +127,7 @@ pub fn register() {
         "Zero-mocap wheel-legged velocity locomotion (360-deg wheel sin/cos obs + grouped Position/Velocity actions)",
         "beni",
         runner_cfg(),
+        Arc::new(VelocityDriver),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

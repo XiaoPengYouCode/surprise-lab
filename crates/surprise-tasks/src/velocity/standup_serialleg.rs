@@ -7,6 +7,8 @@ use crate::velocity::cfg::{
     LocomotionVelocityEnvCfg, locomotion_runner_cfg, policy_critic_obs, serialleg_critic_terms,
     serialleg_policy_terms,
 };
+use crate::velocity::standup_driver::StandUpDriver;
+use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{
     EventManagerCfg, EventMode, EventTerm, EventTermCfg, JointMask, PushGate, SimCfg, WeightedTerm,
 };
@@ -115,6 +117,7 @@ pub fn register() {
         "Command-free upright stand-up & balance recovery for closed-chain SE3 SerialLeg (EmpiricalNormalization)",
         "serialleg",
         runner_cfg(),
+        Arc::new(StandUpDriver::default()),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

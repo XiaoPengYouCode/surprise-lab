@@ -6,6 +6,8 @@ use crate::velocity::cfg::{
     LocomotionVelocityEnvCfg, humanoid_critic_terms, humanoid_policy_terms, humanoid_push_events,
     locomotion_runner_cfg, policy_critic_obs,
 };
+use crate::velocity::driver::VelocityDriver;
+use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::mdp::commands::VelocityCommandParams;
@@ -104,6 +106,7 @@ pub fn register() {
         "Zero-mocap rough-terrain 2D velocity locomotion (curriculum heightfield + HeightScan critic)",
         "g1",
         runner_cfg(),
+        Arc::new(VelocityDriver),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

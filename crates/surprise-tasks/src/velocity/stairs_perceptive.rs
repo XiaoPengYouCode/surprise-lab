@@ -7,6 +7,8 @@ use crate::velocity::cfg::{
     LocomotionVelocityEnvCfg, humanoid_critic_terms, humanoid_policy_terms, humanoid_push_events,
     locomotion_runner_cfg,
 };
+use crate::velocity::driver::VelocityDriver;
+use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{
     JointMask, ObsGroupCfg, ObservationManagerCfg, SimCfg, WeightedTerm,
 };
@@ -317,6 +319,7 @@ pub fn register() {
         "Zero-mocap perceptive stairs locomotion (48x64 depth CNN + GRU actor, BoxTerrain stairs)",
         "g1",
         runner_cfg(),
+        Arc::new(VelocityDriver),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

@@ -1,15 +1,16 @@
-//! Locomotion / velocity / stairs / jump / stand-up [`TrainingHooks`] implementation and shared
-//! deterministic command-grid evaluation helpers.
+//! Locomotion / velocity / stairs / jump [`TrainingHooks`] implementation and deterministic
+//! command-grid evaluation helpers.
 //!
 //! Temporary evaluation environments share `Arc<ForestEngine>` with the training environment and
 //! are dropped immediately after each sweep to avoid keeping resident evaluation VRAM allocated.
 
+use crate::{Error, Result};
 use burn::tensor::{Tensor, TensorData};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 use surprise_engine::ForestEngine;
-use surprise_lab::envs::mdp::commands::{UniformVelocityCommand, VelocityCommandParams};
+use surprise_lab::envs::mdp::commands::VelocityCommandParams;
 use surprise_lab::envs::{
     EnvBuildOptions, EnvState, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, VecEnv,
 };
@@ -33,25 +34,15 @@ pub fn velocity_command_params(env_cfg: &ManagerBasedRlEnvCfg) -> Option<Velocit
         .and_then(|c| serde_json::from_value(c.params.clone()).ok())
 }
 
-/// Builds the fixed deterministic command evaluation grid for locomotion / velocity tasks
-/// (or 8 nominal worlds for command-free tasks such as `StandUp`).
-#[must_use]
-pub fn eval_command_grid(env_cfg: &ManagerBasedRlEnvCfg) -> Vec<(&'static str, [f32; 3])> {
-    let Some(params) = velocity_command_params(env_cfg) else {
-        return [
-            "nominal_0",
-            "nominal_1",
-            "nominal_2",
-            "nominal_3",
-            "nominal_4",
-            "nominal_5",
-            "nominal_6",
-            "nominal_7",
-        ]
-        .into_iter()
-        .map(|name| (name, [0.0, 0.0, 0.0]))
-        .collect();
-    };
+/// Builds the deterministic 2D velocity evaluation grid, including strafe commands when `lin_vel_y`
+/// has non-zero span; errors if `env_cfg` lacks a 2D velocity command term.
+pub fn eval_command_grid(env_cfg: &ManagerBasedRlEnvCfg) -> Result<Vec<(&'static str, [f32; 3])>> {
+    let params = velocity_command_params(env_cfg).ok_or_else(|| {
+        Error::Invalid(format!(
+            "task `{}` is missing a 2D velocity command term",
+            env_cfg.task_id
+        ))
+    })?;
     let vx = params.lin_vel_x;
     let vy = params.lin_vel_y;
     let wz = params.ang_vel_z;
@@ -69,7 +60,7 @@ pub fn eval_command_grid(env_cfg: &ManagerBasedRlEnvCfg) -> Vec<(&'static str, [
         cmds.push(("strafe_left", [0.0, vy[1] * 0.6, 0.0]));
         cmds.push(("strafe_right", [0.0, vy[0] * 0.6, 0.0]));
     }
-    cmds
+    Ok(cmds)
 }
 
 /// Computes body-frame horizontal linear velocity `[vx, vy]` and world-frame yaw rate `wz`.
@@ -82,10 +73,18 @@ pub fn base_velocity_2d(state: &EnvState) -> (Tensor<2>, Tensor<1>) {
     (v_xy, wz)
 }
 
-/// Detailed deterministic locomotion evaluation result shared between `cargo x evaluate`
+pub(crate) fn set_max_eval_terrain_level(env: &mut ManagerBasedRlEnv<Arc<ForestEngine>>) {
+    if let TerrainCfg::Generator(gen_cfg) = &env.env_cfg().terrain
+        && gen_cfg.curriculum
+        && gen_cfg.num_rows > 1
+    {
+        env.set_terrain_level_all(gen_cfg.num_rows - 1);
+    }
+}
+
+/// Detailed deterministic velocity-grid evaluation result shared between `cargo x evaluate`
 /// and periodic in-training evaluation ([`LocomotionEvalHooks`]).
 pub struct LocomotionEvalOutcome {
-    pub has_vel: bool,
     pub horizon: usize,
     pub eval_s: f64,
     pub summary: VecEvalSummary,
@@ -94,7 +93,6 @@ pub struct LocomotionEvalOutcome {
 }
 
 impl LocomotionEvalOutcome {
-    /// Total survived commands / worlds across the grid.
     #[must_use]
     pub fn survived(&self) -> usize {
         self.summary
@@ -102,7 +100,6 @@ impl LocomotionEvalOutcome {
             .saturating_sub(self.summary.terminated_count)
     }
 
-    /// Total simulated steps across all commands / worlds in the grid.
     #[must_use]
     pub fn total_steps(&self) -> u64 {
         self.summary.world_steps.iter().map(|&s| u64::from(s)).sum()
@@ -142,22 +139,15 @@ impl LocomotionEvalOutcome {
             self.summary.mean_episode_return,
         );
         scalars.insert("mean_step_reward".to_owned(), self.summary.mean_step_reward);
-        if self.has_vel {
-            scalars.insert("lin_vel_rmse".to_owned(), lin_rmse);
-            scalars.insert("ang_vel_rmse".to_owned(), ang_rmse);
-        }
+        scalars.insert("lin_vel_rmse".to_owned(), lin_rmse);
+        scalars.insert("ang_vel_rmse".to_owned(), ang_rmse);
         scalars.insert("eval_s".to_owned(), self.eval_s);
         for (k, &v) in &self.summary.metrics {
             scalars.insert(k.clone(), v);
         }
 
-        let vel_suffix = if self.has_vel {
-            format!(" v_rmse={lin_rmse:.3} w_rmse={ang_rmse:.3}")
-        } else {
-            String::new()
-        };
         let summary = format!(
-            "surv={survived}/{n} ({:.1}%) steps={mean_steps:.0} ret={:.2} rew={:+.4}{vel_suffix}",
+            "surv={survived}/{n} ({:.1}%) steps={mean_steps:.0} ret={:.2} rew={:+.4} v_rmse={lin_rmse:.3} w_rmse={ang_rmse:.3}",
             self.summary.survival_rate * 100.0,
             self.summary.mean_episode_return,
             self.summary.mean_step_reward,
@@ -170,7 +160,7 @@ impl LocomotionEvalOutcome {
     }
 }
 
-/// Runs one deterministic command-grid evaluation on an already-constructed `eval_env`
+/// Runs one deterministic command-grid evaluation on an already-constructed velocity `env`
 /// (`auto_reset == false`, `num_envs == grid.len()`).
 pub fn run_locomotion_grid_eval(
     env: &mut ManagerBasedRlEnv<Arc<ForestEngine>>,
@@ -187,23 +177,10 @@ pub fn run_locomotion_grid_eval(
         });
     }
     let device = env.device().clone();
-    let has_vel = env
-        .commands()
-        .first_of_type::<UniformVelocityCommand>()
-        .is_some();
-    if let TerrainCfg::Generator(gen_cfg) = &env.env_cfg().terrain
-        && gen_cfg.curriculum
-        && gen_cfg.num_rows > 1
-    {
-        env.set_terrain_level_all(gen_cfg.num_rows - 1);
-    }
-    let init_obs = if has_vel {
-        let flat: Vec<f32> = grid.iter().flat_map(|(_, c)| *c).collect();
-        let cmd_tensor = Tensor::from_data(TensorData::new(flat, [n, 3]), &device);
-        env.reset_with_velocity_commands(cmd_tensor, None)?
-    } else {
-        env.reset(None)?
-    };
+    set_max_eval_terrain_level(env);
+    let flat: Vec<f32> = grid.iter().flat_map(|(_, c)| *c).collect();
+    let cmd_tensor = Tensor::from_data(TensorData::new(flat, [n, 3]), &device);
+    let init_obs = env.reset_with_velocity_commands(cmd_tensor, None)?;
     let mut hidden = init_hidden_opt(learner, n, &device)?;
     let horizon = env.env_cfg().sim.resolved_eval_horizon();
     let mut lin_sq_sum = vec![0.0f64; n];
@@ -239,7 +216,6 @@ pub fn run_locomotion_grid_eval(
     )?;
     let eval_s = started.elapsed().as_secs_f64();
     Ok(LocomotionEvalOutcome {
-        has_vel,
         horizon,
         eval_s,
         summary,
@@ -248,9 +224,9 @@ pub fn run_locomotion_grid_eval(
     })
 }
 
-/// [`TrainingHooks`] implementation for locomotion / velocity / stairs / jump / stand-up tasks,
-/// running deterministic command-grid evaluation on a temporary environment that drops immediately
-/// after returning [`EvalReport`].
+/// [`TrainingHooks`] implementation for velocity-commanded locomotion tasks, running deterministic
+/// command-grid evaluation on a temporary environment that drops immediately after returning
+/// [`EvalReport`].
 #[derive(Clone, Default)]
 pub struct LocomotionEvalHooks {
     custom: CustomTerms,
@@ -271,7 +247,7 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for LocomotionEvalHooks
     ) -> RlResult<Option<EvalReport>> {
         surprise_rl::signal::check_interrupted()?;
         let eval_cfg = train_env.env_cfg().clone().into_play();
-        let grid = eval_command_grid(&eval_cfg);
+        let grid = eval_command_grid(&eval_cfg).map_err(|e| RlError::Invalid(e.to_string()))?;
         let mut eval_env = ManagerBasedRlEnv::with_options(
             train_env.backend().clone(),
             train_env.model().clone(),

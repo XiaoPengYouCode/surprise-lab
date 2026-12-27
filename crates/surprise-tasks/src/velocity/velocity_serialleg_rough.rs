@@ -7,6 +7,8 @@ use crate::velocity::cfg::{
     LocomotionVelocityEnvCfg, locomotion_runner_cfg, policy_critic_obs, serialleg_critic_terms,
     serialleg_policy_terms, serialleg_push_events,
 };
+use crate::velocity::driver::VelocityDriver;
+use std::sync::Arc;
 use surprise_lab::envs::manager_based_rl_env_cfg::{JointMask, SimCfg, WeightedTerm};
 use surprise_lab::envs::mdp;
 use surprise_lab::envs::mdp::commands::VelocityCommandParams;
@@ -105,6 +107,7 @@ pub fn register() {
         "Zero-mocap rough-terrain closed-chain SE3 SerialLeg velocity locomotion (blind actor + HeightScan critic)",
         "serialleg",
         runner_cfg(),
+        Arc::new(VelocityDriver),
         || Ok(env_cfg().into_env_cfg()),
     );
 }

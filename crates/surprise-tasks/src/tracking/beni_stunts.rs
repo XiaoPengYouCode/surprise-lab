@@ -2,11 +2,13 @@
 //! clearance guard and soft-landing absorption.
 
 use crate::registry;
+use crate::tracking::driver::TrackingDriver;
 use crate::tracking::mdp::commands::{MotionCommandParams, MotionSamplingCfg};
 use crate::tracking::mdp::rewards::{SoftLandingAbsorptionParams, StdParams, TermBarrierParams};
 use crate::tracking::tracking_env_cfg::{
     TrackingEnvCfg, TrackingRewardsCfg, TrackingTerminationsCfg,
 };
+use std::sync::Arc;
 use surprise_lab::envs::mdp::rewards::TorsoClearanceParams;
 use surprise_lab::envs::{EventManagerCfg, SimCfg, WeightedTerm};
 use surprise_lab::managers::{ActionManagerCfg, CurriculumManagerCfg, MetricsManagerCfg};
@@ -102,6 +104,7 @@ pub fn register() {
         "Wheeled-legged Beni stunt tracking with upper-body floor clearance guard and soft-landing absorption",
         "beni",
         runner_cfg(),
+        Arc::new(TrackingDriver),
         || Ok(env_cfg().into_env_cfg()),
     );
 }
