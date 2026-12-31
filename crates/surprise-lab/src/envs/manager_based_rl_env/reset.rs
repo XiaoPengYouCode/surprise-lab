@@ -528,7 +528,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     }
                     Tensor::from_data(TensorData::new(rows, [count, nq]), d)
                 } else {
-                    self.nominal_qpos.clone().repeat_dim(0, count)
+                    part(&self.nominal_qpos, 0, self.model.qpos()).repeat_dim(0, count)
                 };
                 let qvel = Tensor::zeros([count, self.model.qvel()], d);
                 (qpos, qvel)
@@ -613,10 +613,43 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             qpos
         };
 
+        // Append dynamic rigid object DOFs (translated by each world's env origin) when present.
+        let (qpos, qvel) = if self.scene.has_dynamic_rigid_objects() {
+            let dyn_q_width = self.scene.total_qpos() - self.model.qpos();
+            let dyn_v_width = self.scene.total_qvel() - self.model.qvel();
+            let origins = self.scene.env_origins(count, &tile_indices[..count]);
+            let mut dyn_q_blocks: Vec<(usize, Tensor<2>)> = Vec::new();
+            for obj in self.scene.rigid_objects().values() {
+                if let Some(s) = obj.slice() {
+                    let init_pos =
+                        Tensor::from_data(TensorData::new(obj.init_pos().to_vec(), [1, 3]), d);
+                    let init_quat =
+                        Tensor::from_data(TensorData::new(obj.init_quat().to_vec(), [1, 4]), d)
+                            .repeat_dim(0, count);
+                    let world_pos = origins.clone() + init_pos;
+                    dyn_q_blocks.push((s.qpos_range.start, cat(vec![world_pos, init_quat])));
+                }
+            }
+            dyn_q_blocks.sort_by_key(|(start, _)| *start);
+            let mut all_q = Vec::with_capacity(1 + dyn_q_blocks.len());
+            all_q.push(qpos);
+            all_q.extend(dyn_q_blocks.into_iter().map(|(_, t)| t));
+            debug_assert_eq!(
+                dyn_q_width,
+                all_q[1..].iter().map(|t| t.dims()[1]).sum::<usize>()
+            );
+            (
+                cat(all_q),
+                cat(vec![qvel, Tensor::zeros([count, dyn_v_width], d)]),
+            )
+        } else {
+            (qpos, qvel)
+        };
+
         Ok(EnvState {
             qpos,
             qvel,
-            warm: Tensor::zeros([count, self.model.qvel()], d),
+            warm: Tensor::zeros([count, self.scene.total_qvel()], d),
             previous: Tensor::zeros([count, action_dim], d),
             prev_previous: Tensor::zeros([count, action_dim], d),
             friction,

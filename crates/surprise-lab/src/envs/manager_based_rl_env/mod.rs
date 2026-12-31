@@ -40,7 +40,7 @@ use crate::managers::observation_manager::{ObsHistory, ObsManager};
 use crate::managers::reward_manager::{CompiledRewardTerm, RewardManager};
 use crate::managers::term_registry::{self, CompileContext, SensorUsage};
 use crate::managers::termination_manager::{CompiledTerminationTerm, TerminationManager};
-use crate::scene::{InteractiveScene, SceneData, SceneState};
+use crate::scene::{InteractiveScene, SceneData, SceneEntitiesState, SceneState};
 use crate::terrains::{GeneratedTerrain, TerrainCfg, TerrainSampler};
 use crate::utils::geometry::Kinematics;
 use crate::utils::randomization::PhysicsDrBatch;
@@ -323,12 +323,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             });
         }
         env_cfg.validate()?;
-        if env_cfg.scene.rigid_objects.iter().any(|o| !o.is_static)
-            || env_cfg.scene.articulations.len() != 1
-        {
+        if env_cfg.scene.articulations.len() != 1 {
             return Err(Error::InvalidConfig {
                 field: "scene",
-                reason: "dynamic rigid-object and multi-articulation simulation is not yet supported; scene must declare exactly 1 articulation and only static rigid_objects".into(),
+                reason: "multi-articulation simulation is not yet supported; scene must declare exactly 1 articulation".into(),
             });
         }
         let active_entity_name = env_cfg
@@ -525,13 +523,23 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let kin = Kinematics::new(&model, device)?;
         let clearance_targets = compile_clearance_targets(&model, device);
         let nominal_z = model.nominal_standing_z();
-        let mut q0 = vec![0.0f32; model.qpos()];
+        let total_qpos = scene.total_qpos();
+        let total_qvel = scene.total_qvel();
+        let mut q0 = vec![0.0f32; total_qpos];
         q0[2] = nominal_z as f32;
         q0[3] = 1.0;
-        for (dst, &src) in q0[7..].iter_mut().zip(&model.offset) {
+        for (dst, &src) in q0[7..model.qpos()].iter_mut().zip(&model.offset) {
             *dst = src as f32;
         }
-        let nominal_qpos = Tensor::from_data(TensorData::new(q0, [1, model.qpos()]), device);
+        for obj in scene.rigid_objects().values() {
+            if let Some(s) = obj.slice() {
+                let pos = obj.init_pos();
+                let quat = obj.init_quat();
+                q0[s.qpos_range.start..s.qpos_range.start + 3].copy_from_slice(&pos);
+                q0[s.qpos_range.start + 3..s.qpos_range.start + 7].copy_from_slice(&quat);
+            }
+        }
+        let nominal_qpos = Tensor::from_data(TensorData::new(q0, [1, total_qpos]), device);
         let soft_lo = param_row(&model.soft[0], device);
         let soft_hi = param_row(&model.soft[1], device);
         let max_episode_steps = max_episode_steps_from_cfg(&env_cfg);
@@ -539,8 +547,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
         let placeholder_state = EnvState {
             qpos: nominal_qpos.clone().repeat_dim(0, num_envs),
-            qvel: Tensor::zeros([num_envs, model.qvel()], device),
-            warm: Tensor::zeros([num_envs, model.qvel()], device),
+            qvel: Tensor::zeros([num_envs, total_qvel], device),
+            warm: Tensor::zeros([num_envs, total_qvel], device),
             previous: Tensor::zeros([num_envs, actions.action_dim()], device),
             prev_previous: Tensor::zeros([num_envs, actions.action_dim()], device),
             friction: Tensor::ones([num_envs], device) * 0.75,
@@ -671,6 +679,69 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     #[must_use]
     pub fn scene(&self) -> &InteractiveScene {
         &self.scene
+    }
+
+    /// Returns per-environment origin coordinates `[N, 3]` from [`InteractiveScene::env_origins`].
+    #[must_use]
+    pub fn env_origins(&self) -> Tensor<2> {
+        self.scene
+            .env_origins(self.num_envs, &self.state.terrain_tiles)
+    }
+
+    /// Exports a unified Isaac Lab-aligned snapshot of all scene entities (articulations +
+    /// dynamic rigid objects).
+    pub fn get_scene_state(&self, is_relative: bool) -> Result<SceneEntitiesState> {
+        let origins = is_relative.then(|| self.env_origins());
+        self.scene.get_state(
+            &self.state.qpos,
+            &self.state.qvel,
+            origins.as_ref(),
+            is_relative,
+        )
+    }
+
+    /// Restores scene entities from a [`SceneEntitiesState`] snapshot for all environments
+    /// (`env_ids == None`) or a subset (`env_ids == Some(ids)`), and re-synchronizes sensors.
+    pub fn reset_to_scene_state(
+        &mut self,
+        state: &SceneEntitiesState,
+        env_ids: Option<&[usize]>,
+        is_relative: bool,
+    ) -> Result<()> {
+        let origins = is_relative.then(|| self.env_origins());
+        let (qpos, qvel) = self.scene.apply_state(
+            state,
+            self.state.qpos.clone(),
+            self.state.qvel.clone(),
+            env_ids,
+            origins.as_ref(),
+            is_relative,
+        )?;
+        self.state.qpos = qpos;
+        self.state.qvel = qvel;
+        let reset_key = self.next_reset_key().child(rng_salts::RESET_SENSORS);
+        let noisy = self.mode == Mode::Train;
+        self.scene_state = match env_ids {
+            None => self
+                .scene
+                .reset(&self.state.qpos, &self.state.qvel, noisy, reset_key)?,
+            Some(ids) => {
+                let mut done_vec = vec![false; self.num_envs];
+                for &id in ids {
+                    done_vec[id] = true;
+                }
+                let prev = std::mem::take(&mut self.scene_state);
+                self.scene.reset_subset(
+                    &self.state.qpos,
+                    &self.state.qvel,
+                    &done_vec,
+                    noisy,
+                    reset_key,
+                    prev,
+                )?
+            }
+        };
+        Ok(())
     }
 
     #[must_use]

@@ -316,19 +316,25 @@ pub fn build_shared_runtime(
         p.apply_cameras_to_model(&mut engine_model)?;
     }
     let com_body = if let Some(p) = &profile {
-        p.robot.com_body.as_str()
+        p.robot.com_body.clone()
     } else {
-        default_com_body(&engine_model)?
+        default_com_body(&engine_model)?.to_owned()
     };
-    let layout = Layout::from_model(&engine_model, com_body)?;
-    let forest = Arc::new(ForestEngine::from_model(&device, &engine_model, &layout)?);
-    let base = RobotSpec::from_engine_model(&engine_model, &layout, &[])?;
+    let robot_layout = Layout::from_model(&engine_model, &com_body)?;
+    let base = RobotSpec::from_engine_model(&engine_model, &robot_layout, &[])?;
     let robot_spec = if let Some(p) = &profile {
         base.with_profile(p)?
     } else {
         base
     };
     let model = Model::from_spec(&robot_spec)?;
+    crate::scene::inject_scene_entities(&mut engine_model, &env_cfg.scene)?;
+    let layout = if env_cfg.scene.rigid_objects.is_empty() {
+        robot_layout
+    } else {
+        Layout::from_model(&engine_model, &com_body)?
+    };
+    let forest = Arc::new(ForestEngine::from_model(&device, &engine_model, &layout)?);
     Ok(SharedRuntime {
         device,
         engine_model,

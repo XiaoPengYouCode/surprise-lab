@@ -9,7 +9,8 @@
 
 use crate::assets::Model;
 use crate::scene::{
-    ArticulationView, InteractiveSceneCfg, RigidObjectView, build_scene_render_context_with_robot,
+    ArticulationView, EntitySlice, InteractiveSceneCfg, RigidObjectShape, RigidObjectView,
+    SCENE_GROUP_ROBOT, SceneEntitiesState, build_scene_render_context_with_robot,
 };
 use crate::sensors::{
     ContactSensor, ContactSensorData, ContactSensorMeta, Imu, ImuData, ImuSensorMeta, RayCaster,
@@ -18,12 +19,14 @@ use crate::sensors::{
 };
 use crate::terrains::{GeneratedTerrain, TerrainSampler};
 use crate::utils::BodyPoseKinematics;
+use crate::utils::geometry::cat;
 use crate::{Error, Result};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use surprise_engine::{RayPose, RenderContext};
+use surprise_engine::{RayGeom, RayPose, RenderContext};
 use surprise_kernel::random::Key;
+use surprise_model::GeomType;
 
 /// Per-step snapshot of all sensor outputs in an [`InteractiveScene`].
 #[derive(Clone, Default)]
@@ -166,6 +169,9 @@ pub struct InteractiveScene {
     sensors: BTreeMap<String, Box<dyn Sensor>>,
     body_kinematics: Option<BodyPoseKinematics>,
     has_robot_render_geoms: bool,
+    total_qpos: usize,
+    total_qvel: usize,
+    total_bodies: usize,
     control_dt: f64,
     device: Device,
 }
@@ -193,6 +199,69 @@ impl InteractiveScene {
             .primary_articulation()
             .map_or("robot", |a| a.name.as_str());
 
+        // Assign deterministic DOF/body slices: primary articulation first, then dynamic rigid objects.
+        let mut next_body = 1 + model.links.len();
+        let mut next_qpos = model.qpos();
+        let mut next_qvel = model.qvel();
+
+        let primary_slice = EntitySlice {
+            body_range: 1..next_body,
+            qpos_range: 0..next_qpos,
+            qvel_range: 0..next_qvel,
+        };
+        let articulations: BTreeMap<String, ArticulationView> = cfg
+            .articulations
+            .iter()
+            .map(|a| {
+                (
+                    a.name.clone(),
+                    ArticulationView::from_model(a, model, primary_slice.clone()),
+                )
+            })
+            .collect();
+
+        let mut rigid_objects = BTreeMap::new();
+        let mut dynamic_qpos_starts = Vec::new();
+        let mut dynamic_rigid_ray_geoms = Vec::new();
+        for obj in &cfg.rigid_objects {
+            let slice = if obj.is_static {
+                None
+            } else {
+                let s = EntitySlice {
+                    body_range: next_body..(next_body + 1),
+                    qpos_range: next_qpos..(next_qpos + 7),
+                    qvel_range: next_qvel..(next_qvel + 6),
+                };
+                dynamic_qpos_starts.push(next_qpos);
+                let (kind, size) = match obj.shape {
+                    RigidObjectShape::Box { half_extents } => (GeomType::Box, half_extents),
+                    RigidObjectShape::Sphere { radius } => (GeomType::Sphere, [radius, 0.0, 0.0]),
+                    RigidObjectShape::Cylinder {
+                        radius,
+                        half_height,
+                    } => (GeomType::Cylinder, [radius, half_height, 0.0]),
+                };
+                dynamic_rigid_ray_geoms.push(RayGeom {
+                    kind,
+                    body: next_body,
+                    pos: [0.0; 3],
+                    quat: [1.0, 0.0, 0.0, 0.0],
+                    size,
+                    rbound: 0.0,
+                    group: SCENE_GROUP_ROBOT,
+                    dataid: -1,
+                });
+                next_body += 1;
+                next_qpos += 7;
+                next_qvel += 6;
+                Some(s)
+            };
+            rigid_objects.insert(obj.name.clone(), RigidObjectView::from_cfg(obj, slice));
+        }
+        let total_bodies = next_body;
+        let total_qpos = next_qpos;
+        let total_qvel = next_qvel;
+
         let needs_rc = cfg.sensors.iter().any(|s| {
             matches!(
                 s.cfg,
@@ -204,20 +273,22 @@ impl InteractiveScene {
             SensorCfg::RayCasterCamera(c) => c.target.includes_robot(),
             _ => false,
         });
-        let has_robot_render_geoms = any_sensor_needs_dynamic && !model.render_geoms.is_empty();
+        let has_dynamic_geoms =
+            !model.render_geoms.is_empty() || !dynamic_rigid_ray_geoms.is_empty();
+        let has_robot_render_geoms = any_sensor_needs_dynamic && has_dynamic_geoms;
         let render_context = if needs_rc {
-            let (robot_geoms, robot_meshes) = if has_robot_render_geoms {
-                (
-                    model.render_geoms.as_slice(),
-                    model.render_meshes.as_slice(),
-                )
+            let mut dyn_geoms = Vec::new();
+            let robot_meshes = if has_robot_render_geoms {
+                dyn_geoms.extend_from_slice(&model.render_geoms);
+                dyn_geoms.extend_from_slice(&dynamic_rigid_ray_geoms);
+                model.render_meshes.as_slice()
             } else {
-                (&[][..], &[][..])
+                &[][..]
             };
             Some(Arc::new(build_scene_render_context_with_robot(
                 generated_terrain.as_ref(),
                 &cfg.rigid_objects,
-                robot_geoms,
+                &dyn_geoms,
                 robot_meshes,
                 &[],
                 device,
@@ -226,21 +297,10 @@ impl InteractiveScene {
             None
         };
         let body_kinematics = if has_robot_render_geoms {
-            Some(BodyPoseKinematics::new(model, device)?)
+            Some(BodyPoseKinematics::new(model, dynamic_qpos_starts, device)?)
         } else {
             None
         };
-
-        let articulations = cfg
-            .articulations
-            .iter()
-            .map(|a| (a.name.clone(), ArticulationView::from_model(a, model)))
-            .collect();
-        let rigid_objects = cfg
-            .rigid_objects
-            .iter()
-            .map(|o| (o.name.clone(), RigidObjectView::from_cfg(o)))
-            .collect();
 
         let mut sensors: BTreeMap<String, Box<dyn Sensor>> = BTreeMap::new();
         for entry in &cfg.sensors {
@@ -295,9 +355,200 @@ impl InteractiveScene {
             sensors,
             body_kinematics,
             has_robot_render_geoms,
+            total_qpos,
+            total_qvel,
+            total_bodies,
             control_dt,
             device: device.clone(),
         })
+    }
+
+    /// Total generalized position width across primary articulation + dynamic rigid objects.
+    #[must_use]
+    pub fn total_qpos(&self) -> usize {
+        self.total_qpos
+    }
+
+    /// Total generalized velocity width across primary articulation + dynamic rigid objects.
+    #[must_use]
+    pub fn total_qvel(&self) -> usize {
+        self.total_qvel
+    }
+
+    /// Total engine body count (`1` world + robot links + dynamic rigid objects).
+    #[must_use]
+    pub fn total_bodies(&self) -> usize {
+        self.total_bodies
+    }
+
+    /// True if the scene contains at least one dynamic (`is_static == false`) rigid object.
+    #[must_use]
+    pub fn has_dynamic_rigid_objects(&self) -> bool {
+        self.rigid_objects.values().any(|o| !o.is_static())
+    }
+
+    /// Computes per-environment origin coordinates `[N, 3]` on `self.device` from `terrain_tiles`
+    /// (falling back to `[0, 0, 0]` per world on flat terrain).
+    #[must_use]
+    pub fn env_origins(&self, num_envs: usize, terrain_tiles: &[usize]) -> Tensor<2> {
+        let Some(spawns) = self
+            .generated_terrain
+            .as_ref()
+            .filter(|t| !t.spawns.is_empty())
+            .map(|t| &t.spawns)
+        else {
+            return Tensor::zeros([num_envs, 3], &self.device);
+        };
+        let mut data = Vec::with_capacity(num_envs * 3);
+        for w in 0..num_envs {
+            let tile = terrain_tiles.get(w).copied().unwrap_or(0) % spawns.len();
+            let s = spawns[tile];
+            data.extend_from_slice(&[s[0] as f32, s[1] as f32, s[2] as f32]);
+        }
+        Tensor::from_data(TensorData::new(data, [num_envs, 3]), &self.device)
+    }
+
+    /// Exports a unified Isaac Lab-aligned snapshot of all articulations and dynamic rigid
+    /// objects in the scene.
+    ///
+    /// When `is_relative` is `true` and `env_origins` is `Some`, each entity's root position is
+    /// expressed relative to its environment origin.
+    pub fn get_state(
+        &self,
+        qpos: &Tensor<2>,
+        qvel: &Tensor<2>,
+        env_origins: Option<&Tensor<2>>,
+        is_relative: bool,
+    ) -> Result<SceneEntitiesState> {
+        let [nq_n, nq] = qpos.dims();
+        let [nv_n, nv] = qvel.dims();
+        if nq_n != nv_n || nq < self.total_qpos || nv < self.total_qvel {
+            return Err(Error::ShapeMismatch {
+                context: "InteractiveScene::get_state",
+                expected: format!(
+                    "qpos [N, >={}], qvel [N, >={}]",
+                    self.total_qpos, self.total_qvel
+                ),
+                actual: format!("qpos [{nq_n}, {nq}], qvel [{nv_n}, {nv}]"),
+            });
+        }
+        let mut articulations = BTreeMap::new();
+        for (name, art) in &self.articulations {
+            articulations.insert(
+                name.clone(),
+                art.extract_state(qpos, qvel, env_origins, is_relative),
+            );
+        }
+        let mut rigid_objects = BTreeMap::new();
+        for (name, obj) in &self.rigid_objects {
+            if let Some(st) = obj.extract_state(qpos, qvel, env_origins, is_relative) {
+                rigid_objects.insert(name.clone(), st);
+            }
+        }
+        Ok(SceneEntitiesState {
+            articulations,
+            rigid_objects,
+        })
+    }
+
+    /// Applies a [`SceneEntitiesState`] snapshot onto `(qpos, qvel)` for all environments
+    /// (`env_ids == None`) or a subset (`env_ids == Some(ids)`), matching Isaac Lab's
+    /// `InteractiveScene.reset_to(state, env_ids, is_relative)`.
+    pub fn apply_state(
+        &self,
+        state: &SceneEntitiesState,
+        qpos: Tensor<2>,
+        qvel: Tensor<2>,
+        env_ids: Option<&[usize]>,
+        env_origins: Option<&Tensor<2>>,
+        is_relative: bool,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        let [n, nq] = qpos.dims();
+        let [nv_n, nv] = qvel.dims();
+        if n != nv_n || nq < self.total_qpos || nv < self.total_qvel {
+            return Err(Error::ShapeMismatch {
+                context: "InteractiveScene::apply_state",
+                expected: format!(
+                    "qpos [N, >={}], qvel [N, >={}]",
+                    self.total_qpos, self.total_qvel
+                ),
+                actual: format!("qpos [{n}, {nq}], qvel [{nv_n}, {nv}]"),
+            });
+        }
+
+        let mut q_blocks: Vec<(usize, Tensor<2>)> = Vec::new();
+        let mut v_blocks: Vec<(usize, Tensor<2>)> = Vec::new();
+
+        for (name, art) in &self.articulations {
+            let s = art.slice();
+            let (q_seg, v_seg) = if let Some(st) = state.articulations.get(name) {
+                let mut root_pos = st.root_pose.clone().slice_dim(1, 0..3);
+                if is_relative && let Some(origins) = env_origins {
+                    root_pos = root_pos + origins.clone();
+                }
+                let root_quat = st.root_pose.clone().slice_dim(1, 3..7);
+                (
+                    cat(vec![root_pos, root_quat, st.joint_position.clone()]),
+                    cat(vec![st.root_velocity.clone(), st.joint_velocity.clone()]),
+                )
+            } else {
+                (
+                    qpos.clone().slice_dim(1, s.qpos_range.clone()),
+                    qvel.clone().slice_dim(1, s.qvel_range.clone()),
+                )
+            };
+            q_blocks.push((s.qpos_range.start, q_seg));
+            v_blocks.push((s.qvel_range.start, v_seg));
+        }
+
+        for (name, obj) in &self.rigid_objects {
+            let Some(s) = obj.slice() else {
+                continue;
+            };
+            let (q_seg, v_seg) = if let Some(st) = state.rigid_objects.get(name) {
+                let mut root_pos = st.root_pose.clone().slice_dim(1, 0..3);
+                if is_relative && let Some(origins) = env_origins {
+                    root_pos = root_pos + origins.clone();
+                }
+                let root_quat = st.root_pose.clone().slice_dim(1, 3..7);
+                (cat(vec![root_pos, root_quat]), st.root_velocity.clone())
+            } else {
+                (
+                    qpos.clone().slice_dim(1, s.qpos_range.clone()),
+                    qvel.clone().slice_dim(1, s.qvel_range.clone()),
+                )
+            };
+            q_blocks.push((s.qpos_range.start, q_seg));
+            v_blocks.push((s.qvel_range.start, v_seg));
+        }
+
+        q_blocks.sort_by_key(|(start, _)| *start);
+        v_blocks.sort_by_key(|(start, _)| *start);
+        let packed_q = cat(q_blocks.into_iter().map(|(_, t)| t).collect());
+        let packed_v = cat(v_blocks.into_iter().map(|(_, t)| t).collect());
+
+        let Some(ids) = env_ids else {
+            return Ok((packed_q, packed_v));
+        };
+        let mut mask_vec = vec![false; n];
+        for &id in ids {
+            if id >= n {
+                return Err(Error::IndexOutOfRange {
+                    context: "InteractiveScene::apply_state env_ids",
+                    index: id,
+                    len: n,
+                });
+            }
+            mask_vec[id] = true;
+        }
+        let dev = qpos.device();
+        let mask_1d: Tensor<1, Bool> = Tensor::from_data(TensorData::new(mask_vec, [n]), &dev);
+        let mask_q = mask_1d.clone().unsqueeze_dim::<2>(1).expand([n, nq]);
+        let mask_v = mask_1d.unsqueeze_dim::<2>(1).expand([n, nv]);
+        Ok((
+            qpos.mask_where(mask_q, packed_q),
+            qvel.mask_where(mask_v, packed_v),
+        ))
     }
 
     #[must_use]
@@ -440,12 +691,26 @@ impl InteractiveScene {
     }
 
     /// Retains only sensors whose canonical names are present in `active`, pruning dead sensors
-    /// before simulation begins so unused sensors incur zero runtime cost.
+    /// and releasing GPU resources (`render_context`, `body_kinematics`) that are no longer
+    /// referenced by any surviving sensor.
     ///
     /// Returns the number of pruned sensors.
     pub fn retain_sensors(&mut self, active: &std::collections::BTreeSet<String>) -> usize {
         let before = self.sensors.len();
         self.sensors.retain(|name, _| active.contains(name));
+        let has_ray_sensor = self.sensors.values().any(|s| {
+            matches!(
+                s.meta(),
+                SensorMeta::RayCaster { .. } | SensorMeta::RayCasterCamera(_)
+            )
+        });
+        if !has_ray_sensor {
+            self.render_context = None;
+        }
+        if !has_ray_sensor || !self.sensors.values().any(|s| s.needs_dynamic_ray_pose()) {
+            self.body_kinematics = None;
+            self.has_robot_render_geoms = false;
+        }
         before - self.sensors.len()
     }
 
@@ -1227,7 +1492,7 @@ mod tests {
         assert!(matches!(
             InteractiveScene::compile(&dup_cfg, &model, None, None, dt, &device),
             Err(Error::DuplicateName {
-                kind: "sensor",
+                kind: "scene entity",
                 ref name,
             }) if name == "contact_feet"
         ));
@@ -1713,6 +1978,209 @@ mod tests {
         let wall = dyn_scene.rigid_object("wall").ok_or("missing wall")?;
         assert!(wall.is_static());
         assert_eq!(wall.init_pos(), [3.0, 0.0, 1.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn unified_namespace_rejects_sensor_colliding_with_entity() {
+        let cfg = InteractiveSceneCfg::single_robot()
+            .with_sensor("robot", SensorCfg::Imu(ImuCfg::default()));
+        assert!(matches!(
+            cfg.validate(),
+            Err(Error::DuplicateName {
+                kind: "scene entity",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn retain_sensors_releases_unused_render_context_and_body_kinematics() -> TestResult {
+        use crate::sensors::{
+            GridOrdering, GridPatternCfg, OffsetCfg, RayAlignment, RayCasterCfg, RayCasterTarget,
+            RayPatternCfg,
+        };
+        use std::collections::BTreeSet;
+
+        let device = Device::flex();
+        let model = Model::new()?;
+        let mut cfg = InteractiveSceneCfg::single_robot()
+            .with_sensor("imu", SensorCfg::Imu(ImuCfg::default()))
+            .with_ray_caster(
+                "dyn_rc",
+                RayCasterCfg {
+                    body_name: None,
+                    camera_name: None,
+                    offset: OffsetCfg::default(),
+                    ray_alignment: RayAlignment::Base,
+                    pattern: RayPatternCfg::Grid(GridPatternCfg {
+                        resolution: 0.5,
+                        size: [1.0, 1.0],
+                        direction: [0.0, 0.0, -1.0],
+                        ordering: GridOrdering::Xy,
+                    }),
+                    max_distance: 5.0,
+                    drift_range: [0.0, 0.0],
+                    update_period: 0.0,
+                    exclude_self_body: true,
+                    compute_normals: false,
+                    target: RayCasterTarget::All,
+                },
+            );
+        cfg.upsert_rigid_object(crate::scene::RigidObjectCfg {
+            name: "cube".into(),
+            shape: RigidObjectShape::Box {
+                half_extents: [0.1, 0.1, 0.1],
+            },
+            init_pos: [1.0, 0.0, 0.5],
+            init_quat: [1.0, 0.0, 0.0, 0.0],
+            is_static: false,
+            mass: 1.0,
+        });
+
+        let mut scene = InteractiveScene::compile(&cfg, &model, None, None, 0.02, &device)?;
+        assert!(scene.render_context().is_some());
+        assert!(scene.needs_dynamic_ray_pose());
+
+        let keep: BTreeSet<String> = ["imu".to_owned()].into_iter().collect();
+        assert_eq!(scene.retain_sensors(&keep), 1);
+        assert!(scene.render_context().is_none());
+        assert!(!scene.needs_dynamic_ray_pose());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_entity_scene_state_env_origins_and_dynamic_rigid_raycast() -> TestResult {
+        use crate::scene::RigidObjectCfg;
+        use crate::sensors::{
+            GridOrdering, GridPatternCfg, OffsetCfg, RayAlignment, RayCasterCfg, RayCasterTarget,
+            RayPatternCfg,
+        };
+        use crate::terrains::TerrainGeometry;
+
+        let device = Device::flex();
+        let model = Model::new()?;
+        let terrain_cfg = GeneratedTerrain {
+            geometry: TerrainGeometry::HeightField {
+                nrow: 3,
+                ncol: 3,
+                size: [4.0, 4.0, 1.0, 0.1],
+                pos: [0.0, 0.0, 0.0],
+                data: vec![0.0; 9],
+            },
+            spawns: vec![[0.0, 0.0, 0.0], [2.0, -1.0, 0.5]],
+        };
+        let mut cfg = InteractiveSceneCfg::single_robot().with_ray_caster(
+            "front_ray",
+            RayCasterCfg {
+                body_name: None,
+                camera_name: None,
+                offset: OffsetCfg::default(),
+                ray_alignment: RayAlignment::Base,
+                pattern: RayPatternCfg::Grid(GridPatternCfg {
+                    resolution: 0.02,
+                    size: [0.02, 0.02],
+                    direction: [1.0, 0.0, 0.0],
+                    ordering: GridOrdering::Xy,
+                }),
+                max_distance: 5.0,
+                drift_range: [0.0, 0.0],
+                update_period: 0.0,
+                exclude_self_body: true,
+                compute_normals: false,
+                target: RayCasterTarget::All,
+            },
+        );
+        cfg.upsert_rigid_object(RigidObjectCfg {
+            name: "table".into(),
+            shape: RigidObjectShape::Box {
+                half_extents: [0.2, 0.2, 0.2],
+            },
+            init_pos: [4.0, 0.0, 0.8],
+            init_quat: [1.0, 0.0, 0.0, 0.0],
+            is_static: true,
+            mass: 0.0,
+        });
+        cfg.upsert_rigid_object(RigidObjectCfg {
+            name: "cube".into(),
+            shape: RigidObjectShape::Box {
+                half_extents: [0.15, 0.30, 0.60],
+            },
+            init_pos: [1.0, 0.0, 0.8],
+            init_quat: [1.0, 0.0, 0.0, 0.0],
+            is_static: false,
+            mass: 1.5,
+        });
+
+        let scene =
+            InteractiveScene::compile(&cfg, &model, None, Some(terrain_cfg), 0.02, &device)?;
+        assert_eq!(scene.total_qpos(), model.qpos() + 7);
+        assert_eq!(scene.total_qvel(), model.qvel() + 6);
+        assert_eq!(scene.total_bodies(), 1 + model.links.len() + 1);
+        assert!(scene.has_dynamic_rigid_objects());
+        assert!(scene.needs_dynamic_ray_pose());
+
+        let origins = scene.env_origins(2, &[0, 1]);
+        let orig_v = floats(origins.clone())?;
+        assert_eq!(orig_v, vec![0.0, 0.0, 0.0, 2.0, -1.0, 0.5]);
+
+        // World 0: robot at (0,0,z), cube at x=1.0 -> hit distance = 1.0 - 0.15 = 0.85m.
+        // World 1: robot at (0,0,z), cube at x=1.8 -> hit distance = 1.8 - 0.15 = 1.65m.
+        let robot_q = floats(standing_qpos(&model, 2, 0.0, &device))?;
+        let nq_r = model.qpos();
+        let mut full_q = Vec::with_capacity(2 * scene.total_qpos());
+        full_q.extend_from_slice(&robot_q[..nq_r]);
+        full_q.extend_from_slice(&[1.0, 0.0, 0.8, 1.0, 0.0, 0.0, 0.0]);
+        full_q.extend_from_slice(&robot_q[nq_r..]);
+        full_q.extend_from_slice(&[1.8, 0.0, 0.8, 1.0, 0.0, 0.0, 0.0]);
+        let qpos = Tensor::from_data(TensorData::new(full_q, [2, scene.total_qpos()]), &device);
+        let qvel = Tensor::zeros([2, scene.total_qvel()], &device);
+
+        let st = scene.reset(&qpos, &qvel, false, Key::seed(9))?;
+        let dists = floats(
+            st.data
+                .ray_caster(Some("front_ray"))
+                .ok_or("missing front_ray")?
+                .distances
+                .clone(),
+        )?;
+        assert!(
+            (dists[0] - 0.85).abs() < 0.02,
+            "world 0 dynamic cube hit mismatch: {}",
+            dists[0]
+        );
+        assert!(
+            (dists[4] - 1.65).abs() < 0.02,
+            "world 1 dynamic cube hit mismatch: {}",
+            dists[4]
+        );
+
+        // Unified get_state(is_relative=true) & apply_state(env_ids=Some(&[1]), is_relative=true) round-trip.
+        let rel_state = scene.get_state(&qpos, &qvel, Some(&origins), true)?;
+        assert!(rel_state.articulations.contains_key("robot"));
+        assert!(rel_state.rigid_objects.contains_key("cube"));
+        assert!(!rel_state.rigid_objects.contains_key("table"));
+        let cube_rel = floats(rel_state.rigid_objects["cube"].root_pose.clone())?;
+        // World 1 cube world pos (1.8, 0, 0.8) - origin (2.0, -1.0, 0.5) = (-0.2, 1.0, 0.3).
+        assert!((cube_rel[7] - (-0.2)).abs() < 1e-5);
+        assert!((cube_rel[8] - 1.0).abs() < 1e-5);
+        assert!((cube_rel[9] - 0.3).abs() < 1e-5);
+
+        let (restored_q, _) = scene.apply_state(
+            &rel_state,
+            Tensor::zeros([2, scene.total_qpos()], &device),
+            qvel.clone(),
+            Some(&[1]),
+            Some(&origins),
+            true,
+        )?;
+        let rq = floats(restored_q)?;
+        let w1_cube_off = scene.total_qpos() + nq_r;
+        // World 0 stayed zero, world 1 restored exact cube world position (1.8, 0.0, 0.8).
+        assert_eq!(rq[nq_r], 0.0);
+        assert!((rq[w1_cube_off] - 1.8).abs() < 1e-5);
+        assert!((rq[w1_cube_off + 1] - 0.0).abs() < 1e-5);
+        assert!((rq[w1_cube_off + 2] - 0.8).abs() < 1e-5);
         Ok(())
     }
 }

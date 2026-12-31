@@ -688,7 +688,6 @@ impl InteractiveSceneCfg {
             )?;
         }
 
-        let mut seen_sensors = BTreeSet::new();
         for entry in &self.sensors {
             if entry.name.trim().is_empty() {
                 return Err(Error::InvalidConfig {
@@ -696,9 +695,9 @@ impl InteractiveSceneCfg {
                     reason: "sensor name must be non-empty".into(),
                 });
             }
-            if !seen_sensors.insert(entry.name.as_str()) {
+            if !seen.insert(entry.name.as_str()) {
                 return Err(Error::DuplicateName {
-                    kind: "sensor",
+                    kind: "scene entity",
                     name: entry.name.clone(),
                 });
             }

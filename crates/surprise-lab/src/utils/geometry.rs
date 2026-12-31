@@ -311,19 +311,20 @@ impl Kinematics {
 }
 
 /// Batched forward kinematics producing [`surprise_engine::RayPose`] (`xpos: [N, nb, 3]`,
-/// `xquat: [N, nb, 4]`) for all bodies (`0 = world`, `1..=num_links = links`) on a non-autodiff
-/// device for dynamic scene ray-casting.
+/// `xquat: [N, nb, 4]`) for all bodies (`0 = world`, `1..=num_links = robot links`, followed by
+/// any dynamic rigid object free bodies) on a non-autodiff device for dynamic scene ray-casting.
 #[derive(Clone)]
 pub struct BodyPoseKinematics {
     joints: usize,
     num_links: usize,
     layers: Vec<Layer>,
+    dynamic_qpos_starts: Vec<usize>,
     base_dev: Device,
     world_quat: Tensor<3>,
 }
 
 impl BodyPoseKinematics {
-    pub fn new(model: &Model, device: &Device) -> Result<Self> {
+    pub fn new(model: &Model, dynamic_qpos_starts: Vec<usize>, device: &Device) -> Result<Self> {
         let base_dev = device.clone().without_autodiff();
         let num_links = model.links.len();
         let all_links: Vec<usize> = (0..num_links).collect();
@@ -336,6 +337,7 @@ impl BodyPoseKinematics {
             joints: model.joints(),
             num_links,
             layers,
+            dynamic_qpos_starts,
             base_dev,
             world_quat,
         })
@@ -366,11 +368,23 @@ impl BodyPoseKinematics {
                 &cat(vec![theta.clone().cos(), theta.sin() * layer.axis.clone()]),
             );
         }
-        let world_pos = Tensor::zeros([n, 1, 3], &self.base_dev);
-        let world_quat = self.world_quat.clone().repeat_dim(0, n);
+        let mut xpos_parts = Vec::with_capacity(2 + self.dynamic_qpos_starts.len());
+        let mut xquat_parts = Vec::with_capacity(2 + self.dynamic_qpos_starts.len());
+        xpos_parts.push(Tensor::zeros([n, 1, 3], &self.base_dev));
+        xquat_parts.push(self.world_quat.clone().repeat_dim(0, n));
+        xpos_parts.push(pos);
+        xquat_parts.push(q);
+        for &q_start in &self.dynamic_qpos_starts {
+            let obj_pos = part(&qpos_b, q_start, 3).unsqueeze_dim::<3>(1);
+            let obj_q_raw = part(&qpos_b, q_start + 3, 4);
+            let obj_q = (obj_q_raw.clone() / obj_q_raw.square().sum_dim(1).clamp_min(1e-40).sqrt())
+                .unsqueeze_dim::<3>(1);
+            xpos_parts.push(obj_pos);
+            xquat_parts.push(obj_q);
+        }
         surprise_engine::RayPose {
-            xpos: Tensor::cat(vec![world_pos, pos], 1),
-            xquat: Tensor::cat(vec![world_quat, q], 1),
+            xpos: Tensor::cat(xpos_parts, 1),
+            xquat: Tensor::cat(xquat_parts, 1),
         }
     }
 }

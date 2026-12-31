@@ -68,7 +68,7 @@ fn push_boxes_mesh_geom(
         quat: [1.0, 0.0, 0.0, 0.0],
         size: [1.0; 3],
         rbound: 0.0,
-        group: 0,
+        group: SCENE_GROUP_TERRAIN,
         dataid: mesh_id,
     });
     Ok(())
@@ -84,8 +84,8 @@ pub fn build_scene_render_context(
     build_scene_render_context_with_robot(terrain, rigid_objects, &[], &[], extra_geoms, device)
 }
 
-/// Compiles scene terrain, static rigid objects, and dynamic robot link geoms/meshes into a
-/// batched [`RenderContext`].
+/// Compiles scene terrain, static rigid objects, and dynamic robot/rigid-object geoms/meshes into
+/// a batched [`RenderContext`].
 pub fn build_scene_render_context_with_robot(
     terrain: Option<&GeneratedTerrain>,
     rigid_objects: &[RigidObjectCfg],
@@ -123,7 +123,7 @@ pub fn build_scene_render_context_with_robot(
                     quat: [1.0, 0.0, 0.0, 0.0],
                     size: [size[0] as f32, size[1] as f32, size[2] as f32],
                     rbound: 0.0,
-                    group: 0,
+                    group: SCENE_GROUP_TERRAIN,
                     dataid: hf_id,
                 });
             }
@@ -136,7 +136,7 @@ pub fn build_scene_render_context_with_robot(
                     quat: [1.0, 0.0, 0.0, 0.0],
                     size: [0.0, 0.0, 1.0],
                     rbound: 0.0,
-                    group: 0,
+                    group: SCENE_GROUP_TERRAIN,
                     dataid: -1,
                 });
             }
@@ -164,7 +164,7 @@ pub fn build_scene_render_context_with_robot(
                         hfield.size[2] as f32,
                     ],
                     rbound: 0.0,
-                    group: 0,
+                    group: SCENE_GROUP_TERRAIN,
                     dataid: hf_id,
                 });
                 push_boxes_mesh_geom(&boxes.boxes, &mut meshes, &mut geoms)?;
@@ -178,7 +178,7 @@ pub fn build_scene_render_context_with_robot(
                 quat: [1.0, 0.0, 0.0, 0.0],
                 size: [0.0, 0.0, 0.0],
                 rbound: 0.0,
-                group: 0,
+                group: SCENE_GROUP_TERRAIN,
                 dataid: -1,
             });
         }
