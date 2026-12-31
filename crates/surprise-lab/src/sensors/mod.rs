@@ -28,8 +28,8 @@ pub use ray_caster::{
     BpearlPatternCfg, CameraConvention, CameraDataType, CompiledRayPattern, DepthClippingBehavior,
     GridOrdering, GridPatternCfg, LidarPatternCfg, PinholeCameraPatternCfg, RayAlignment,
     RayCaster, RayCasterCamera, RayCasterCameraCfg, RayCasterCameraData, RayCasterCameraState,
-    RayCasterCfg, RayCasterData, RayCasterState, RayCasterTarget, RayPatternCfg, compile_pattern,
-    convention_to_opengl_quat,
+    RayCasterCfg, RayCasterData, RayCasterState, RayCasterTarget, RayPatternCfg, SCENE_GROUP_ROBOT,
+    SCENE_GROUP_STATIC, SCENE_GROUP_TERRAIN, compile_pattern, convention_to_opengl_quat,
 };
 
 use crate::Result;

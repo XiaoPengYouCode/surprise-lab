@@ -5,6 +5,13 @@ use crate::sensors::ray_caster::patterns::{GridOrdering, GridPatternCfg, RayPatt
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+/// `RayGeom::group` for procedural terrain and ground planes.
+pub const SCENE_GROUP_TERRAIN: i32 = 0;
+/// `RayGeom::group` for static scene rigid objects.
+pub const SCENE_GROUP_STATIC: i32 = 1;
+/// `RayGeom::group` for dynamic articulated robot links and rigid objects.
+pub const SCENE_GROUP_ROBOT: i32 = 2;
+
 pub(crate) fn default_max_distance() -> f32 {
     100.0
 }

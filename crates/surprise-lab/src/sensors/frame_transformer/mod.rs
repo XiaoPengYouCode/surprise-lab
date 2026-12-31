@@ -7,10 +7,10 @@ pub use cfg::{FrameCfg, FrameTransformerCfg};
 pub use data::FrameTransformerData;
 
 use crate::assets::Model;
-use crate::scene::matches_name_pattern;
 use crate::sensors::common::{OffsetCfg, max_chain_qpos_idx, normalize_quat_arr};
 use crate::sensors::{Sensor, SensorData, SensorMeta, SensorState, SensorStepCtx};
 use crate::utils::geometry::{ChainStep, Kinematics, conjugate, multiply, part, rotate};
+use crate::utils::matches_name_pattern;
 use crate::{Error, Result};
 use burn::tensor::{Device, Tensor, TensorData};
 use std::collections::BTreeMap;

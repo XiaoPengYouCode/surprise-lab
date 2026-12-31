@@ -407,6 +407,15 @@ pub fn match_device<const D: usize>(t: Tensor<D>, target: &Device) -> Tensor<D> 
     }
 }
 
+/// Moves or re-wraps an integer tensor `t` to match `target` device (including autodiff vs inner).
+pub fn match_device_int<const D: usize>(t: Tensor<D, Int>, target: &Device) -> Tensor<D, Int> {
+    if t.device() == *target {
+        t
+    } else {
+        t.to_device(target)
+    }
+}
+
 /// Detaches `t` from autodiff while preserving its exact original device (autodiff or non-autodiff).
 pub fn detach_keep_device<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
     let dev = t.device();

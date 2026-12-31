@@ -2494,15 +2494,6 @@ mod tests {
     }
 
     fn run_tiled_camera_multimodal_check(device: &Device) -> TestResult {
-        use crate::envs::mdp::observations::{
-            FUNC_TILED_CAMERA_DEPTH, FUNC_TILED_CAMERA_INSTANCE, FUNC_TILED_CAMERA_RGB,
-            FUNC_TILED_CAMERA_SEMANTIC,
-        };
-        use crate::envs::vec_env::ObsModality;
-        use crate::managers::action_cfg::ActionManagerCfg;
-        use crate::managers::action_manager::ActionManager;
-        use crate::managers::command_manager::CommandManager;
-        use crate::managers::term_registry::{CompileContext, SensorUsage, compile_obs_term_full};
         use crate::scene::RigidObjectCfg;
         use crate::sensors::{
             CameraConvention, CameraOffsetCfg, PinholeCameraPatternCfg, RayCasterTarget,
@@ -2672,57 +2663,32 @@ mod tests {
         assert_eq!(TiledCameraData::tile_mosaic(rgb, 2).dims(), [7, 18, 3]);
         assert_eq!(TiledCameraData::tile_mosaic(rgb, 1).dims(), [14, 9, 3]);
 
-        // Verify built-in observation terms compile with structured ObsModality & track sensor usage.
-        let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, device)?;
-        let commands = CommandManager::new();
-        let extras = BTreeMap::new();
-        let usage = SensorUsage::new();
-        let ctx = CompileContext {
-            model: &model,
-            device,
-            active_entity_name: "robot",
-            actions: &actions,
-            scene: &scene,
-            terrain: None,
-            commands: &commands,
-            dt: 0.02,
-            extras: &extras,
-            sensor_usage: Some(&usage),
-        };
-        let m_rgb = compile_obs_term_full(
-            &ctx,
-            FUNC_TILED_CAMERA_RGB,
-            &serde_json::json!({ "sensor": "head_cam" }),
-        )?;
-        assert_eq!(m_rgb.modality, ObsModality::RgbImage);
-        assert_eq!(m_rgb.shape, vec![7, 9, 3]);
-        assert_eq!(m_rgb.dim, 7 * 9 * 3);
-
-        let m_depth = compile_obs_term_full(
-            &ctx,
-            FUNC_TILED_CAMERA_DEPTH,
-            &serde_json::json!({ "sensor": "head_cam" }),
-        )?;
-        assert_eq!(m_depth.modality, ObsModality::DepthImage);
-        assert_eq!(m_depth.shape, vec![7, 9]);
-
-        let m_sem = compile_obs_term_full(
-            &ctx,
-            FUNC_TILED_CAMERA_SEMANTIC,
-            &serde_json::json!({ "sensor": "head_cam" }),
-        )?;
-        assert_eq!(m_sem.modality, ObsModality::SemanticSegmentation);
-        assert_eq!(m_sem.shape, vec![7, 9, 1]);
-
-        let m_inst = compile_obs_term_full(
-            &ctx,
-            FUNC_TILED_CAMERA_INSTANCE,
-            &serde_json::json!({ "sensor": "head_cam" }),
-        )?;
-        assert_eq!(m_inst.modality, ObsModality::InstanceSegmentation);
-        assert_eq!(m_inst.shape, vec![7, 9, 1]);
-
-        assert!(usage.into_inner().contains("head_cam"));
+        // Verify device alignment on splice (masked reset) and reset_subset (merge_subset),
+        // including when `device` is an Autodiff device.
+        assert_eq!(sem.device(), *device);
+        assert_eq!(inst.device(), *device);
+        let st_next = scene.update(&st, &qpos, &qvel, None, false, Key::seed(8))?;
+        let mask: Tensor<1, Bool> =
+            Tensor::from_data(TensorData::new(vec![true, false], [2]), device);
+        let spliced = scene.splice(&mask, &st, st_next.clone())?;
+        assert_eq!(
+            spliced
+                .data
+                .tiled_camera(Some("head_cam"))
+                .and_then(|c| c.semantic_segmentation.as_ref())
+                .map(Tensor::device),
+            Some(device.clone())
+        );
+        let merged =
+            scene.reset_subset(&qpos, &qvel, &[true, false], false, Key::seed(10), st_next)?;
+        assert_eq!(
+            merged
+                .data
+                .tiled_camera(Some("head_cam"))
+                .and_then(|c| c.instance_segmentation.as_ref())
+                .map(Tensor::device),
+            Some(device.clone())
+        );
 
         // Pruning head_cam releases RenderContext and BodyPoseKinematics.
         let pruned = scene.retain_sensors(&std::collections::BTreeSet::new());
@@ -2734,12 +2700,14 @@ mod tests {
 
     #[test]
     fn tiled_camera_renders_multimodal_batched_scene_cpu_and_metal() -> TestResult {
-        // Always verify on Flex CPU backend.
+        // Verify on Flex CPU (both plain and Autodiff).
         run_tiled_camera_multimodal_check(&Device::flex())?;
-        // Also verify on Apple Metal GPU backend when available.
+        run_tiled_camera_multimodal_check(&Device::flex().autodiff())?;
+        // Also verify on Apple Metal GPU (both plain and Autodiff) when available.
         let gpu = Device::default();
         if gpu != Device::flex() {
             run_tiled_camera_multimodal_check(&gpu)?;
+            run_tiled_camera_multimodal_check(&gpu.autodiff())?;
         }
         Ok(())
     }

@@ -1844,4 +1844,93 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn tiled_camera_obs_terms_compile_modalities_and_track_sensor_usage() -> Result<()> {
+        use crate::assets::model::Model;
+        use crate::envs::vec_env::ObsModality;
+        use crate::managers::action_cfg::ActionManagerCfg;
+        use crate::managers::action_manager::ActionManager;
+        use crate::managers::command_manager::CommandManager;
+        use crate::managers::term_registry::{CompileContext, SensorUsage, compile_obs_term_full};
+        use crate::scene::{InteractiveScene, InteractiveSceneCfg};
+        use crate::sensors::{PinholeCameraPatternCfg, TiledCameraCfg, TiledCameraModality};
+        use burn::tensor::Device;
+        use std::collections::BTreeMap;
+
+        let d = Device::flex();
+        let model = Model::new()?;
+        let cam_cfg = TiledCameraCfg {
+            pattern: PinholeCameraPatternCfg {
+                width: 9,
+                height: 7,
+                focal_length: 24.0,
+                horizontal_aperture: 24.0,
+                vertical_aperture: None,
+                horizontal_aperture_offset: 0.0,
+                vertical_aperture_offset: 0.0,
+            },
+            data_types: vec![
+                TiledCameraModality::Rgb,
+                TiledCameraModality::DistanceToImagePlane,
+                TiledCameraModality::SemanticSegmentation,
+                TiledCameraModality::InstanceSegmentation,
+            ],
+            ..TiledCameraCfg::default()
+        };
+        let scene_cfg = InteractiveSceneCfg::single_robot().with_tiled_camera("head_cam", cam_cfg);
+        let scene = InteractiveScene::compile(&scene_cfg, &model, None, None, 0.02, &d)?;
+        let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
+        let commands = CommandManager::new();
+        let extras = BTreeMap::new();
+        let usage = SensorUsage::new();
+        let ctx = CompileContext {
+            model: &model,
+            device: &d,
+            active_entity_name: "robot",
+            actions: &actions,
+            scene: &scene,
+            terrain: None,
+            commands: &commands,
+            dt: 0.02,
+            extras: &extras,
+            sensor_usage: Some(&usage),
+        };
+
+        let m_rgb = compile_obs_term_full(
+            &ctx,
+            FUNC_TILED_CAMERA_RGB,
+            &serde_json::json!({ "sensor": "head_cam" }),
+        )?;
+        assert_eq!(m_rgb.modality, ObsModality::RgbImage);
+        assert_eq!(m_rgb.shape, vec![7, 9, 3]);
+        assert_eq!(m_rgb.dim, 7 * 9 * 3);
+
+        let m_depth = compile_obs_term_full(
+            &ctx,
+            FUNC_TILED_CAMERA_DEPTH,
+            &serde_json::json!({ "sensor": "head_cam" }),
+        )?;
+        assert_eq!(m_depth.modality, ObsModality::DepthImage);
+        assert_eq!(m_depth.shape, vec![7, 9]);
+
+        let m_sem = compile_obs_term_full(
+            &ctx,
+            FUNC_TILED_CAMERA_SEMANTIC,
+            &serde_json::json!({ "sensor": "head_cam" }),
+        )?;
+        assert_eq!(m_sem.modality, ObsModality::SemanticSegmentation);
+        assert_eq!(m_sem.shape, vec![7, 9, 1]);
+
+        let m_inst = compile_obs_term_full(
+            &ctx,
+            FUNC_TILED_CAMERA_INSTANCE,
+            &serde_json::json!({ "sensor": "head_cam" }),
+        )?;
+        assert_eq!(m_inst.modality, ObsModality::InstanceSegmentation);
+        assert_eq!(m_inst.shape, vec![7, 9, 1]);
+
+        assert!(usage.into_inner().contains("head_cam"));
+        Ok(())
+    }
 }

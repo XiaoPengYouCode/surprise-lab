@@ -9,7 +9,10 @@ pub mod patterns;
 
 pub use camera::RayCasterCamera;
 pub use camera_cfg::{CameraDataType, DepthClippingBehavior, RayCasterCameraCfg};
-pub use cfg::{RayAlignment, RayCasterCfg, RayCasterTarget};
+pub use cfg::{
+    RayAlignment, RayCasterCfg, RayCasterTarget, SCENE_GROUP_ROBOT, SCENE_GROUP_STATIC,
+    SCENE_GROUP_TERRAIN,
+};
 pub use data::{RayCasterCameraData, RayCasterCameraState, RayCasterData, RayCasterState};
 pub use patterns::{
     BpearlPatternCfg, CameraConvention, CompiledRayPattern, GridOrdering, GridPatternCfg,

@@ -10,12 +10,7 @@ use burn::tensor::Device;
 use surprise_engine::{RayGeom, RenderContext, RenderContextCfg};
 use surprise_model::{GeomType, HFieldData, MeshData};
 
-/// `RayGeom::group` for procedural terrain and ground planes.
-pub const SCENE_GROUP_TERRAIN: i32 = 0;
-/// `RayGeom::group` for static scene rigid objects.
-pub const SCENE_GROUP_STATIC: i32 = 1;
-/// `RayGeom::group` for dynamic articulated robot links and meshes.
-pub const SCENE_GROUP_ROBOT: i32 = 2;
+pub use crate::sensors::{SCENE_GROUP_ROBOT, SCENE_GROUP_STATIC, SCENE_GROUP_TERRAIN};
 
 fn push_boxes_mesh_geom(
     boxes: &[TerrainBox],

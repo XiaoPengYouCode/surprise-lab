@@ -11,7 +11,6 @@ pub use cfg::{
 pub use data::{TiledCameraData, TiledCameraState};
 
 use crate::assets::Model;
-use crate::scene::{SCENE_GROUP_ROBOT, SCENE_GROUP_STATIC, SCENE_GROUP_TERRAIN};
 use crate::sensors::common::{
     CameraOffsetCfg, RayMount, build_ray_mount, eval_ray_mount, normalize_quat_arr, period_steps,
     quat_mul_arr, resolve_sensor_body,
@@ -21,11 +20,12 @@ use crate::sensors::ray_caster::patterns::{
     convention_to_opengl_quat,
 };
 use crate::sensors::ray_caster::{
-    DepthClippingBehavior, RayAlignment, compute_world_rays, make_bodyexclude, target_to_filter,
+    DepthClippingBehavior, RayAlignment, SCENE_GROUP_ROBOT, SCENE_GROUP_STATIC,
+    SCENE_GROUP_TERRAIN, compute_world_rays, make_bodyexclude, target_to_filter,
     validate_pose_inputs,
 };
 use crate::sensors::{Sensor, SensorData, SensorMeta, SensorState, SensorStepCtx, TiledCameraMeta};
-use crate::utils::geometry::match_device;
+use crate::utils::geometry::{match_device, match_device_int};
 use crate::{Error, Result};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use std::sync::Arc;
@@ -405,12 +405,13 @@ impl TiledCamera {
             let idx = lut_idx
                 .as_ref()
                 .ok_or_else(|| Error::Invalid("missing lut_idx for semantic".into()))?;
-            Some(
+            Some(match_device_int(
                 self.semantic_lut
                     .clone()
                     .select(0, idx.clone())
                     .reshape([n, h, w, 1]),
-            )
+                &out_dev,
+            ))
         } else {
             None
         };
@@ -419,12 +420,13 @@ impl TiledCamera {
             let idx = lut_idx
                 .as_ref()
                 .ok_or_else(|| Error::Invalid("missing lut_idx for instance".into()))?;
-            Some(
+            Some(match_device_int(
                 self.instance_lut
                     .clone()
                     .select(0, idx.clone())
                     .reshape([n, h, w, 1]),
-            )
+                &out_dev,
+            ))
         } else {
             None
         };
