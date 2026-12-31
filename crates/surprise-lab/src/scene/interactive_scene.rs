@@ -193,26 +193,39 @@ impl InteractiveScene {
             .primary_articulation()
             .map_or("robot", |a| a.name.as_str());
 
-        let has_robot_render_geoms = !model.render_geoms.is_empty();
         let needs_rc = cfg.sensors.iter().any(|s| {
             matches!(
                 s.cfg,
                 SensorCfg::RayCaster(_) | SensorCfg::RayCasterCamera(_)
             )
         });
+        let any_sensor_needs_dynamic = cfg.sensors.iter().any(|s| match &s.cfg {
+            SensorCfg::RayCaster(c) => c.target.includes_robot(),
+            SensorCfg::RayCasterCamera(c) => c.target.includes_robot(),
+            _ => false,
+        });
+        let has_robot_render_geoms = any_sensor_needs_dynamic && !model.render_geoms.is_empty();
         let render_context = if needs_rc {
+            let (robot_geoms, robot_meshes) = if has_robot_render_geoms {
+                (
+                    model.render_geoms.as_slice(),
+                    model.render_meshes.as_slice(),
+                )
+            } else {
+                (&[][..], &[][..])
+            };
             Some(Arc::new(build_scene_render_context_with_robot(
                 generated_terrain.as_ref(),
                 &cfg.rigid_objects,
-                &model.render_geoms,
-                &model.render_meshes,
+                robot_geoms,
+                robot_meshes,
                 &[],
                 device,
             )?))
         } else {
             None
         };
-        let body_kinematics = if needs_rc && has_robot_render_geoms {
+        let body_kinematics = if has_robot_render_geoms {
             Some(BodyPoseKinematics::new(model, device)?)
         } else {
             None

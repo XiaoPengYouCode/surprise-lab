@@ -5,7 +5,6 @@
 //! [`RobotSpec::from_engine_model`].
 
 use crate::Result;
-use crate::scene::SCENE_GROUP_ROBOT;
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -156,7 +155,7 @@ pub struct RobotSpec {
     /// so reset randomization preserves consistent closed-chain joint geometry.
     pub has_closed_chain: bool,
     pub cameras: Vec<ModelCamera>,
-    /// Dynamic link geoms (`body = link_idx + 1`, `group = SCENE_GROUP_ROBOT`) for scene ray-casting.
+    /// Dynamic link geoms (`body = link_idx + 1`) extracted from `EngineModel` for scene ray-casting.
     pub render_geoms: Vec<RayGeom>,
     /// Triangle meshes referenced by [`Self::render_geoms`].
     pub render_meshes: Vec<MeshData>,
@@ -748,7 +747,7 @@ fn extract_robot_render_geometry(model: &EngineModel) -> Result<(Vec<RayGeom>, V
             ],
             size: [g.size[0] as f32, g.size[1] as f32, g.size[2] as f32],
             rbound: g.rbound as f32,
-            group: SCENE_GROUP_ROBOT,
+            group: g.group,
             dataid,
         });
     }

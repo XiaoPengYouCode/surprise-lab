@@ -32,6 +32,18 @@ pub enum RayCasterTarget {
     Groups([bool; 6]),
 }
 
+impl RayCasterTarget {
+    /// True when this ray target includes dynamic robot geometry (scene geom group 2).
+    #[must_use]
+    pub const fn includes_robot(self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Groups(g) => g[2],
+            Self::TerrainAndStatic | Self::StaticOnly => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RayCasterCfg {
     #[serde(default)]

@@ -211,6 +211,7 @@ pub fn build_scene_render_context_with_robot(
         meshes.extend_from_slice(robot_meshes);
         for g in robot_geoms {
             let mut remapped = g.clone();
+            remapped.group = SCENE_GROUP_ROBOT;
             if remapped.kind == GeomType::Mesh && remapped.dataid >= 0 {
                 remapped.dataid = remapped
                     .dataid

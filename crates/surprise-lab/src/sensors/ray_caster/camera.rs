@@ -462,8 +462,7 @@ impl Sensor for RayCasterCamera {
     }
 
     fn needs_dynamic_ray_pose(&self) -> bool {
-        matches!(self.cfg.target, RayCasterTarget::All)
-            || matches!(self.cfg.target, RayCasterTarget::Groups(g) if g[2])
+        self.cfg.target.includes_robot()
     }
 
     fn reset(&self, ctx: &SensorStepCtx<'_>) -> Result<(SensorData, SensorState)> {
