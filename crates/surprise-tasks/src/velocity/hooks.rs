@@ -74,7 +74,7 @@ pub fn base_velocity_2d(state: &EnvState) -> (Tensor<2>, Tensor<1>) {
 }
 
 pub(crate) fn set_max_eval_terrain_level(env: &mut ManagerBasedRlEnv<Arc<ForestEngine>>) {
-    if let TerrainCfg::Generator(gen_cfg) = &env.env_cfg().terrain
+    if let TerrainCfg::Generator(gen_cfg) = &env.env_cfg().scene.terrain
         && gen_cfg.curriculum
         && gen_cfg.num_rows > 1
     {

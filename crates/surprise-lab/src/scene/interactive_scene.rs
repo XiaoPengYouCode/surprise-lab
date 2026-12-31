@@ -1,0 +1,1407 @@
+//! Runtime interactive scene (`InteractiveScene`) owning terrain, render context, and sensors.
+//!
+//! Mirrors Isaac Lab's `InteractiveScene`:
+//! - Owns scene-level entities (`terrain`, shared `render_context`, and `sensors: BTreeMap<String, Box<dyn Sensor>>`).
+//! - Drives common entity lifecycle (`reset`, `reset_subset`, `splice`, `update`, and differentiable
+//!   BPTT kinematic recomputation) through the unified [`Sensor`] trait.
+//! - MDP managers (`ObsManager`, `RewardManager`, `TerminationManager`) only consume [`SceneData`]
+//!   and never own or manage sensors directly.
+
+use crate::assets::Model;
+use crate::scene::{InteractiveSceneCfg, build_scene_render_context};
+use crate::sensors::{
+    ContactSensor, ContactSensorData, ContactSensorMeta, Imu, ImuData, ImuSensorMeta, RayCaster,
+    RayCasterCamera, RayCasterCameraData, RayCasterCameraMeta, RayCasterData, Sensor, SensorCfg,
+    SensorData, SensorMeta, SensorState, SensorStepCtx,
+};
+use crate::terrains::{GeneratedTerrain, TerrainSampler};
+use crate::{Error, Result};
+use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use surprise_engine::RenderContext;
+use surprise_kernel::random::Key;
+
+/// Per-step snapshot of all sensor outputs in an [`InteractiveScene`].
+#[derive(Clone, Default)]
+pub struct SceneData {
+    pub sensors: BTreeMap<String, SensorData>,
+}
+
+impl SceneData {
+    /// Returns a copy with all tensors detached from any active autodiff graph.
+    #[must_use]
+    pub fn detached(&self) -> Self {
+        Self {
+            sensors: self
+                .sensors
+                .iter()
+                .map(|(name, d)| (name.clone(), d.detached()))
+                .collect(),
+        }
+    }
+
+    /// Splices `reset` sensor data into `self` where `mask` is `true`.
+    #[must_use]
+    pub fn splice(self, mask: &Tensor<1, Bool>, reset: &Self) -> Self {
+        let mask_2d = mask.clone().unsqueeze_dim::<2>(1);
+        Self {
+            sensors: self
+                .sensors
+                .into_iter()
+                .map(|(name, cur)| {
+                    let next = match reset.sensors.get(&name) {
+                        Some(r) => cur.splice(mask, &mask_2d, r),
+                        None => cur,
+                    };
+                    (name, next)
+                })
+                .collect(),
+        }
+    }
+
+    /// Merges a reset subset `sub` into `self` using row gather indices `gather_idx`.
+    #[must_use]
+    pub fn merge_subset(self, sub: &Self, gather_idx: &Tensor<1, Int>) -> Self {
+        Self {
+            sensors: self
+                .sensors
+                .into_iter()
+                .map(|(name, cur)| {
+                    let next = match sub.sensors.get(&name) {
+                        Some(r) => cur.merge_subset(r, gather_idx),
+                        None => cur,
+                    };
+                    (name, next)
+                })
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&SensorData> {
+        self.sensors.get(name)
+    }
+
+    /// Looks up a named contact sensor data payload, or falls back to `"contact_feet"` / first contact sensor.
+    #[must_use]
+    pub fn contact(&self, name: Option<&str>) -> Option<&ContactSensorData> {
+        lookup_typed(&self.sensors, name, "contact_feet", SensorData::as_contact)
+    }
+
+    /// Looks up a named IMU data payload, or falls back to `"imu"` / first IMU sensor.
+    #[must_use]
+    pub fn imu(&self, name: Option<&str>) -> Option<&ImuData> {
+        lookup_typed(&self.sensors, name, "imu", SensorData::as_imu)
+    }
+
+    /// Looks up a named ray-caster data payload, or falls back to `"ray_caster"` / first ray-caster sensor.
+    #[must_use]
+    pub fn ray_caster(&self, name: Option<&str>) -> Option<&RayCasterData> {
+        lookup_typed(&self.sensors, name, "ray_caster", SensorData::as_ray_caster)
+    }
+
+    /// Looks up a named ray-caster camera data payload, or falls back to `"ray_caster_camera"` / first camera.
+    #[must_use]
+    pub fn ray_caster_camera(&self, name: Option<&str>) -> Option<&RayCasterCameraData> {
+        lookup_typed(
+            &self.sensors,
+            name,
+            "ray_caster_camera",
+            SensorData::as_ray_caster_camera,
+        )
+    }
+}
+
+/// Stateful per-world buffers owned by all sensors in an [`InteractiveScene`].
+#[derive(Clone, Default)]
+pub struct SceneState {
+    pub data: SceneData,
+    pub sensors: BTreeMap<String, SensorState>,
+    num_envs: usize,
+}
+
+impl SceneState {
+    #[must_use]
+    pub fn num_envs(&self) -> usize {
+        self.num_envs
+    }
+
+    /// Previous world-frame linear velocity `[N, 3]` for a named IMU sensor.
+    #[must_use]
+    pub fn imu_prev_vel(&self, name: &str) -> Option<&Tensor<2>> {
+        self.sensors
+            .get(name)
+            .and_then(SensorState::as_imu)
+            .map(|s| &s.prev_vel)
+    }
+
+    /// Returns a copy with all tensors detached from any active autodiff graph.
+    #[must_use]
+    pub fn detached(&self) -> Self {
+        Self {
+            data: self.data.detached(),
+            sensors: self
+                .sensors
+                .iter()
+                .map(|(k, v)| (k.clone(), v.detached()))
+                .collect(),
+            num_envs: self.num_envs,
+        }
+    }
+}
+
+/// Compiled runtime interactive scene owning terrain, render context, and all scene sensors.
+#[derive(Clone)]
+pub struct InteractiveScene {
+    cfg: InteractiveSceneCfg,
+    generated_terrain: Option<GeneratedTerrain>,
+    terrain: Option<TerrainSampler>,
+    render_context: Option<Arc<RenderContext>>,
+    sensors: BTreeMap<String, Box<dyn Sensor>>,
+    control_dt: f64,
+    device: Device,
+}
+
+impl InteractiveScene {
+    /// Compiles an [`InteractiveScene`] against `model`, optional pre-generated terrain, and
+    /// `control_dt`.
+    pub fn compile(
+        cfg: &InteractiveSceneCfg,
+        model: &Model,
+        terrain: Option<TerrainSampler>,
+        generated_terrain: Option<GeneratedTerrain>,
+        control_dt: f64,
+        device: &Device,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        if !control_dt.is_finite() || control_dt <= 0.0 {
+            return Err(Error::InvalidConfig {
+                field: "scene.control_dt",
+                reason: format!("control_dt must be finite and > 0, got {control_dt}"),
+            });
+        }
+
+        let active_entity_name = cfg
+            .primary_articulation()
+            .map_or("robot", |a| a.name.as_str());
+
+        let needs_rc = cfg.sensors.iter().any(|s| {
+            matches!(
+                s.cfg,
+                SensorCfg::RayCaster(_) | SensorCfg::RayCasterCamera(_)
+            )
+        });
+        let render_context = if needs_rc {
+            Some(Arc::new(build_scene_render_context(
+                generated_terrain.as_ref(),
+                &cfg.rigid_objects,
+                &[],
+                device,
+            )?))
+        } else {
+            None
+        };
+
+        let mut sensors: BTreeMap<String, Box<dyn Sensor>> = BTreeMap::new();
+        for entry in &cfg.sensors {
+            let sensor: Box<dyn Sensor> = match &entry.cfg {
+                SensorCfg::Contact(contact_cfg) => Box::new(ContactSensor::compile(
+                    &entry.name,
+                    contact_cfg,
+                    model,
+                    active_entity_name,
+                    device,
+                )?),
+                SensorCfg::Imu(imu_cfg) => {
+                    Box::new(Imu::compile(&entry.name, imu_cfg, model, device)?)
+                }
+                SensorCfg::RayCaster(rc_cfg) => {
+                    let rc = render_context.as_ref().ok_or_else(|| {
+                        Error::Invalid("missing scene render context for ray_caster".into())
+                    })?;
+                    Box::new(RayCaster::compile(
+                        &entry.name,
+                        rc_cfg,
+                        model,
+                        Arc::clone(rc),
+                        control_dt,
+                        device,
+                    )?)
+                }
+                SensorCfg::RayCasterCamera(cam_cfg) => {
+                    let rc = render_context.as_ref().ok_or_else(|| {
+                        Error::Invalid("missing scene render context for ray_caster_camera".into())
+                    })?;
+                    Box::new(RayCasterCamera::compile(
+                        &entry.name,
+                        cam_cfg,
+                        model,
+                        Arc::clone(rc),
+                        control_dt,
+                        device,
+                    )?)
+                }
+            };
+            sensors.insert(entry.name.clone(), sensor);
+        }
+
+        Ok(Self {
+            cfg: cfg.clone(),
+            generated_terrain,
+            terrain,
+            render_context,
+            sensors,
+            control_dt,
+            device: device.clone(),
+        })
+    }
+
+    #[must_use]
+    pub fn cfg(&self) -> &InteractiveSceneCfg {
+        &self.cfg
+    }
+
+    #[must_use]
+    pub fn generated_terrain(&self) -> Option<&GeneratedTerrain> {
+        self.generated_terrain.as_ref()
+    }
+
+    #[must_use]
+    pub fn terrain(&self) -> Option<&TerrainSampler> {
+        self.terrain.as_ref()
+    }
+
+    #[must_use]
+    pub fn render_context(&self) -> Option<&Arc<RenderContext>> {
+        self.render_context.as_ref()
+    }
+
+    #[must_use]
+    pub fn sensor(&self, name: &str) -> Option<&dyn Sensor> {
+        self.sensors.get(name).map(Box::as_ref)
+    }
+
+    pub fn sensor_names(&self) -> impl Iterator<Item = &str> {
+        self.sensors.keys().map(String::as_str)
+    }
+
+    fn resolve_sensor_entry<T>(
+        &self,
+        name: Option<&str>,
+        default_key: &str,
+        extract: fn(SensorMeta) -> Option<T>,
+    ) -> Option<(&str, T)> {
+        match name {
+            Some(n) => self
+                .sensors
+                .get_key_value(n)
+                .and_then(|(k, s)| extract(s.meta()).map(|m| (k.as_str(), m))),
+            None => self
+                .sensors
+                .get_key_value(default_key)
+                .and_then(|(k, s)| extract(s.meta()).map(|m| (k.as_str(), m)))
+                .or_else(|| {
+                    self.sensors
+                        .iter()
+                        .find_map(|(k, s)| extract(s.meta()).map(|m| (k.as_str(), m)))
+                }),
+        }
+    }
+
+    fn lookup_sensor<T>(
+        &self,
+        name: Option<&str>,
+        default_key: &str,
+        extract: fn(SensorMeta) -> Option<T>,
+    ) -> Option<T> {
+        self.resolve_sensor_entry(name, default_key, extract)
+            .map(|(_, meta)| meta)
+    }
+
+    /// Resolves a contact sensor by explicit name or default (`"contact_feet"` / first contact).
+    #[must_use]
+    pub fn resolve_contact(&self, name: Option<&str>) -> Option<(&str, ContactSensorMeta)> {
+        self.resolve_sensor_entry(name, "contact_feet", SensorMeta::as_contact)
+    }
+
+    /// Resolves an IMU sensor by explicit name or default (`"imu"` / first IMU).
+    #[must_use]
+    pub fn resolve_imu(&self, name: Option<&str>) -> Option<(&str, ImuSensorMeta)> {
+        self.resolve_sensor_entry(name, "imu", SensorMeta::as_imu)
+    }
+
+    /// Resolves a ray-caster sensor by explicit name or default (`"ray_caster"` / first caster).
+    #[must_use]
+    pub fn resolve_ray_caster(&self, name: Option<&str>) -> Option<(&str, usize)> {
+        self.resolve_sensor_entry(name, "ray_caster", SensorMeta::as_ray_caster_dim)
+    }
+
+    /// Resolves a ray-caster camera by explicit name or default (`"ray_caster_camera"` / first).
+    #[must_use]
+    pub fn resolve_ray_caster_camera(
+        &self,
+        name: Option<&str>,
+    ) -> Option<(&str, RayCasterCameraMeta)> {
+        self.resolve_sensor_entry(name, "ray_caster_camera", SensorMeta::as_ray_caster_camera)
+    }
+
+    /// Retains only sensors whose canonical names are present in `active`, pruning dead sensors
+    /// before simulation begins so unused sensors incur zero runtime cost.
+    ///
+    /// Returns the number of pruned sensors.
+    pub fn retain_sensors(&mut self, active: &std::collections::BTreeSet<String>) -> usize {
+        let before = self.sensors.len();
+        self.sensors.retain(|name, _| active.contains(name));
+        before - self.sensors.len()
+    }
+
+    #[must_use]
+    pub fn contact_dim(&self, name: Option<&str>) -> usize {
+        self.lookup_sensor(name, "contact_feet", SensorMeta::as_contact)
+            .map_or(0, |m| m.dim)
+    }
+
+    #[must_use]
+    pub fn has_contact(&self, name: Option<&str>) -> bool {
+        self.lookup_sensor(name, "contact_feet", SensorMeta::as_contact)
+            .is_some()
+    }
+
+    /// True if the resolved contact sensor exists and tracks air/contact time.
+    #[must_use]
+    pub fn has_contact_air_time(&self, name: Option<&str>) -> bool {
+        self.lookup_sensor(name, "contact_feet", SensorMeta::as_contact)
+            .is_some_and(|m| m.track_air_time)
+    }
+
+    pub fn contact_names(&self) -> impl Iterator<Item = &str> {
+        self.sensors
+            .iter()
+            .filter(|(_, s)| s.meta().as_contact().is_some())
+            .map(|(name, _)| name.as_str())
+    }
+
+    #[must_use]
+    pub fn has_imu(&self, name: Option<&str>) -> bool {
+        self.lookup_sensor(name, "imu", SensorMeta::as_imu)
+            .is_some()
+    }
+
+    /// True if any compiled IMU sensor uses `delay_steps > 0`.
+    #[must_use]
+    pub fn has_delayed_imu(&self) -> bool {
+        self.sensors
+            .values()
+            .any(|s| s.meta().as_imu().is_some_and(|m| m.delay_steps > 0))
+    }
+
+    /// Names of all compiled zero-delay IMU sensors.
+    pub fn zero_delay_imu_names(&self) -> impl Iterator<Item = &str> {
+        self.sensors
+            .iter()
+            .filter(|(_, s)| s.meta().as_imu().is_some_and(|m| m.delay_steps == 0))
+            .map(|(name, _)| name.as_str())
+    }
+
+    #[must_use]
+    pub fn has_ray_caster(&self, name: Option<&str>) -> bool {
+        self.lookup_sensor(name, "ray_caster", SensorMeta::as_ray_caster_dim)
+            .is_some()
+    }
+
+    #[must_use]
+    pub fn ray_caster_dim(&self, name: Option<&str>) -> usize {
+        self.lookup_sensor(name, "ray_caster", SensorMeta::as_ray_caster_dim)
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn has_ray_caster_camera(&self, name: Option<&str>) -> bool {
+        self.lookup_sensor(name, "ray_caster_camera", SensorMeta::as_ray_caster_camera)
+            .is_some()
+    }
+
+    #[must_use]
+    pub fn ray_caster_camera_shape(&self, name: Option<&str>) -> Option<[usize; 2]> {
+        self.lookup_sensor(name, "ray_caster_camera", SensorMeta::as_ray_caster_camera)
+            .map(|m| m.image_shape)
+    }
+
+    #[must_use]
+    pub fn ray_caster_camera_dim(&self, name: Option<&str>) -> usize {
+        self.ray_caster_camera_shape(name).map_or(0, |[h, w]| h * w)
+    }
+
+    #[must_use]
+    pub fn ray_caster_camera_has_depth(
+        &self,
+        name: Option<&str>,
+        use_distance_to_camera: bool,
+    ) -> bool {
+        self.lookup_sensor(name, "ray_caster_camera", SensorMeta::as_ray_caster_camera)
+            .is_some_and(|m| m.has_depth(use_distance_to_camera))
+    }
+
+    /// True when at least one differentiable kinematic sensor is compiled in the scene.
+    #[must_use]
+    pub fn has_differentiable_kinematics(&self) -> bool {
+        self.sensors.values().any(|s| s.is_differentiable())
+    }
+
+    /// Evaluates differentiable world-frame linear velocities `[N, 3]` for all compiled
+    /// zero-delay IMU sensors on `(qpos, qvel)`.
+    #[must_use]
+    pub fn eval_imu_lin_vels(
+        &self,
+        qpos: &Tensor<2>,
+        qvel: &Tensor<2>,
+    ) -> BTreeMap<String, Tensor<2>> {
+        self.sensors
+            .iter()
+            .filter_map(|(name, sensor)| {
+                sensor
+                    .eval_lin_vel(qpos, qvel)
+                    .map(|vel| (name.clone(), vel))
+            })
+            .collect()
+    }
+
+    /// Initializes clean scene sensor state for all worlds at initial `(qpos, qvel)`.
+    pub fn reset(
+        &self,
+        qpos: &Tensor<2>,
+        qvel: &Tensor<2>,
+        noisy: bool,
+        key: Key,
+    ) -> Result<SceneState> {
+        let n = self.validate_kinematics_inputs(qpos, qvel)?;
+        let mut data_map = BTreeMap::new();
+        let mut state_map = BTreeMap::new();
+
+        for (idx, (name, sensor)) in self.sensors.iter().enumerate() {
+            let ctx = SensorStepCtx {
+                qpos,
+                qvel,
+                engine_contact_forces: None,
+                terrain: self.terrain.as_ref(),
+                control_dt: self.control_dt,
+                noisy,
+                key: key.child(u32::try_from(idx)?),
+                device: &self.device,
+            };
+            let (data, state) = sensor.reset(&ctx)?;
+            data_map.insert(name.clone(), data);
+            state_map.insert(name.clone(), state);
+        }
+
+        Ok(SceneState {
+            data: SceneData { sensors: data_map },
+            sensors: state_map,
+            num_envs: n,
+        })
+    }
+
+    /// Splices reset worlds into `next` according to `done` mask.
+    pub fn splice(
+        &self,
+        done: &Tensor<1, Bool>,
+        reset: &SceneState,
+        next: SceneState,
+    ) -> Result<SceneState> {
+        let [dn] = done.dims();
+        if dn != next.num_envs {
+            return Err(Error::ShapeMismatch {
+                context: "InteractiveScene::splice",
+                expected: format!("done mask len {}", next.num_envs),
+                actual: format!("len {dn}"),
+            });
+        }
+        let mask_2d = done.clone().unsqueeze_dim::<2>(1);
+        let data = next.data.splice(done, &reset.data);
+        let sensors = next
+            .sensors
+            .into_iter()
+            .map(|(name, st)| {
+                let spliced = match reset.sensors.get(&name) {
+                    Some(r) => st.splice(done, &mask_2d, r),
+                    None => st,
+                };
+                (name, spliced)
+            })
+            .collect();
+
+        Ok(SceneState {
+            data,
+            sensors,
+            num_envs: next.num_envs,
+        })
+    }
+
+    /// Resets only worlds flagged `true` in `done_vec` in O(K) work and merges them into `next`.
+    pub fn reset_subset(
+        &self,
+        qpos: &Tensor<2>,
+        qvel: &Tensor<2>,
+        done_vec: &[bool],
+        noisy: bool,
+        key: Key,
+        next: SceneState,
+    ) -> Result<SceneState> {
+        let n = self.validate_kinematics_inputs(qpos, qvel)?;
+        if done_vec.len() != n {
+            return Err(Error::ShapeMismatch {
+                context: "InteractiveScene::reset_subset",
+                expected: format!("done_vec len {n}"),
+                actual: format!("len {}", done_vec.len()),
+            });
+        }
+        let mut done_ids = Vec::new();
+        let mut gather_idx = Vec::with_capacity(n);
+        for (w, &is_done) in done_vec.iter().enumerate() {
+            if is_done {
+                let slot = n + done_ids.len();
+                done_ids.push(i32::try_from(w)?);
+                gather_idx.push(i32::try_from(slot)?);
+            } else {
+                gather_idx.push(i32::try_from(w)?);
+            }
+        }
+        if done_ids.is_empty() {
+            return Ok(next);
+        }
+        if done_ids.len() == n {
+            return self.reset(qpos, qvel, noisy, key);
+        }
+        let k = done_ids.len();
+        let idx_k: Tensor<1, Int> = Tensor::from_data(TensorData::new(done_ids, [k]), &self.device);
+        let qpos_k = qpos.clone().select(0, idx_k.clone());
+        let qvel_k = qvel.clone().select(0, idx_k);
+        let sub = self.reset(&qpos_k, &qvel_k, noisy, key)?;
+        let gather_t: Tensor<1, Int> =
+            Tensor::from_data(TensorData::new(gather_idx, [n]), &self.device);
+
+        let data = next.data.merge_subset(&sub.data, &gather_t);
+        let sensors = next
+            .sensors
+            .into_iter()
+            .map(|(name, st)| {
+                let merged = match sub.sensors.get(&name) {
+                    Some(r) => st.merge_subset(r, &gather_t),
+                    None => st,
+                };
+                (name, merged)
+            })
+            .collect();
+
+        Ok(SceneState {
+            data,
+            sensors,
+            num_envs: n,
+        })
+    }
+
+    /// Updates all scene sensors after a physics step `(qpos, qvel)` and optional per-body
+    /// engine normal contact forces `[N, nb]`.
+    pub fn update(
+        &self,
+        prev: &SceneState,
+        qpos: &Tensor<2>,
+        qvel: &Tensor<2>,
+        engine_contact_forces: Option<&Tensor<2>>,
+        noisy: bool,
+        key: Key,
+    ) -> Result<SceneState> {
+        let n = self.validate_kinematics_inputs(qpos, qvel)?;
+        if prev.num_envs != n {
+            return Err(Error::ShapeMismatch {
+                context: "InteractiveScene::update prev state",
+                expected: format!("batch size {n}"),
+                actual: format!("batch size {}", prev.num_envs),
+            });
+        }
+        if let Some(f) = engine_contact_forces {
+            let [fn_rows, _] = f.dims();
+            if fn_rows != n {
+                return Err(Error::ShapeMismatch {
+                    context: "InteractiveScene::update engine_contact_forces",
+                    expected: format!("batch size {n}"),
+                    actual: format!("batch size {fn_rows}"),
+                });
+            }
+        }
+
+        let mut data_map = BTreeMap::new();
+        let mut state_map = BTreeMap::new();
+        for (idx, (name, sensor)) in self.sensors.iter().enumerate() {
+            let ctx = SensorStepCtx {
+                qpos,
+                qvel,
+                engine_contact_forces,
+                terrain: self.terrain.as_ref(),
+                control_dt: self.control_dt,
+                noisy,
+                key: key.child(u32::try_from(idx)?),
+                device: &self.device,
+            };
+            let (data, state) =
+                sensor.update(prev.data.sensors.get(name), prev.sensors.get(name), &ctx)?;
+            data_map.insert(name.clone(), data);
+            state_map.insert(name.clone(), state);
+        }
+
+        Ok(SceneState {
+            data: SceneData { sensors: data_map },
+            sensors: state_map,
+            num_envs: n,
+        })
+    }
+
+    /// Refreshes kinematic sensor outputs in `state` after an in-place state mutation
+    /// (e.g. an interval velocity push).
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_kinematics_in_place(
+        &self,
+        state: &mut SceneState,
+        prev_state: &SceneState,
+        qpos: &Tensor<2>,
+        qvel: &Tensor<2>,
+        qpos_mutated: bool,
+        noisy: bool,
+        key: Key,
+    ) -> Result<()> {
+        let n = self.validate_kinematics_inputs(qpos, qvel)?;
+        if prev_state.num_envs != n {
+            return Err(Error::ShapeMismatch {
+                context: "InteractiveScene::refresh_kinematics_in_place prev_state",
+                expected: format!("batch size {n}"),
+                actual: format!("batch size {}", prev_state.num_envs),
+            });
+        }
+        for (idx, (name, sensor)) in self.sensors.iter().enumerate() {
+            if let Some(sensor_state) = state.sensors.get_mut(name) {
+                let ctx = SensorStepCtx {
+                    qpos,
+                    qvel,
+                    engine_contact_forces: None,
+                    terrain: self.terrain.as_ref(),
+                    control_dt: self.control_dt,
+                    noisy,
+                    key: key.child(u32::try_from(idx)?),
+                    device: &self.device,
+                };
+                let mut updated = None;
+                sensor.refresh_in_place(
+                    &mut updated,
+                    sensor_state,
+                    prev_state.sensors.get(name),
+                    qpos_mutated,
+                    &ctx,
+                )?;
+                if let Some(d) = updated {
+                    state.data.sensors.insert(name.clone(), d);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recomputes differentiable kinematic sensor readings directly on autodiff `(qpos, qvel)`
+    /// tensors for BPTT backpropagation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recompute_kinematic_readings(
+        &self,
+        prev_state: &SceneState,
+        qpos: &Tensor<2>,
+        qvel: &Tensor<2>,
+        base_data: &SceneData,
+        prev_vels_override: Option<&BTreeMap<String, Tensor<2>>>,
+        noisy: bool,
+        key: Key,
+    ) -> Result<SceneData> {
+        let n = self.validate_kinematics_inputs(qpos, qvel)?;
+        if prev_state.num_envs != n {
+            return Err(Error::ShapeMismatch {
+                context: "InteractiveScene::recompute_kinematic_readings prev_state",
+                expected: format!("batch size {n}"),
+                actual: format!("batch size {}", prev_state.num_envs),
+            });
+        }
+
+        let mut sensors = BTreeMap::new();
+        for (idx, (name, sensor)) in self.sensors.iter().enumerate() {
+            let ctx = SensorStepCtx {
+                qpos,
+                qvel,
+                engine_contact_forces: None,
+                terrain: self.terrain.as_ref(),
+                control_dt: self.control_dt,
+                noisy,
+                key: key.child(u32::try_from(idx)?),
+                device: &self.device,
+            };
+            if let Some(data) = sensor.recompute_step(
+                prev_state.sensors.get(name),
+                base_data.sensors.get(name),
+                prev_vels_override.and_then(|m| m.get(name)),
+                &ctx,
+            )? {
+                sensors.insert(name.clone(), data);
+            }
+        }
+
+        Ok(SceneData { sensors })
+    }
+
+    /// Recomputes differentiable kinematic sensor readings at a reset/initial frame
+    /// (matching [`Self::reset`]).
+    pub fn recompute_static_kinematic_readings(
+        &self,
+        state: &SceneState,
+        qpos: &Tensor<2>,
+        qvel: &Tensor<2>,
+        base_data: &SceneData,
+    ) -> Result<SceneData> {
+        let _ = self.validate_kinematics_inputs(qpos, qvel)?;
+
+        let mut sensors = BTreeMap::new();
+        for (name, sensor) in &self.sensors {
+            let ctx = SensorStepCtx {
+                qpos,
+                qvel,
+                engine_contact_forces: None,
+                terrain: self.terrain.as_ref(),
+                control_dt: self.control_dt,
+                noisy: false,
+                key: Key::seed(0),
+                device: &self.device,
+            };
+            if let Some(data) =
+                sensor.recompute_static(state.sensors.get(name), base_data.sensors.get(name), &ctx)
+            {
+                sensors.insert(name.clone(), data);
+            }
+        }
+
+        Ok(SceneData { sensors })
+    }
+
+    fn validate_kinematics_inputs(&self, qpos: &Tensor<2>, qvel: &Tensor<2>) -> Result<usize> {
+        let [n, nq] = qpos.dims();
+        let [nv_n, nv] = qvel.dims();
+        if n != nv_n {
+            return Err(Error::ShapeMismatch {
+                context: "InteractiveScene kinematics batch size",
+                expected: format!("qvel rows {n}"),
+                actual: format!("qvel rows {nv_n}"),
+            });
+        }
+        if nq < 7 || nv < 6 {
+            return Err(Error::ShapeMismatch {
+                context: "InteractiveScene kinematics width",
+                expected: "qpos >= 7 and qvel >= 6".into(),
+                actual: format!("({nq}, {nv})"),
+            });
+        }
+        for sensor in self.sensors.values() {
+            if let Some(max_qpos_idx) = sensor.max_qpos_idx()
+                && nq <= max_qpos_idx
+            {
+                return Err(Error::ShapeMismatch {
+                    context: "InteractiveScene sensor qpos width",
+                    expected: format!("> {max_qpos_idx}"),
+                    actual: format!("{nq}"),
+                });
+            }
+            if let Some(max_qvel_idx) = sensor.max_qvel_idx()
+                && nv <= max_qvel_idx
+            {
+                return Err(Error::ShapeMismatch {
+                    context: "InteractiveScene sensor qvel width",
+                    expected: format!("> {max_qvel_idx}"),
+                    actual: format!("{nv}"),
+                });
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn lookup_typed<'a, T>(
+    map: &'a BTreeMap<String, SensorData>,
+    name: Option<&str>,
+    default_key: &str,
+    extract: fn(&'a SensorData) -> Option<&'a T>,
+) -> Option<&'a T> {
+    match name {
+        Some(n) => map.get(n).and_then(extract),
+        None => map
+            .get(default_key)
+            .and_then(extract)
+            .or_else(|| map.values().find_map(extract)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sensors::{
+        ContactBodyFilter, ContactSensorCfg, ImuCfg, RayCasterCfg, SensorEntryCfg,
+    };
+    use crate::terrains::GeneratedTerrain;
+    use std::collections::BTreeSet;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn floats<const D: usize>(
+        t: Tensor<D>,
+    ) -> std::result::Result<Vec<f32>, Box<dyn std::error::Error>> {
+        Ok(t.try_into_data()?.try_into_vec::<f32>()?)
+    }
+
+    fn standing_qpos(model: &Model, n: usize, z_offset: f64, device: &Device) -> Tensor<2> {
+        let nq = model.qpos();
+        let nominal_z = model.nominal_standing_z();
+        let mut data = Vec::with_capacity(n * nq);
+        for _ in 0..n {
+            let mut row = vec![0.0_f32; nq];
+            row[2] = (nominal_z + z_offset) as f32;
+            row[3] = 1.0;
+            for (j, &off) in model.offset.iter().enumerate() {
+                row[7 + j] = off as f32;
+            }
+            data.extend(row);
+        }
+        Tensor::from_data(TensorData::new(data, [n, nq]), device)
+    }
+
+    fn zero_qvel(model: &Model, n: usize, device: &Device) -> Tensor<2> {
+        Tensor::zeros([n, model.qvel()], device)
+    }
+
+    #[test]
+    fn contact_sensor_ground_air_timers_and_engine_forces() -> TestResult {
+        let device = Device::flex();
+        let model = Model::new()?;
+        let dt = 0.02;
+        let cfg = InteractiveSceneCfg::single_robot().with_sensor(
+            "contact_feet",
+            SensorCfg::Contact(ContactSensorCfg {
+                bodies: ContactBodyFilter::Feet,
+                force_threshold: 1.0,
+                track_air_time: true,
+            }),
+        );
+        let scene = InteractiveScene::compile(&cfg, &model, None, None, dt, &device)?;
+        let n = 2usize;
+        let b = scene.contact_dim(None);
+        assert_eq!(b, 6);
+
+        let mut q_data = floats(standing_qpos(&model, n, 0.0, &device))?;
+        let nq = model.qpos();
+        q_data[nq + 2] += 0.30;
+        let q_mixed = Tensor::from_data(TensorData::new(q_data, [n, nq]), &device);
+        let v_zero = zero_qvel(&model, n, &device);
+
+        let key = Key::seed(7);
+        let state0 = scene.reset(&q_mixed, &v_zero, false, key)?;
+        let c0 = state0.data.contact(None).ok_or("missing contact")?;
+        let in_c0 = floats(c0.in_contact.clone())?;
+        assert!(in_c0[..b].iter().all(|&x| x == 1.0));
+        assert!(in_c0[b..].iter().all(|&x| x == 0.0));
+
+        let state1 = scene.update(&state0, &q_mixed, &v_zero, None, false, key.child(1))?;
+        let state2 = scene.update(&state1, &q_mixed, &v_zero, None, false, key.child(2))?;
+        let c2 = state2.data.contact(None).ok_or("missing contact")?;
+        let forces2 = floats(c2.forces.clone())?;
+        let air2 = floats(c2.current_air_time.clone())?;
+        let last_air2 = floats(c2.last_air_time.clone())?;
+        let cont2 = floats(c2.current_contact_time.clone())?;
+        let last_cont2 = floats(c2.last_contact_time.clone())?;
+        assert!(forces2[..b].iter().all(|&f| f > 35.0));
+        assert!(forces2[b..].iter().all(|&f| f == 0.0));
+        for &t in &air2[..b] {
+            assert!(t.abs() < 1e-6);
+        }
+        for &t in &cont2[..b] {
+            assert!((t - 2.0 * dt as f32).abs() < 1e-5);
+        }
+        for &t in &air2[b..] {
+            assert!((t - 2.0 * dt as f32).abs() < 1e-5);
+        }
+        for &t in &cont2[b..] {
+            assert!(t.abs() < 1e-6);
+        }
+        assert!(last_air2.iter().all(|&t| t == 0.0));
+        assert!(last_cont2.iter().all(|&t| t == 0.0));
+
+        // Env 1 touches down: current_air_time resets to 0, last_air_time latches 3*dt,
+        // current_contact_time becomes dt.
+        let q_grounded = standing_qpos(&model, n, 0.0, &device);
+        let state3 = scene.update(&state2, &q_grounded, &v_zero, None, false, key.child(3))?;
+        let c3 = state3.data.contact(None).ok_or("missing contact")?;
+        let air3 = floats(c3.current_air_time.clone())?;
+        let last_air3 = floats(c3.last_air_time.clone())?;
+        let cont3 = floats(c3.current_contact_time.clone())?;
+        let last_cont3 = floats(c3.last_contact_time.clone())?;
+        assert!(air3[b..].iter().all(|&t| t == 0.0));
+        assert!(
+            last_air3[b..]
+                .iter()
+                .all(|&t| (t - 3.0 * dt as f32).abs() < 1e-5)
+        );
+        assert!(cont3[b..].iter().all(|&t| (t - dt as f32).abs() < 1e-5));
+        assert!(last_cont3.iter().all(|&t| t == 0.0));
+
+        // Env 0 stays grounded (contact time was 3*dt), env 1 lifts off:
+        // env 1's last_contact_time latches 2*dt and last_air_time stays latched at 3*dt.
+        let state3b = scene.update(&state3, &q_mixed, &v_zero, None, false, key.child(31))?;
+        let c3b = state3b.data.contact(None).ok_or("missing contact")?;
+        let air3b = floats(c3b.current_air_time.clone())?;
+        let last_air3b = floats(c3b.last_air_time.clone())?;
+        let cont3b = floats(c3b.current_contact_time.clone())?;
+        let last_cont3b = floats(c3b.last_contact_time.clone())?;
+        assert!(air3b[b..].iter().all(|&t| (t - dt as f32).abs() < 1e-5));
+        assert!(cont3b[b..].iter().all(|&t| t == 0.0));
+        assert!(
+            last_air3b[b..]
+                .iter()
+                .all(|&t| (t - 3.0 * dt as f32).abs() < 1e-5)
+        );
+        assert!(
+            last_cont3b[b..]
+                .iter()
+                .all(|&t| (t - 2.0 * dt as f32).abs() < 1e-5)
+        );
+
+        let nb = model.links.len() + 1;
+        let mut eng = vec![0.0_f32; n * nb];
+        eng[7] = 123.0;
+        eng[nb + 13] = 88.0;
+        let eng_tensor = Tensor::from_data(TensorData::new(eng, [n, nb]), &device);
+        let state4 = scene.update(
+            &state3,
+            &q_mixed,
+            &v_zero,
+            Some(&eng_tensor),
+            false,
+            key.child(4),
+        )?;
+        let c4 = state4.data.contact(None).ok_or("missing contact")?;
+        assert_eq!(
+            &floats(c4.forces.clone())?[..6],
+            &[123.0, 123.0, 123.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            &floats(c4.forces.clone())?[6..],
+            &[0.0, 0.0, 0.0, 88.0, 88.0, 88.0]
+        );
+        assert_eq!(
+            &floats(c4.in_contact.clone())?[..6],
+            &[1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            &floats(c4.in_contact.clone())?[6..],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        );
+
+        let q_air = standing_qpos(&model, n, 0.30, &device);
+        let air_reset = scene.reset(&q_air, &v_zero, false, key.child(5))?;
+        let air_step = scene.update(&air_reset, &q_air, &v_zero, None, false, key.child(6))?;
+        let done = Tensor::from_data(TensorData::new(vec![true, false], [2]), &device);
+        let spliced = scene.splice(&done, &air_reset, air_step)?;
+        let sp_air = floats(
+            spliced
+                .data
+                .contact(None)
+                .ok_or("missing contact")?
+                .current_air_time
+                .clone(),
+        )?;
+        assert!(sp_air[..b].iter().all(|&t| t == 0.0));
+        assert!(sp_air[b..].iter().all(|&t| (t - dt as f32).abs() < 1e-5));
+        Ok(())
+    }
+
+    #[test]
+    fn imu_sensor_rest_accel_upward_accel_delay_and_splice() -> TestResult {
+        let device = Device::flex();
+        let model = Model::new()?;
+        let dt = 0.02;
+        let cfg = InteractiveSceneCfg::single_robot().with_sensor(
+            "imu",
+            SensorCfg::Imu(ImuCfg {
+                delay_steps: 2,
+                ..ImuCfg::default()
+            }),
+        );
+        let scene = InteractiveScene::compile(&cfg, &model, None, None, dt, &device)?;
+        let n = 2usize;
+        let q = standing_qpos(&model, n, 0.0, &device);
+        let v_rest = zero_qvel(&model, n, &device);
+
+        let key = Key::seed(11);
+        let state0 = scene.reset(&q, &v_rest, false, key)?;
+        let imu0 = state0.data.imu(None).ok_or("missing imu")?;
+        let acc0 = floats(imu0.lin_acc.clone())?;
+        let grav0 = floats(imu0.projected_gravity.clone())?;
+        for w in 0..n {
+            assert!((acc0[w * 3] - 0.0).abs() < 1e-5);
+            assert!((acc0[w * 3 + 1] - 0.0).abs() < 1e-5);
+            assert!((acc0[w * 3 + 2] - 9.81).abs() < 1e-4);
+            assert!((grav0[w * 3 + 2] - (-1.0)).abs() < 1e-5);
+        }
+
+        let nv = model.qvel();
+        let mut v_up_data = vec![0.0_f32; n * nv];
+        v_up_data[2] = 0.4;
+        v_up_data[nv + 5] = 1.5;
+        let v_up = Tensor::from_data(TensorData::new(v_up_data, [n, nv]), &device);
+
+        let s1 = scene.update(&state0, &q, &v_up, None, false, key.child(1))?;
+        let acc1 = floats(s1.data.imu(None).ok_or("imu1")?.lin_acc.clone())?;
+        assert!((acc1[2] - 9.81).abs() < 1e-4);
+
+        let s2 = scene.update(&s1, &q, &v_up, None, false, key.child(2))?;
+        let acc2 = floats(s2.data.imu(None).ok_or("imu2")?.lin_acc.clone())?;
+        assert!((acc2[2] - 9.81).abs() < 1e-4);
+
+        let s3 = scene.update(&s2, &q, &v_up, None, false, key.child(3))?;
+        let imu3 = s3.data.imu(None).ok_or("imu3")?;
+        let acc3 = floats(imu3.lin_acc.clone())?;
+        let ang3 = floats(imu3.ang_vel.clone())?;
+        assert!((acc3[2] - 29.81).abs() < 1e-3);
+        assert!((acc3[5] - 9.81).abs() < 1e-4);
+        assert!((ang3[5] - 1.5).abs() < 1e-4);
+
+        let done = Tensor::from_data(TensorData::new(vec![true, false], [2]), &device);
+        let spliced = scene.splice(&done, &state0, s3)?;
+        let sp_imu = spliced.data.imu(None).ok_or("spliced imu")?;
+        let sp_acc = floats(sp_imu.lin_acc.clone())?;
+        let sp_ang = floats(sp_imu.ang_vel.clone())?;
+        let sp_prev_v = floats(
+            spliced
+                .imu_prev_vel("imu")
+                .ok_or("missing prev_vel")?
+                .clone(),
+        )?;
+        assert!((sp_acc[2] - 9.81).abs() < 1e-4);
+        assert!((sp_ang[5] - 1.5).abs() < 1e-4);
+        assert!((sp_prev_v[2] - 0.0).abs() < 1e-6);
+
+        let s4 = scene.update(&spliced, &q, &v_rest, None, false, key.child(4))?;
+        let acc4 = floats(s4.data.imu(None).ok_or("imu4")?.lin_acc.clone())?;
+        assert!((acc4[2] - 9.81).abs() < 1e-4);
+        assert!((acc4[5] - 9.81).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn named_multi_contact_sensors_coexist_without_overwrite_and_reject_duplicates() -> TestResult {
+        let device = Device::flex();
+        let model = Model::new()?;
+        let dt = 0.02;
+
+        let mut dup_cfg = InteractiveSceneCfg::single_robot();
+        dup_cfg.sensors = vec![
+            SensorEntryCfg {
+                name: "contact_feet".into(),
+                cfg: SensorCfg::Contact(ContactSensorCfg {
+                    bodies: ContactBodyFilter::Feet,
+                    force_threshold: 1.0,
+                    track_air_time: true,
+                }),
+            },
+            SensorEntryCfg {
+                name: "contact_feet".into(),
+                cfg: SensorCfg::Contact(ContactSensorCfg {
+                    bodies: ContactBodyFilter::NonFeet,
+                    force_threshold: 1.0,
+                    track_air_time: false,
+                }),
+            },
+        ];
+        assert!(matches!(
+            InteractiveScene::compile(&dup_cfg, &model, None, None, dt, &device),
+            Err(Error::DuplicateName {
+                kind: "sensor",
+                ref name,
+            }) if name == "contact_feet"
+        ));
+
+        let cfg = InteractiveSceneCfg::standard_locomotion().with_illegal_contact(1.0);
+        let scene = InteractiveScene::compile(&cfg, &model, None, None, dt, &device)?;
+        assert!(scene.has_contact(Some("contact_feet")));
+        assert!(scene.has_contact(Some("contact_illegal")));
+        assert!(!scene.has_contact(Some("nonexistent")));
+
+        let feet_dim = scene.contact_dim(Some("contact_feet"));
+        let illegal_dim = scene.contact_dim(Some("contact_illegal"));
+        assert_eq!(feet_dim, model.feet().len());
+        let unique_foot_bodies: BTreeSet<usize> = model.feet().iter().map(|f| f.body).collect();
+        assert_eq!(illegal_dim, model.links.len() - unique_foot_bodies.len());
+        assert_eq!(scene.contact_dim(None), feet_dim);
+        let names: Vec<&str> = scene.contact_names().collect();
+        assert_eq!(names, vec!["contact_feet", "contact_illegal"]);
+
+        let n = 2usize;
+        let q = standing_qpos(&model, n, 0.0, &device);
+        let v = zero_qvel(&model, n, &device);
+        let state0 = scene.reset(&q, &v, false, Key::seed(1))?;
+        let nb = model.links.len() + 1;
+        let mut eng = vec![0.0_f32; n * nb];
+        eng[7] = 500.0;
+        eng[nb + 1] = 3000.0;
+        let eng_tensor = Tensor::from_data(TensorData::new(eng, [n, nb]), &device);
+        let state1 = scene.update(&state0, &q, &v, Some(&eng_tensor), false, Key::seed(2))?;
+
+        let feet_forces = floats(
+            state1
+                .data
+                .contact(Some("contact_feet"))
+                .ok_or("missing contact_feet")?
+                .forces
+                .clone(),
+        )?;
+        let illegal_forces = floats(
+            state1
+                .data
+                .contact(Some("contact_illegal"))
+                .ok_or("missing contact_illegal")?
+                .forces
+                .clone(),
+        )?;
+
+        assert!(
+            feet_forces[..feet_dim]
+                .iter()
+                .any(|&f| (f - 500.0).abs() < 1e-4)
+        );
+        assert!(illegal_forces[..illegal_dim].iter().all(|&f| f == 0.0));
+        assert!(feet_forces[feet_dim..].iter().all(|&f| f == 0.0));
+        assert!((illegal_forces[illegal_dim] - 3000.0).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn contact_entity_filter_and_recompute_kinematic_readings_differentiate() -> TestResult {
+        use crate::scene::SceneEntityCfg;
+        use crate::terrains::TerrainGeometry;
+
+        let device = Device::flex();
+        let model = Model::new()?;
+        let terrain_cfg = GeneratedTerrain {
+            geometry: TerrainGeometry::HeightField {
+                nrow: 3,
+                ncol: 3,
+                size: [2.0, 2.0, 1.0, 0.1],
+                pos: [0.0, 0.0, 0.0],
+                data: vec![0.0, 0.5, 1.0, 0.0, 0.5, 1.0, 0.0, 0.5, 1.0],
+            },
+            spawns: vec![[0.0, 0.0, 0.5]],
+        };
+        let sampler = TerrainSampler::from_generated(&terrain_cfg, &device)?;
+        let cfg = InteractiveSceneCfg::single_robot()
+            .with_sensor(
+                "entity_contact",
+                SensorCfg::Contact(ContactSensorCfg {
+                    bodies: ContactBodyFilter::Entity(
+                        SceneEntityCfg::bodies(["torso_link", "pelvis"]).preserve_order(true),
+                    ),
+                    force_threshold: 1.0,
+                    track_air_time: false,
+                }),
+            )
+            .with_sensor(
+                "torso_imu",
+                SensorCfg::Imu(ImuCfg {
+                    body_name: Some("torso_link".into()),
+                    ..ImuCfg::default()
+                }),
+            )
+            .with_ray_caster("scan", RayCasterCfg::height_scan_grid([1.0, 1.0], 0.5));
+        let scene = InteractiveScene::compile(
+            &cfg,
+            &model,
+            Some(sampler),
+            Some(terrain_cfg),
+            0.02,
+            &device,
+        )?;
+        assert_eq!(scene.contact_dim(Some("entity_contact")), 2);
+        assert!(scene.has_imu(Some("torso_imu")));
+        assert!(!scene.has_imu(Some("missing_imu")));
+        assert!(scene.has_ray_caster(Some("scan")));
+        assert!(!scene.has_ray_caster(Some("missing_scan")));
+        assert!(scene.has_differentiable_kinematics());
+
+        let q0 = standing_qpos(&model, 1, 0.5, &device);
+        let v0 = zero_qvel(&model, 1, &device);
+        let st0 = scene.reset(&q0, &v0, false, Key::seed(1))?;
+        let st1 = scene.update(&st0, &q0, &v0, None, false, Key::seed(2))?;
+
+        let q_leaf = q0.inner().autodiff().require_grad();
+        let v_leaf = v0.inner().autodiff().require_grad();
+        let diff_data = scene.recompute_kinematic_readings(
+            &st0,
+            &q_leaf,
+            &v_leaf,
+            &st1.data,
+            None,
+            false,
+            Key::seed(2),
+        )?;
+        let imu = diff_data.imu(Some("torso_imu")).ok_or("missing imu")?;
+        let _scan = diff_data.ray_caster(Some("scan")).ok_or("missing scan")?;
+        let loss = imu.ang_vel.clone().sum() + imu.projected_gravity.clone().sum();
+        let grads = loss.backward();
+        let gq = floats(q_leaf.grad(&grads).ok_or("missing qpos grad")?)?;
+        let gv = floats(v_leaf.grad(&grads).ok_or("missing qvel grad")?)?;
+        assert!(gq[4].abs() > 1e-3);
+        assert!(gv[3].abs() > 1e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn imu_offset_transforms_gravity_ang_vel_and_lever_arm_accel() -> TestResult {
+        use crate::sensors::OffsetCfg;
+
+        let device = Device::flex();
+        let model = Model::new()?;
+        let dt = 0.02;
+        // 90 deg rotation around +X: sensor +Y -> body +Z, sensor +Z -> body -Y.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let cfg = InteractiveSceneCfg::single_robot().with_sensor(
+            "imu",
+            SensorCfg::Imu(ImuCfg {
+                offset: OffsetCfg {
+                    pos: [1.0, 0.0, 0.0],
+                    rot: [s, s, 0.0, 0.0],
+                },
+                ..ImuCfg::default()
+            }),
+        );
+        let scene = InteractiveScene::compile(&cfg, &model, None, None, dt, &device)?;
+        let q = standing_qpos(&model, 1, 0.0, &device);
+        let v_zero = zero_qvel(&model, 1, &device);
+        let key = Key::seed(31);
+
+        let s0 = scene.reset(&q, &v_zero, false, key)?;
+        let imu0 = s0.data.imu(None).ok_or("missing imu")?;
+        let grav0 = floats(imu0.projected_gravity.clone())?;
+        // World gravity (0, 0, -1) expressed in sensor frame rotated +90° around X is (0, -1, 0).
+        assert!(grav0[0].abs() < 1e-5);
+        assert!((grav0[1] - (-1.0)).abs() < 1e-5);
+        assert!(grav0[2].abs() < 1e-5);
+
+        // Apply pure yaw rate wz = 2.0 rad/s on root:
+        // - lever arm r = (1, 0, 0) => v_imu = w x r = (0, 2, 0), a_world = (0, 2/dt, 0) = (0, 100, 0)
+        // - f_world = a_world + (0, 0, 9.81) = (0, 100, 9.81)
+        // - rotated into sensor frame (rot_x(-90°)):
+        //   f_sensor = (0, 9.81, -100.0)
+        // - w_sensor = rot_x(-90°) * (0, 0, 2) = (0, 2, 0)
+        let nv = model.qvel();
+        let mut v_yaw = vec![0.0_f32; nv];
+        v_yaw[5] = 2.0;
+        let v1 = Tensor::from_data(TensorData::new(v_yaw, [1, nv]), &device);
+        let s1 = scene.update(&s0, &q, &v1, None, false, key.child(1))?;
+        let imu1 = s1.data.imu(None).ok_or("missing imu")?;
+        let ang1 = floats(imu1.ang_vel.clone())?;
+        let acc1 = floats(imu1.lin_acc.clone())?;
+        assert!(ang1[0].abs() < 1e-5);
+        assert!((ang1[1] - 2.0).abs() < 1e-4);
+        assert!(ang1[2].abs() < 1e-5);
+        assert!(acc1[0].abs() < 1e-4);
+        assert!((acc1[1] - 9.81).abs() < 1e-3);
+        assert!((acc1[2] - (-100.0)).abs() < 1e-2);
+        Ok(())
+    }
+
+    #[test]
+    fn ray_caster_and_camera_compile_wires_exclude_self_body() -> TestResult {
+        use crate::scene::build_scene_render_context;
+        use crate::sensors::{
+            CameraDataType, CameraOffsetCfg, DepthClippingBehavior, GridOrdering, GridPatternCfg,
+            OffsetCfg, PinholeCameraPatternCfg, RayAlignment, RayCaster, RayCasterCamera,
+            RayCasterCameraCfg, RayCasterCfg, RayCasterTarget, RayPatternCfg,
+        };
+
+        let device = Device::flex();
+        let model = Model::new()?;
+        let rc = Arc::new(build_scene_render_context(None, &[], &[], &device)?);
+
+        let root_rc_cfg = RayCasterCfg {
+            body_name: None,
+            camera_name: None,
+            offset: OffsetCfg::default(),
+            ray_alignment: RayAlignment::Base,
+            pattern: RayPatternCfg::Grid(GridPatternCfg {
+                resolution: 0.5,
+                size: [1.0, 1.0],
+                direction: [0.0, 0.0, -1.0],
+                ordering: GridOrdering::Xy,
+            }),
+            max_distance: 10.0,
+            drift_range: [0.0, 0.0],
+            update_period: 0.0,
+            exclude_self_body: true,
+            compute_normals: false,
+            target: RayCasterTarget::TerrainAndStatic,
+        };
+        let root_rc =
+            RayCaster::compile("rc_root", &root_rc_cfg, &model, rc.clone(), 0.02, &device)?;
+        assert_eq!(root_rc.exclude_body(), Some(1));
+
+        let mut no_excl_cfg = root_rc_cfg;
+        no_excl_cfg.exclude_self_body = false;
+        let no_excl_rc = RayCaster::compile(
+            "rc_no_excl",
+            &no_excl_cfg,
+            &model,
+            rc.clone(),
+            0.02,
+            &device,
+        )?;
+        assert_eq!(no_excl_rc.exclude_body(), None);
+
+        let torso_idx = model
+            .links
+            .iter()
+            .position(|l| l.name == "torso_link")
+            .ok_or("missing torso_link")?;
+        let cam_cfg = RayCasterCameraCfg {
+            body_name: Some("torso_link".into()),
+            camera_name: None,
+            offset: CameraOffsetCfg::default(),
+            pattern: PinholeCameraPatternCfg {
+                focal_length: 24.0,
+                horizontal_aperture: 20.955,
+                vertical_aperture: None,
+                horizontal_aperture_offset: 0.0,
+                vertical_aperture_offset: 0.0,
+                width: 4,
+                height: 4,
+            },
+            data_types: vec![CameraDataType::DistanceToImagePlane],
+            min_distance: 0.0,
+            max_distance: 10.0,
+            depth_clipping_behavior: DepthClippingBehavior::Max,
+            drift_range: [0.0, 0.0],
+            rot_noise_deg: [0.0; 3],
+            depth_noise: 0.0,
+            dropout_prob: 0.0,
+            delay_steps: 0,
+            update_period: 0.0,
+            exclude_self_body: true,
+            target: RayCasterTarget::TerrainAndStatic,
+        };
+        let cam = RayCasterCamera::compile("cam", &cam_cfg, &model, rc.clone(), 0.02, &device)?;
+        assert_eq!(cam.exclude_body(), Some(i32::try_from(torso_idx + 1)?));
+
+        let mut cam_no_excl = cam_cfg;
+        cam_no_excl.exclude_self_body = false;
+        let cam_off = RayCasterCamera::compile("cam_off", &cam_no_excl, &model, rc, 0.02, &device)?;
+        assert_eq!(cam_off.exclude_body(), None);
+        Ok(())
+    }
+}

@@ -12,15 +12,17 @@ use crate::envs::vec_env::ObsModality;
 use crate::error::{Error, Result};
 use crate::managers::action_manager::ActionManager;
 use crate::managers::command_manager::{CommandManager, CommandTerm};
-use crate::managers::observation_manager::{FusedObsEvaluator, TerrainSampler};
+use crate::managers::observation_manager::FusedObsEvaluator;
 use crate::managers::reward_manager::{FusedRewardEvaluator, RewardFn};
 use crate::managers::termination_manager::TerminationFn;
-use crate::sensors::sensor_manager::SensorManager;
+use crate::scene::InteractiveScene;
+use crate::sensors::{ContactSensorMeta, ImuSensorMeta, RayCasterCameraMeta};
+use crate::terrains::TerrainSampler;
 use burn::tensor::{Device, Tensor};
 use serde::de::DeserializeOwned;
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Once, OnceLock, PoisonError, RwLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, RwLock};
 
 /// Compiled differentiable observation term closure returning `[N, dim]`.
 pub type ObsFn = Arc<dyn Fn(&EnvView<'_>) -> Result<Tensor<2>> + Send + Sync>;
@@ -89,22 +91,153 @@ pub type CommandCompileFn = Arc<
     dyn Fn(&CompileContext<'_>, &serde_json::Value) -> Result<Box<dyn CommandTerm>> + Send + Sync,
 >;
 
+/// Compile-time collector tracking canonical names of sensors referenced by active MDP terms.
+///
+/// Used during [`crate::envs::ManagerBasedRlEnv`] assembly to prune unreferenced sensors before
+/// simulation starts with zero runtime overhead.
+#[derive(Debug, Default)]
+pub struct SensorUsage(Mutex<BTreeSet<String>>);
+
+impl SensorUsage {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Mutex::new(BTreeSet::new()))
+    }
+
+    pub fn record(&self, name: &str) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.insert(name.to_owned());
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> BTreeSet<String> {
+        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Compile-time context passed to registered MDP term factories.
 pub struct CompileContext<'a> {
     pub model: &'a Model,
     pub device: &'a Device,
     pub active_entity_name: &'a str,
     pub actions: &'a ActionManager,
-    pub sensors: &'a SensorManager,
+    pub scene: &'a InteractiveScene,
     pub terrain: Option<&'a TerrainSampler>,
     pub commands: &'a CommandManager,
     pub dt: f64,
     /// Open extension bag allowing downstream task plugins to inject
     /// domain-specific runtime resources without coupling `surprise-lab`.
     pub extras: &'a BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+    /// Optional compile-time sensor usage collector (`None` for skipped groups/rewards or tests).
+    pub sensor_usage: Option<&'a SensorUsage>,
 }
 
-impl CompileContext<'_> {
+impl<'a> CompileContext<'a> {
+    /// Returns a shallow copy with [`Self::sensor_usage`] disabled (used when compiling skipped
+    /// observation groups or disabled rewards so they still validate without keeping dead sensors).
+    #[must_use]
+    pub fn without_sensor_tracking(&self) -> Self {
+        Self {
+            model: self.model,
+            device: self.device,
+            active_entity_name: self.active_entity_name,
+            actions: self.actions,
+            scene: self.scene,
+            terrain: self.terrain,
+            commands: self.commands,
+            dt: self.dt,
+            extras: self.extras,
+            sensor_usage: None,
+        }
+    }
+
+    /// Marks `sensor_name` as actively consumed when tracking is enabled.
+    pub fn record_sensor(&self, sensor_name: &str) {
+        if let Some(usage) = self.sensor_usage {
+            usage.record(sensor_name);
+        }
+    }
+
+    /// Resolves and records an optional contact sensor (checking `default_fallback`, then default
+    /// `"contact_feet"` when `sensor` is `None`).
+    #[must_use]
+    pub fn use_contact_if_present(
+        &self,
+        sensor: Option<&str>,
+        default_fallback: Option<&str>,
+    ) -> Option<(String, ContactSensorMeta)> {
+        let resolved = match sensor {
+            Some(name) => self.scene.resolve_contact(Some(name)),
+            None => match default_fallback {
+                Some(fb) => self
+                    .scene
+                    .resolve_contact(Some(fb))
+                    .or_else(|| self.scene.resolve_contact(None)),
+                None => self.scene.resolve_contact(None),
+            },
+        }?;
+        self.record_sensor(resolved.0);
+        Some((resolved.0.to_owned(), resolved.1))
+    }
+
+    /// Resolves and records a required contact sensor, returning [`Error::UnknownSensor`] if absent.
+    pub fn require_contact(
+        &self,
+        sensor: Option<&str>,
+        default_fallback: Option<&str>,
+    ) -> Result<(String, ContactSensorMeta)> {
+        self.use_contact_if_present(sensor, default_fallback)
+            .ok_or_else(|| Error::UnknownSensor {
+                kind: "contact sensor",
+                name: sensor
+                    .or(default_fallback)
+                    .unwrap_or("contact_feet")
+                    .to_owned(),
+            })
+    }
+
+    /// Resolves and records a required IMU sensor, returning [`Error::UnknownSensor`] if absent.
+    pub fn require_imu(&self, sensor: Option<&str>) -> Result<(String, ImuSensorMeta)> {
+        let (name, meta) = self
+            .scene
+            .resolve_imu(sensor)
+            .ok_or_else(|| Error::UnknownSensor {
+                kind: "imu sensor",
+                name: sensor.unwrap_or("imu").to_owned(),
+            })?;
+        self.record_sensor(name);
+        Ok((name.to_owned(), meta))
+    }
+
+    /// Resolves and records a required ray-caster sensor, returning `(canonical_name, dim)`.
+    pub fn require_ray_caster(&self, sensor: Option<&str>) -> Result<(String, usize)> {
+        let (name, dim) =
+            self.scene
+                .resolve_ray_caster(sensor)
+                .ok_or_else(|| Error::UnknownSensor {
+                    kind: "ray_caster sensor",
+                    name: sensor.unwrap_or("ray_caster").to_owned(),
+                })?;
+        self.record_sensor(name);
+        Ok((name.to_owned(), dim))
+    }
+
+    /// Resolves and records a required ray-caster camera sensor.
+    pub fn require_ray_caster_camera(
+        &self,
+        sensor: Option<&str>,
+    ) -> Result<(String, RayCasterCameraMeta)> {
+        let (name, meta) = self
+            .scene
+            .resolve_ray_caster_camera(sensor)
+            .ok_or_else(|| Error::UnknownSensor {
+                kind: "ray_caster_camera sensor",
+                name: sensor.unwrap_or("ray_caster_camera").to_owned(),
+            })?;
+        self.record_sensor(name);
+        Ok((name.to_owned(), meta))
+    }
+
     /// Retrieves a borrowed reference to a typed plugin resource stored in [`Self::extras`].
     pub fn extra_ref<T: Any + Send + Sync + 'static>(&self, key: &str) -> Result<&T> {
         let entry = self.extras.get(key).ok_or_else(|| Error::InvalidConfig {

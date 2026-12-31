@@ -11,10 +11,10 @@ use surprise_lab::envs::{
     EnvBuildOptions, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, ObsGroupCfg, PhysicsBackend,
     ResetPolicy, RewardEval, VecEnv,
 };
-use surprise_lab::scene::{RigidObjectCfg, RigidObjectShape};
+use surprise_lab::scene::{RigidObjectCfg, RigidObjectShape, build_scene_render_context};
 use surprise_lab::sensors::{
     CameraConvention, CameraDataType, CameraOffsetCfg, DepthClippingBehavior,
-    PinholeCameraPatternCfg, RayCasterCamera, RayCasterCameraCfg, build_scene_render_context,
+    PinholeCameraPatternCfg, RayCasterCamera, RayCasterCameraCfg,
 };
 use surprise_model::{Body, EngineModel, Geom, GeomType, Options, attach_mjcf_cameras};
 
@@ -407,7 +407,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cfg = ManagerBasedRlEnvCfg::empty("play_depth_camera").into_play();
     cfg.scene.rigid_objects = obstacles;
-    cfg.sensors = cfg.sensors.ray_caster_camera(
+    cfg.scene = cfg.scene.with_ray_caster_camera(
         "head_cam",
         RayCasterCameraCfg {
             body_name: None,
@@ -478,8 +478,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_obs = Some(out.obs);
     }
     let cam_data = env
-        .sensor_state()
-        .readings
+        .scene_state()
+        .data
         .ray_caster_camera(Some("head_cam"))
         .ok_or("missing head_cam reading")?;
     let plane_t = cam_data

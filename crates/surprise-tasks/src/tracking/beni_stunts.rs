@@ -13,8 +13,6 @@ use surprise_lab::envs::mdp::rewards::TorsoClearanceParams;
 use surprise_lab::envs::{EventManagerCfg, SimCfg, WeightedTerm};
 use surprise_lab::managers::{ActionManagerCfg, CurriculumManagerCfg, MetricsManagerCfg};
 use surprise_lab::scene::InteractiveSceneCfg;
-use surprise_lab::sensors::SensorManagerCfg;
-use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::LrScheduleCfg;
 use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
 
@@ -27,9 +25,7 @@ pub fn env_cfg() -> TrackingEnvCfg {
         task_id: TASK_ID.into(),
         sim,
         scene: InteractiveSceneCfg::default(),
-        terrain: TerrainCfg::Plane,
         actions: ActionManagerCfg::model_default(),
-        sensors: SensorManagerCfg::default(),
         motion: MotionCommandParams {
             mirror_prob: 0.0,
             sampling: MotionSamplingCfg::default(),

@@ -311,6 +311,25 @@ pub fn unit_root(qpos: &Tensor<2>) -> Tensor<2> {
     root.clone() / root.square().sum_dim(1).clamp_min(1e-40).sqrt()
 }
 
+/// Moves or re-wraps `t` to match `target` device (including autodiff vs inner backend).
+pub fn match_device<const D: usize>(t: Tensor<D>, target: &Device) -> Tensor<D> {
+    if t.device() == *target {
+        t
+    } else if t.device() == target.clone().without_autodiff() {
+        t.autodiff()
+    } else if t.device().without_autodiff() == *target {
+        t.inner()
+    } else {
+        t.to_device(target)
+    }
+}
+
+/// Detaches `t` from autodiff while preserving its exact original device (autodiff or non-autodiff).
+pub fn detach_keep_device<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
+    let dev = t.device();
+    match_device(t.clone().inner(), &dev)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

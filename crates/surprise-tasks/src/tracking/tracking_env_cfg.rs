@@ -27,8 +27,6 @@ use surprise_lab::managers::{
     ActionManagerCfg, BaseController, CurriculumManagerCfg, MetricsManagerCfg,
 };
 use surprise_lab::scene::InteractiveSceneCfg;
-use surprise_lab::sensors::SensorManagerCfg;
-use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::{OBS_CRITIC, OBS_GOAL, OBS_HISTORY};
 
 fn humanoid_default_sampling() -> MotionSamplingCfg {
@@ -253,9 +251,7 @@ pub struct TrackingEnvCfg {
     pub sim: SimCfg,
     #[serde(default)]
     pub scene: InteractiveSceneCfg,
-    pub terrain: TerrainCfg,
     pub actions: ActionManagerCfg,
-    pub sensors: SensorManagerCfg,
     pub motion: MotionCommandParams,
     pub history_len: usize,
     pub enable_corruption: bool,
@@ -275,9 +271,7 @@ impl TrackingEnvCfg {
             task_id: "Surprise-Mimic-Flat-v0".into(),
             sim,
             scene: InteractiveSceneCfg::default(),
-            terrain: TerrainCfg::Plane,
             actions: ActionManagerCfg::model_default(),
-            sensors: SensorManagerCfg::default(),
             motion: MotionCommandParams {
                 mirror_prob: 0.5,
                 sampling: humanoid_default_sampling(),
@@ -326,9 +320,7 @@ impl TrackingEnvCfg {
             task_id: self.task_id,
             sim: self.sim,
             scene: self.scene,
-            terrain: self.terrain,
             actions: self.actions,
-            sensors: self.sensors,
             commands: CommandManagerCfg {
                 terms: vec![mdp::commands::motion("motion", self.motion)],
             },

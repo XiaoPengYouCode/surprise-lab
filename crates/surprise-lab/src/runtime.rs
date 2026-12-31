@@ -309,7 +309,7 @@ pub fn build_shared_runtime(
     let mut env_cfg = if play { env_cfg.into_play() } else { env_cfg };
     post_play_override(&mut env_cfg)?;
     normalize_control_substeps(&mut engine_model, env_cfg.sim.control_dt)?;
-    if let Some(terrain) = env_cfg.terrain.generate()? {
+    if let Some(terrain) = env_cfg.scene.terrain.generate()? {
         inject_terrain(&mut engine_model, &terrain)?;
     }
     if let Some(p) = &profile {

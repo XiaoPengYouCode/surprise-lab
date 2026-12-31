@@ -15,14 +15,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use surprise_lab::assets::Model;
 use surprise_lab::envs::mdp::commands::{JumpCommand, UniformVelocityCommand};
-use surprise_lab::envs::mdp::{
-    relative_root_z, resolve_contact_reading, validate_contact_sensor, validate_opt_sensor_name,
-};
+use surprise_lab::envs::mdp::{relative_root_z, resolve_contact_reading, validate_opt_sensor_name};
 use surprise_lab::envs::{EnvView, RewardTermCfg};
-use surprise_lab::managers::observation_manager::TerrainSampler;
 use surprise_lab::managers::{
     CommandTerm, CompileContext, RewardFactory, parse_params, register_reward_term,
 };
+use surprise_lab::terrains::TerrainSampler;
 use surprise_lab::utils::geometry::{
     ChainStep, Kinematics, conjugate, cross, gravity, part, rotate, unit_root, yaw,
 };
@@ -1837,9 +1835,8 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: FeetSlideParams = parse_params(FUNC_FEET_SLIDE, raw)?;
-                validate_contact_sensor(ctx.sensors, p.sensor.as_deref(), None)?;
+                let (sensor, _) = ctx.require_contact(p.sensor.as_deref(), None)?;
                 let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
-                let sensor = p.sensor;
                 Ok((
                     Arc::new(move |view| {
                         let n = view.num_envs();
@@ -1849,9 +1846,8 @@ pub(crate) fn register_terms() {
                         };
                         let cache = eval_foot_kinematics(view, spec)?;
                         let v_xy_sq = cache.sole_v_xy.square().sum_dim(2).squeeze_dim::<2>(2);
-                        let contact_in =
-                            resolve_contact_reading(view.sensors, sensor.as_deref(), None)
-                                .filter(|c| c.in_contact.dims() == [n, spec.num_capsules]);
+                        let contact_in = resolve_contact_reading(view.scene, Some(&sensor), None)
+                            .filter(|c| c.in_contact.dims() == [n, spec.num_capsules]);
                         let in_contact = match contact_in {
                             Some(c) => {
                                 let mut cols = Vec::with_capacity(spec.feet.len());
@@ -1913,14 +1909,14 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: FootUnsafeEdgeParams = parse_params(FUNC_FOOT_UNSAFE_EDGE, raw)?;
-                if let Some(name) = p.sensor.as_deref() {
-                    validate_contact_sensor(ctx.sensors, Some(name), None)?;
-                }
+                let sensor = match p.sensor.as_deref() {
+                    Some(name) => Some(ctx.require_contact(Some(name), None)?.0),
+                    None => ctx.use_contact_if_present(None, None).map(|(name, _)| name),
+                };
                 let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
                 let step_threshold = p.step_threshold;
                 let kappa_max = p.kappa_max;
                 let descent_clearance = p.descent_clearance;
-                let sensor = p.sensor;
                 Ok((
                     Arc::new(move |view| {
                         let n = view.num_envs();
@@ -1968,7 +1964,7 @@ pub(crate) fn register_terms() {
                         let sole_clearance = cache.z_min.clone().without_autodiff()
                             - cache.z_terrain.clone().without_autodiff();
                         let contact_in =
-                            resolve_contact_reading(view.sensors, sensor.as_deref(), None)
+                            resolve_contact_reading(view.scene, sensor.as_deref(), None)
                                 .filter(|c| c.in_contact.dims() == [n, spec.num_capsules]);
                         let lambda_f = match contact_in {
                             Some(c) => {
@@ -2978,12 +2974,12 @@ mod tests {
     use surprise_lab::envs::{EnvState, EnvView, Mode};
     use surprise_lab::managers::action_cfg::ActionManagerCfg;
     use surprise_lab::managers::command_manager::{CommandSnapshot, CommandTerm};
-    use surprise_lab::managers::observation_manager::TerrainSampler;
     use surprise_lab::managers::reward_manager::{CompiledRewardTerm, RewardManager};
     use surprise_lab::managers::term_registry::{CompileContext, compile_reward_term};
     use surprise_lab::managers::{ActionManager, CommandManager};
-    use surprise_lab::sensors::SensorManagerCfg;
-    use surprise_lab::sensors::sensor_manager::{ContactReading, SensorManager, SensorReadings};
+    use surprise_lab::scene::{InteractiveScene, InteractiveSceneCfg, SceneData};
+    use surprise_lab::sensors::{ContactSensorData, SensorData};
+    use surprise_lab::terrains::TerrainSampler;
     use surprise_lab::terrains::{GeneratedTerrain, TerrainBox, TerrainGeometry};
     use surprise_lab::utils::geometry::Kinematics;
 
@@ -3044,18 +3040,20 @@ mod tests {
             .set_commands(Tensor::from_data(TensorData::new(v_data, [4, 3]), &d))?;
 
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, dt, &d)?;
+        let scene =
+            InteractiveScene::compile(&InteractiveSceneCfg::default(), &model, None, None, dt, &d)?;
         let extras = BTreeMap::new();
         let ctx = CompileContext {
             model: &model,
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: None,
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
         let (so_fn, so_dt, _) = compile_reward_term(
             &ctx,
@@ -3107,7 +3105,7 @@ mod tests {
         let v_zero = Tensor::zeros([4, nv], &d);
         let act_zero = Tensor::zeros([4, actions.action_dim()], &d);
         let ctrl_zero = Tensor::zeros([4, actions.num_actuators()], &d);
-        let empty_readings = SensorReadings::default();
+        let empty_readings = SceneData::default();
 
         let make_state = |qpos: Tensor<2>| EnvState {
             qpos,
@@ -3298,9 +3296,10 @@ mod tests {
 
         let commands = CommandManager::new();
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(
-            &SensorManagerCfg::standard_locomotion(),
+        let scene = InteractiveScene::compile(
+            &InteractiveSceneCfg::standard_locomotion(),
             &model,
+            None,
             None,
             dt,
             &d,
@@ -3311,11 +3310,12 @@ mod tests {
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: None,
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
         let (slide_fn, slide_dt, _) = compile_reward_term(
             &ctx,
@@ -3373,15 +3373,17 @@ mod tests {
         }
         let in_contact =
             Tensor::from_data(TensorData::new(contact_vec, [3, spec.num_capsules]), &d);
-        let mut readings = SensorReadings::default();
-        readings.contacts.insert(
+        let mut readings = SceneData::default();
+        readings.sensors.insert(
             "contact_feet".into(),
-            ContactReading {
+            SensorData::contact(ContactSensorData {
                 forces: in_contact.clone() * 50.0,
                 in_contact,
-                air_time: Tensor::zeros([3, spec.num_capsules], &d),
-                contact_time: Tensor::zeros([3, spec.num_capsules], &d),
-            },
+                current_air_time: Tensor::zeros([3, spec.num_capsules], &d),
+                last_air_time: Tensor::zeros([3, spec.num_capsules], &d),
+                current_contact_time: Tensor::zeros([3, spec.num_capsules], &d),
+                last_contact_time: Tensor::zeros([3, spec.num_capsules], &d),
+            }),
         );
 
         let q_prev = Tensor::from_data(TensorData::new(q_prev_vec, [3, nq]), &d);
@@ -3538,18 +3540,20 @@ mod tests {
 
         let commands = CommandManager::new();
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, dt, &d)?;
+        let scene =
+            InteractiveScene::compile(&InteractiveSceneCfg::default(), &model, None, None, dt, &d)?;
         let extras = BTreeMap::new();
         let ctx = CompileContext {
             model: &model,
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: Some(&terrain),
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
         let params = FootUnsafeEdgeParams::default();
         let (edge_fn, edge_dt, _) = compile_reward_term(
@@ -3613,7 +3617,7 @@ mod tests {
         let v_zero = Tensor::zeros([5, nv], &d);
         let act_zero = Tensor::zeros([5, actions.action_dim()], &d);
         let ctrl_zero = Tensor::zeros([5, actions.num_actuators()], &d);
-        let empty_readings = SensorReadings::default();
+        let empty_readings = SceneData::default();
 
         let make_state = |qpos: Tensor<2>| EnvState {
             qpos,
@@ -3773,18 +3777,20 @@ mod tests {
 
         let commands = CommandManager::new();
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, dt, &d)?;
+        let scene =
+            InteractiveScene::compile(&InteractiveSceneCfg::default(), &model, None, None, dt, &d)?;
         let extras = BTreeMap::new();
         let ctx = CompileContext {
             model: &model,
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: Some(&terrain),
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
         let params = FootUnsafeEdgeParams::default();
         let (edge_fn, edge_dt, _) = compile_reward_term(
@@ -3832,7 +3838,7 @@ mod tests {
         let v_zero = Tensor::zeros([1, nv], &d);
         let act_zero = Tensor::zeros([1, actions.action_dim()], &d);
         let ctrl_zero = Tensor::zeros([1, actions.num_actuators()], &d);
-        let empty_readings = SensorReadings::default();
+        let empty_readings = SceneData::default();
         let make_state = |qpos: Tensor<2>| EnvState {
             qpos,
             qvel: v_zero.clone(),
@@ -4008,18 +4014,20 @@ mod tests {
             .set_commands(Tensor::from_data(TensorData::new(vel_data, [3, 3]), &d))?;
 
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, dt, &d)?;
+        let scene =
+            InteractiveScene::compile(&InteractiveSceneCfg::default(), &model, None, None, dt, &d)?;
         let extras = BTreeMap::new();
         let ctx = CompileContext {
             model: &model,
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: Some(&terrain),
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
         let (so_fn, so_dt, _) = compile_reward_term(
             &ctx,
@@ -4078,7 +4086,7 @@ mod tests {
         let v_zero = Tensor::zeros([3, nv], &d);
         let act_zero = Tensor::zeros([3, actions.action_dim()], &d);
         let ctrl_zero = Tensor::zeros([3, actions.num_actuators()], &d);
-        let empty_readings = SensorReadings::default();
+        let empty_readings = SceneData::default();
         let make_state = |qpos: Tensor<2>| EnvState {
             qpos,
             qvel: v_zero.clone(),
@@ -4256,18 +4264,20 @@ mod tests {
         let mut commands = CommandManager::new();
         commands.insert("base_velocity", Box::new(vel_cmd));
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, dt, &d)?;
+        let scene =
+            InteractiveScene::compile(&InteractiveSceneCfg::default(), &model, None, None, dt, &d)?;
         let extras = BTreeMap::new();
         let ctx = CompileContext {
             model: &model,
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: None,
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
         let (hdg_fn, hdg_dt, _) =
             compile_reward_term(&ctx, FUNC_TRACK_HEADING, &serde_json::json!({}))?;
@@ -4492,18 +4502,20 @@ mod tests {
         commands.insert("base_velocity", Box::new(vel_cmd));
         commands.insert("gait_phase", gait_cmd);
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, dt, &d)?;
+        let scene =
+            InteractiveScene::compile(&InteractiveSceneCfg::default(), &model, None, None, dt, &d)?;
         let extras = BTreeMap::new();
         let ctx = CompileContext {
             model: &model,
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: Some(&terrain),
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
         let (clr_fn, clr_dt, _) = compile_reward_term(
             &ctx,

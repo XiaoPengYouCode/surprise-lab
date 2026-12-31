@@ -29,7 +29,7 @@ use surprise_lab::scene::{InteractiveSceneCfg, SceneEntityCfg};
 use surprise_lab::sensors::{
     CameraDataType, CameraOffsetCfg, DepthClippingBehavior, GridOrdering, GridPatternCfg,
     OffsetCfg, PinholeCameraPatternCfg, RayAlignment, RayCasterCameraCfg, RayCasterCfg,
-    RayCasterTarget, RayPatternCfg, SensorManagerCfg,
+    RayCasterTarget, RayPatternCfg,
 };
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::{ArchCfg, RunnerCfg};
@@ -54,22 +54,16 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     let mut critic_terms = humanoid_critic_terms();
     critic_terms.extend([
         vel_mdp::observations::gait_phase("gait_phase", None, None),
-        mdp::observations::ray_caster_height_scan(
-            "terrain_scan",
-            0.75,
-            Some("terrain_scan".into()),
-        )
-        .with_clip(-1.5, 1.5),
+        mdp::observations::height_scan("terrain_scan", 0.75, Some("terrain_scan".into()))
+            .with_clip(-1.5, 1.5),
     ]);
     LocomotionVelocityEnvCfg {
         task_id: TASK_ID.into(),
         sim,
-        scene: InteractiveSceneCfg::default(),
-        terrain: TerrainCfg::stairs_locomotion(),
-        actions: ActionManagerCfg::model_default(),
-        sensors: SensorManagerCfg::standard_locomotion()
+        scene: InteractiveSceneCfg::standard_locomotion()
+            .with_terrain(TerrainCfg::stairs_locomotion())
             .with_illegal_contact(1.0)
-            .ray_caster_camera(
+            .with_ray_caster_camera(
                 "depth_front",
                 RayCasterCameraCfg {
                     body_name: None,
@@ -98,7 +92,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                     target: RayCasterTarget::TerrainAndStatic,
                 },
             )
-            .ray_caster(
+            .with_ray_caster(
                 "terrain_scan",
                 RayCasterCfg {
                     body_name: None,
@@ -122,6 +116,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
                     target: RayCasterTarget::TerrainAndStatic,
                 },
             ),
+        actions: ActionManagerCfg::model_default(),
         commands: LocomotionCommandsCfg {
             base_velocity: Some(VelocityCommandParams {
                 lin_vel_x: [-0.3, 1.0],
@@ -338,13 +333,13 @@ mod tests {
     use surprise_lab::envs::mdp::commands::UniformVelocityCommand;
     use surprise_lab::envs::{EnvState, EnvView, Mode};
     use surprise_lab::managers::command_manager::{CommandSnapshot, CommandTerm};
-    use surprise_lab::managers::observation_manager::TerrainSampler;
     use surprise_lab::managers::reward_manager::{CompiledRewardTerm, RewardManager};
     use surprise_lab::managers::term_registry::{
         CompileContext, compile_command_term, compile_reward_term,
     };
     use surprise_lab::managers::{ActionManager, CommandManager};
-    use surprise_lab::sensors::SensorManager;
+    use surprise_lab::scene::InteractiveScene;
+    use surprise_lab::terrains::TerrainSampler;
     use surprise_lab::terrains::{GeneratedTerrain, TerrainBox, TerrainGeometry};
     use surprise_lab::utils::geometry::Kinematics;
     use surprise_lab::{Error, Result};
@@ -392,8 +387,8 @@ mod tests {
         )?;
 
         let actions = ActionManager::compile(&env_cfg.actions, &model, &d)?;
-        let sensors =
-            SensorManager::compile(&env_cfg.sensors, &model, Some(terrain.clone()), dt, &d)?;
+        let scene =
+            InteractiveScene::compile(&env_cfg.scene, &model, Some(terrain.clone()), None, dt, &d)?;
         let extras = BTreeMap::new();
         let mut commands = CommandManager::new();
         for entry in &env_cfg.commands.terms {
@@ -402,11 +397,12 @@ mod tests {
                 device: &d,
                 active_entity_name: "robot",
                 actions: &actions,
-                sensors: &sensors,
+                scene: &scene,
                 terrain: Some(&terrain),
                 commands: &commands,
                 dt,
                 extras: &extras,
+                sensor_usage: None,
             };
             let compiled = compile_command_term(&cmd_ctx, &entry.func, &entry.params)?;
             commands.insert(entry.name.clone(), compiled);
@@ -416,11 +412,12 @@ mod tests {
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: Some(&terrain),
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
         let mut compiled_rewards = Vec::with_capacity(env_cfg.rewards.terms.len());
         for entry in &env_cfg.rewards.terms {

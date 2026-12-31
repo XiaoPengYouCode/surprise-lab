@@ -14,8 +14,7 @@ use crate::managers::curriculum_cfg::{CurriculumManagerCfg, CurriculumTerm};
 use crate::managers::metrics_cfg::MetricsManagerCfg;
 use crate::managers::term_registry;
 use crate::scene::{InteractiveSceneCfg, SceneEntityCfg};
-use crate::sensors::{CameraDataType, ContactBodyFilter, SensorKind, SensorManagerCfg};
-use crate::terrains::TerrainCfg;
+use crate::sensors::{CameraDataType, ContactBodyFilter, SensorCfg};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -1369,9 +1368,7 @@ pub struct ManagerBasedRlEnvCfg {
     pub sim: SimCfg,
     #[serde(default)]
     pub scene: InteractiveSceneCfg,
-    pub terrain: TerrainCfg,
     pub actions: ActionManagerCfg,
-    pub sensors: SensorManagerCfg,
     pub observations: ObservationManagerCfg,
     pub commands: CommandManagerCfg,
     pub events: EventManagerCfg,
@@ -1390,9 +1387,7 @@ impl ManagerBasedRlEnvCfg {
             task_id: task_id.into(),
             sim: SimCfg::default(),
             scene: InteractiveSceneCfg::default(),
-            terrain: TerrainCfg::Plane,
             actions: ActionManagerCfg::model_default(),
-            sensors: SensorManagerCfg::default(),
             commands: CommandManagerCfg::default(),
             observations: ObservationManagerCfg::default(),
             events: EventManagerCfg::default(),
@@ -1419,12 +1414,12 @@ impl ManagerBasedRlEnvCfg {
                 obj.insert("mirror_prob".into(), serde_json::json!(0.0));
             }
         }
-        for sensor in &mut self.sensors.sensors {
-            match &mut sensor.kind {
-                SensorKind::RayCaster(cfg) => {
+        for sensor in &mut self.scene.sensors {
+            match &mut sensor.cfg {
+                SensorCfg::RayCaster(cfg) => {
                     cfg.drift_range = [0.0, 0.0];
                 }
-                SensorKind::RayCasterCamera(cfg) => {
+                SensorCfg::RayCasterCamera(cfg) => {
                     cfg.drift_range = [0.0, 0.0];
                     cfg.rot_noise_deg = [0.0; 3];
                     cfg.depth_noise = 0.0;
@@ -1452,9 +1447,7 @@ impl ManagerBasedRlEnvCfg {
         }
         self.sim.validate()?;
         self.scene.validate()?;
-        self.terrain.validate()?;
         self.actions.validate()?;
-        self.sensors.validate()?;
         self.commands.validate()?;
         self.observations.validate()?;
         self.events.validate()?;
@@ -1515,11 +1508,9 @@ impl ManagerBasedRlEnvCfg {
                 }
             }
         }
-        for sensor in &self.sensors.sensors {
-            if let SensorKind::Contact {
-                bodies: ContactBodyFilter::Entity(entity),
-                ..
-            } = &sensor.kind
+        for sensor in &self.scene.sensors {
+            if let SensorCfg::Contact(contact_cfg) = &sensor.cfg
+                && let ContactBodyFilter::Entity(entity) = &contact_cfg.bodies
                 && !self.scene.has_articulation(&entity.name)
             {
                 return Err(Error::InvalidConfig {
@@ -1598,11 +1589,10 @@ impl ManagerBasedRlEnvCfg {
         consumer_field: &'static str,
         consumer_label: &str,
     ) -> Result<()> {
-        let Some(sensor) = self.sensors.get(sensor_name) else {
+        let Some(sensor) = self.scene.sensor(sensor_name) else {
             let kind = match expected {
                 ExpectedSensorKind::Contact { .. } => "contact sensor",
                 ExpectedSensorKind::Imu => "imu sensor",
-                ExpectedSensorKind::HeightScan => "height_scan sensor",
                 ExpectedSensorKind::RayCaster => "ray_caster sensor",
                 ExpectedSensorKind::RayCasterCamera { .. } => "ray_caster_camera sensor",
             };
@@ -1611,12 +1601,9 @@ impl ManagerBasedRlEnvCfg {
                 name: sensor_name.to_owned(),
             });
         };
-        match (expected, &sensor.kind) {
-            (
-                ExpectedSensorKind::Contact { require_air_time },
-                SensorKind::Contact { track_air_time, .. },
-            ) => {
-                if require_air_time && !*track_air_time {
+        match (expected, &sensor.cfg) {
+            (ExpectedSensorKind::Contact { require_air_time }, SensorCfg::Contact(contact_cfg)) => {
+                if require_air_time && !contact_cfg.track_air_time {
                     return Err(Error::InvalidConfig {
                         field: consumer_field,
                         reason: format!(
@@ -1630,7 +1617,7 @@ impl ManagerBasedRlEnvCfg {
                 ExpectedSensorKind::RayCasterCamera {
                     require_distance_to_camera,
                 },
-                SensorKind::RayCasterCamera(cam_cfg),
+                SensorCfg::RayCasterCamera(cam_cfg),
             ) => {
                 let has_depth = if require_distance_to_camera {
                     cam_cfg
@@ -1656,24 +1643,16 @@ impl ManagerBasedRlEnvCfg {
                 }
                 Ok(())
             }
-            (ExpectedSensorKind::Imu, SensorKind::Imu { .. })
-            | (ExpectedSensorKind::HeightScan, SensorKind::HeightScan { .. })
-            | (ExpectedSensorKind::RayCaster, SensorKind::RayCaster(_)) => Ok(()),
+            (ExpectedSensorKind::Imu, SensorCfg::Imu(_))
+            | (ExpectedSensorKind::RayCaster, SensorCfg::RayCaster(_)) => Ok(()),
             (expected, actual) => {
                 let expected_label = match expected {
                     ExpectedSensorKind::Contact { .. } => "contact",
                     ExpectedSensorKind::Imu => "imu",
-                    ExpectedSensorKind::HeightScan => "height_scan",
                     ExpectedSensorKind::RayCaster => "ray_caster",
                     ExpectedSensorKind::RayCasterCamera { .. } => "ray_caster_camera",
                 };
-                let actual_label = match actual {
-                    SensorKind::Contact { .. } => "contact",
-                    SensorKind::Imu { .. } => "imu",
-                    SensorKind::HeightScan { .. } => "height_scan",
-                    SensorKind::RayCaster(_) => "ray_caster",
-                    SensorKind::RayCasterCamera(_) => "ray_caster_camera",
-                };
+                let actual_label = actual.kind_label();
                 Err(Error::InvalidConfig {
                     field: consumer_field,
                     reason: format!(
@@ -1707,11 +1686,8 @@ impl ManagerBasedRlEnvCfg {
                     | mdp::observations::FUNC_IMU_PROJECTED_GRAVITY => {
                         Some(ExpectedSensorKind::Imu)
                     }
-                    mdp::observations::FUNC_SENSOR_HEIGHT_SCAN => {
-                        Some(ExpectedSensorKind::HeightScan)
-                    }
-                    mdp::observations::FUNC_RAY_CASTER_DISTANCES
-                    | mdp::observations::FUNC_RAY_CASTER_HEIGHT_SCAN => {
+                    mdp::observations::FUNC_HEIGHT_SCAN
+                    | mdp::observations::FUNC_RAY_CASTER_DISTANCES => {
                         Some(ExpectedSensorKind::RayCaster)
                     }
                     mdp::observations::FUNC_RAY_CASTER_CAMERA_DEPTH => {
@@ -1793,7 +1769,6 @@ impl ManagerBasedRlEnvCfg {
 enum ExpectedSensorKind {
     Contact { require_air_time: bool },
     Imu,
-    HeightScan,
     RayCaster,
     RayCasterCamera { require_distance_to_camera: bool },
 }

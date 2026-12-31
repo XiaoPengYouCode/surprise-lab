@@ -10,8 +10,8 @@ use crate::managers::command_manager::{CommandResetPose, CommandSnapshot, Comman
 use crate::managers::metrics_manager::{
     DeferredMetrics, MetricsManager, masked_max_1d, masked_mean_1d,
 };
-use crate::managers::observation_manager::TerrainSampler;
 use crate::managers::term_registry::{CommandFactory, parse_params, register_command_term};
+use crate::terrains::TerrainSampler;
 use crate::utils::geometry::{cat, conjugate, part, rotate, unit_root, yaw};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use serde::{Deserialize, Serialize};

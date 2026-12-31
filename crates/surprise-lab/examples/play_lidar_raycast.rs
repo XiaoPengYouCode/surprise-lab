@@ -11,10 +11,10 @@ use surprise_lab::envs::{
     EnvBuildOptions, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, ObsGroupCfg, PhysicsBackend,
     ResetPolicy, RewardEval, VecEnv,
 };
-use surprise_lab::scene::{RigidObjectCfg, RigidObjectShape};
+use surprise_lab::scene::{RigidObjectCfg, RigidObjectShape, build_scene_render_context};
 use surprise_lab::sensors::{
     GridOrdering, GridPatternCfg, LidarPatternCfg, OffsetCfg, RayAlignment, RayCaster,
-    RayCasterCfg, RayPatternCfg, build_scene_render_context,
+    RayCasterCfg, RayPatternCfg,
 };
 use surprise_lab::terrains::{SubTerrainCfg, SubTerrainEntry, TerrainCfg, TerrainGeneratorCfg};
 use surprise_model::{GeomType, MeshData};
@@ -450,23 +450,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut cfg = ManagerBasedRlEnvCfg::empty("play_lidar_raycast").into_play();
-    cfg.terrain = terrain_cfg;
+    cfg.scene.terrain = terrain_cfg;
     cfg.scene.rigid_objects = obstacles;
-    cfg.sensors = cfg
-        .sensors
-        .ray_caster("lidar_3d", lidar_cfg)
-        .ray_caster("terrain_grid", grid_cfg);
+    cfg.scene = cfg
+        .scene
+        .with_ray_caster("lidar_3d", lidar_cfg)
+        .with_ray_caster("terrain_grid", grid_cfg);
     cfg.observations.groups.push(ObsGroupCfg {
         name: "perception".into(),
         history_len: 1,
         enable_corruption: false,
         terms: vec![
             mdp::observations::ray_caster_distances("lidar_dist", Some("lidar_3d".into())),
-            mdp::observations::ray_caster_height_scan(
-                "grid_hscan",
-                2.0,
-                Some("terrain_grid".into()),
-            ),
+            mdp::observations::height_scan("grid_hscan", 2.0, Some("terrain_grid".into())),
         ],
     });
 
@@ -497,13 +493,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_obs = Some(out.obs);
     }
     let lidar = env
-        .sensor_state()
-        .readings
+        .scene_state()
+        .data
         .ray_caster(Some("lidar_3d"))
         .ok_or("missing lidar_3d reading")?;
     let grid = env
-        .sensor_state()
-        .readings
+        .scene_state()
+        .data
         .ray_caster(Some("terrain_grid"))
         .ok_or("missing terrain_grid reading")?;
     let lidar_pos = lidar.pos_w.clone().try_into_data()?.try_into_vec::<f32>()?;
@@ -529,8 +525,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .try_into_vec::<f32>()?;
     let elapsed = t0.elapsed().as_secs_f64();
 
-    let lidar_rays = env.sensors().ray_caster_dim(Some("lidar_3d"));
-    let grid_rays = env.sensors().ray_caster_dim(Some("terrain_grid"));
+    let lidar_rays = env.scene().ray_caster_dim(Some("lidar_3d"));
+    let grid_rays = env.scene().ray_caster_dim(Some("terrain_grid"));
     assert_eq!(lidar_rays, 16 * 72);
     assert_eq!(grid_rays, 13 * 9);
     assert!(

@@ -244,7 +244,7 @@ pub(crate) fn parse_velocity_clip(
         for (_, len, cmd) in showcase_schedule(env_cfg)? {
             commands.extend(std::iter::repeat_n(cmd, len));
         }
-        let tile_override = match &env_cfg.terrain {
+        let tile_override = match &env_cfg.scene.terrain {
             TerrainCfg::Generator(gen_cfg) => {
                 Some(gen_cfg.num_rows.saturating_sub(1) * gen_cfg.num_cols)
             }
@@ -261,7 +261,7 @@ pub(crate) fn parse_velocity_clip(
         for (_, len, cmd) in showcase_schedule(env_cfg)? {
             commands.extend(std::iter::repeat_n(cmd, len));
         }
-        return Ok(Some(expand_rough_columns(&env_cfg.terrain, commands)));
+        return Ok(Some(expand_rough_columns(&env_cfg.scene.terrain, commands)));
     }
     if raw.eq_ignore_ascii_case("fwd_climb") {
         let vx =
@@ -270,7 +270,7 @@ pub(crate) fn parse_velocity_clip(
         commands.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 50));
         commands.extend(std::iter::repeat_n([vx, 0.0, 0.0], 450));
         commands.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 100));
-        return Ok(Some(expand_rough_columns(&env_cfg.terrain, commands)));
+        return Ok(Some(expand_rough_columns(&env_cfg.scene.terrain, commands)));
     }
     if let Some((name, cmd)) = grid.iter().find(|(n, _)| n.eq_ignore_ascii_case(raw)) {
         let total_horizon = env_cfg.sim.resolved_eval_horizon();

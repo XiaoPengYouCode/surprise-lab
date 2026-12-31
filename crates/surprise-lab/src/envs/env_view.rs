@@ -10,9 +10,9 @@ use crate::envs::vec_env::Mode;
 use crate::error::Result;
 use crate::managers::action_manager::ActionManager;
 use crate::managers::command_manager::{CommandManager, CommandTerm};
-use crate::managers::observation_manager::TerrainSampler;
-use crate::sensors::ray_caster::{RayCasterCameraData, RayCasterData};
-use crate::sensors::sensor_manager::{ContactReading, ImuReading, SensorReadings};
+use crate::scene::SceneData;
+use crate::sensors::{ContactSensorData, ImuData, RayCasterCameraData, RayCasterData};
+use crate::terrains::TerrainSampler;
 use crate::utils::geometry::{ChainStep, Kinematics, cat, conjugate, cross, gravity, part, rotate};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use std::cell::OnceCell;
@@ -132,7 +132,7 @@ pub struct EnvView<'a> {
     pub ctrl: &'a Tensor<2>,
     pub actions: &'a ActionManager,
     pub commands: &'a CommandManager,
-    pub sensors: Option<&'a SensorReadings>,
+    pub scene: Option<&'a SceneData>,
     pub terrain: Option<&'a TerrainSampler>,
     pub obs_key: Key,
     pub clearance_targets: &'a [ClearanceTarget],
@@ -168,7 +168,7 @@ impl<'a> EnvView<'a> {
         ctrl: &'a Tensor<2>,
         actions: &'a ActionManager,
         commands: &'a CommandManager,
-        sensors: Option<&'a SensorReadings>,
+        scene: Option<&'a SceneData>,
         terrain: Option<&'a TerrainSampler>,
         obs_key: Key,
         clearance_targets: &'a [ClearanceTarget],
@@ -188,7 +188,7 @@ impl<'a> EnvView<'a> {
             ctrl,
             actions,
             commands,
-            sensors,
+            scene,
             terrain,
             obs_key,
             clearance_targets,
@@ -452,31 +452,25 @@ impl<'a> EnvView<'a> {
             .clone())
     }
 
-    /// Looks up a named contact sensor reading (or default `"contact_feet"` / first entry).
+    /// Looks up a named contact sensor data (or default `"contact_feet"` / first entry).
     #[must_use]
-    pub fn sensor_contact(&self, name: Option<&str>) -> Option<&ContactReading> {
-        self.sensors.and_then(|s| s.contact(name))
+    pub fn contact(&self, name: Option<&str>) -> Option<&ContactSensorData> {
+        self.scene.and_then(|s| s.contact(name))
     }
 
-    /// Looks up a named IMU sensor reading (or default `"imu"` / first entry).
+    /// Looks up a named IMU sensor data (or default `"imu"` / first entry).
     #[must_use]
-    pub fn sensor_imu(&self, name: Option<&str>) -> Option<&ImuReading> {
-        self.sensors.and_then(|s| s.imu(name))
-    }
-
-    /// Looks up a named height-scan sensor reading (or default `"height_scan"` / first entry).
-    #[must_use]
-    pub fn sensor_height_scan(&self, name: Option<&str>) -> Option<&Tensor<2>> {
-        self.sensors.and_then(|s| s.height_scan(name))
+    pub fn imu(&self, name: Option<&str>) -> Option<&ImuData> {
+        self.scene.and_then(|s| s.imu(name))
     }
 
     #[must_use]
-    pub fn sensor_ray_caster(&self, name: Option<&str>) -> Option<&RayCasterData> {
-        self.sensors.and_then(|s| s.ray_caster(name))
+    pub fn ray_caster(&self, name: Option<&str>) -> Option<&RayCasterData> {
+        self.scene.and_then(|s| s.ray_caster(name))
     }
 
     #[must_use]
-    pub fn sensor_ray_caster_camera(&self, name: Option<&str>) -> Option<&RayCasterCameraData> {
-        self.sensors.and_then(|s| s.ray_caster_camera(name))
+    pub fn ray_caster_camera(&self, name: Option<&str>) -> Option<&RayCasterCameraData> {
+        self.scene.and_then(|s| s.ray_caster_camera(name))
     }
 }

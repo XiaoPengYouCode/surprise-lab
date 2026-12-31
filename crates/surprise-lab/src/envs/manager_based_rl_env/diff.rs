@@ -10,7 +10,7 @@ use crate::envs::vec_env::{DiffVecEnv, Mode, ObsBatch, StepGrads, StepOutput};
 use crate::error::{Error, Result};
 use crate::managers::action_manager::ActionState;
 use crate::managers::command_manager::CommandSnapshot;
-use crate::sensors::sensor_manager::{SensorReadings, SensorState};
+use crate::scene::{SceneData, SceneState};
 use crate::utils::geometry::cat;
 use burn::tensor::{Bool, Device, Gradients, Tensor};
 use std::collections::BTreeMap;
@@ -205,8 +205,8 @@ pub(super) fn fold_history_grad(
 /// Pre-step sensor snapshot and RNG key recorded right after physics so `obs_vjp` can
 /// differentiate kinematic IMU readings back through the previous step's velocity.
 #[derive(Clone)]
-pub(super) struct PrevSensorStep {
-    pub(super) state: SensorState,
+pub(super) struct PrevSceneStep {
+    pub(super) state: SceneState,
     pub(super) key: Key,
 }
 
@@ -220,7 +220,7 @@ pub(super) struct LastReset {
 /// Coupled step-to-step provenance carried between forward steps and BPTT `obs_vjp`.
 #[derive(Clone)]
 pub(super) struct StepProvenance {
-    pub(super) prev_sensor: Option<PrevSensorStep>,
+    pub(super) prev_scene: Option<PrevSceneStep>,
     pub(super) last_fk: Option<surprise_engine::Kinematics>,
     pub(super) last_obs_key: Key,
     pub(super) last_reset: Option<LastReset>,
@@ -229,7 +229,7 @@ pub(super) struct StepProvenance {
 impl StepProvenance {
     pub(super) fn new(seed: u64) -> Self {
         Self {
-            prev_sensor: None,
+            prev_scene: None,
             last_fk: None,
             last_obs_key: Key::seed(seed),
             last_reset: None,
@@ -323,9 +323,9 @@ impl ManagerBasedCotangent {
 pub struct ManagerBasedRlEnvTape<T> {
     prev_state: EnvState,
     prev_action_state: ActionState,
-    prev_sensor_state: SensorState,
-    prev_sensor_readings: SensorReadings,
-    next_sensor_readings: SensorReadings,
+    prev_scene_state: SceneState,
+    prev_scene_data: SceneData,
+    next_scene_data: SceneData,
     prev_command_snap: BTreeMap<String, CommandSnapshot>,
     post_command_snap: BTreeMap<String, CommandSnapshot>,
     base_ctrl: Option<Tensor<2>>,
@@ -405,7 +405,13 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 reason: "differentiable step_diff requires RewardEval::Enabled so forward rewards and VJP stay consistent",
             });
         }
-        if self.sensors.has_delayed_imu() {
+        if self.skip_obs_group.is_some() {
+            return Err(Error::UnsupportedDiffFeature {
+                feature: "skip_obs_group",
+                reason: "differentiable step_diff requires all observation groups to be active",
+            });
+        }
+        if self.scene.has_delayed_imu() {
             return Err(Error::UnsupportedDiffFeature {
                 feature: "Imu(delay_steps > 0)",
                 reason: "delayed IMU BPTT cotangent buffering is not yet implemented; set delay_steps: 0 for differentiable training",
@@ -414,8 +420,8 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         let step_key = self.next_step_key();
         let prev_state = self.state.detached();
         let prev_action_state = self.action_state.clone();
-        let prev_sensor_state = self.sensor_state.detached();
-        let prev_sensor_readings = self.sensor_state.readings.detached();
+        let prev_scene_state = self.scene_state.detached();
+        let prev_scene_data = self.scene_state.data.detached();
         let prev_command_snap = self.commands.snapshot();
         let base_ctrl = self
             .base_controller
@@ -450,9 +456,9 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         let tape = ManagerBasedRlEnvTape {
             prev_state,
             prev_action_state,
-            prev_sensor_state,
-            prev_sensor_readings,
-            next_sensor_readings: finished.next_sensor_readings,
+            prev_scene_state,
+            prev_scene_data,
+            next_scene_data: finished.next_scene_data,
             prev_command_snap,
             post_command_snap,
             base_ctrl,
@@ -509,7 +515,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 &tape.raw_action,
                 &tape.ctrl,
                 &prev_commands,
-                Some(&tape.next_sensor_readings),
+                Some(&tape.next_scene_data),
                 step_obs_key,
                 raw_fk_leaves.as_ref(),
                 true,
@@ -534,7 +540,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             && !has_imu_carry
             && fused_rew_vjp.is_some()
             && self.obs.has_fused_evaluator()
-            && !self.sensors.has_differentiable_kinematics()
+            && !self.scene.has_differentiable_kinematics()
             && let Some(cmds) = &post_commands
         {
             let mut d_frames: BTreeMap<String, Tensor<2>> = BTreeMap::new();
@@ -571,7 +577,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 &tape.raw_action,
                 &tape.ctrl,
                 cmds,
-                Some(&tape.next_sensor_readings),
+                Some(&tape.next_scene_data),
                 step_obs_key,
                 raw_fk_leaves.as_ref(),
                 false,
@@ -671,23 +677,23 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             let next =
                 Self::advance_state(&s, &a, (q.clone(), v.clone(), tape.reached.warm.clone()));
 
-            let prev_imu_vels = if self.sensors.has_differentiable_kinematics() {
-                Some(self.sensors.eval_imu_lin_vels(&s.qpos, &s.qvel))
+            let prev_imu_vels = if self.scene.has_differentiable_kinematics() {
+                Some(self.scene.eval_imu_lin_vels(&s.qpos, &s.qvel))
             } else {
                 None
             };
-            let next_sensors = if self.sensors.has_differentiable_kinematics() {
-                self.sensors.recompute_kinematic_readings(
-                    &tape.prev_sensor_state,
+            let next_scene_data = if self.scene.has_differentiable_kinematics() {
+                self.scene.recompute_kinematic_readings(
+                    &tape.prev_scene_state,
                     &next.qpos,
                     &next.qvel,
-                    &tape.next_sensor_readings,
+                    &tape.next_scene_data,
                     prev_imu_vels.as_ref(),
-                    self.mode,
+                    self.mode == Mode::Train,
                     step_sensor_key,
                 )?
             } else {
-                tape.next_sensor_readings.clone()
+                tape.next_scene_data.clone()
             };
 
             let fk_diff_leaves = fk_raw.as_ref().map(fk_to_diff_leaves);
@@ -701,7 +707,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                         &a,
                         &ctrl_leaf,
                         &prev_commands,
-                        Some(&next_sensors),
+                        Some(&next_scene_data),
                         step_obs_key,
                         fk_ref,
                         true,
@@ -727,7 +733,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                     &a,
                     &ctrl_leaf,
                     cmds,
-                    Some(&next_sensors),
+                    Some(&next_scene_data),
                     step_obs_key,
                     fk_ref,
                     false,
@@ -988,7 +994,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             self.group_needs_reset_obs_splice(group_name, *grp_corr, distinct_reset_key)
         });
         if self.obs.has_fused_evaluator()
-            && !self.sensors.has_differentiable_kinematics()
+            && !self.scene.has_differentiable_kinematics()
             && !any_needs_reset_splice
         {
             let raw_fk_leaves = tape.prev_provenance.last_fk.as_ref().map(fk_to_leaves);
@@ -998,7 +1004,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 &zero_act,
                 &zero_ctrl,
                 &prev_commands,
-                Some(&tape.prev_sensor_readings),
+                Some(&tape.prev_scene_data),
                 tape.prev_provenance.last_obs_key,
                 raw_fk_leaves.as_ref(),
                 false,
@@ -1048,46 +1054,43 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
 
         let s = ManagerBasedCotangent::leaves(&tape.prev_state);
         let mut prev_vel_leaves: BTreeMap<String, Tensor<2>> = BTreeMap::new();
-        let prev_sensors = if self.sensors.has_differentiable_kinematics() {
-            if let Some(prev_sensor) = &tape.prev_provenance.prev_sensor {
-                for name in self.sensors.zero_delay_imu_names() {
-                    let v_prev = prev_sensor
-                        .state
-                        .imu_prev_vels()
-                        .get(name)
-                        .unwrap_or(&prev_sensor.state.prev_root_vel_world);
-                    prev_vel_leaves.insert(name.to_owned(), leaf(v_prev));
+        let prev_scene_data = if self.scene.has_differentiable_kinematics() {
+            if let Some(prev_scene) = &tape.prev_provenance.prev_scene {
+                for name in self.scene.zero_delay_imu_names() {
+                    if let Some(v_prev) = prev_scene.state.imu_prev_vel(name) {
+                        prev_vel_leaves.insert(name.to_owned(), leaf(v_prev));
+                    }
                 }
-                let stepped = self.sensors.recompute_kinematic_readings(
-                    &prev_sensor.state,
+                let stepped = self.scene.recompute_kinematic_readings(
+                    &prev_scene.state,
                     &s.qpos,
                     &s.qvel,
-                    &tape.prev_sensor_readings,
+                    &tape.prev_scene_data,
                     Some(&prev_vel_leaves),
-                    self.mode,
-                    prev_sensor.key,
+                    self.mode == Mode::Train,
+                    prev_scene.key,
                 )?;
                 if let Some(reset_mask) = tape.prev_provenance.reset_mask() {
-                    let static_r = self.sensors.recompute_static_kinematic_readings(
-                        &tape.prev_sensor_state,
+                    let static_r = self.scene.recompute_static_kinematic_readings(
+                        &tape.prev_scene_state,
                         &s.qpos,
                         &s.qvel,
-                        &tape.prev_sensor_readings,
+                        &tape.prev_scene_data,
                     )?;
                     stepped.splice(reset_mask, &static_r)
                 } else {
                     stepped
                 }
             } else {
-                self.sensors.recompute_static_kinematic_readings(
-                    &tape.prev_sensor_state,
+                self.scene.recompute_static_kinematic_readings(
+                    &tape.prev_scene_state,
                     &s.qpos,
                     &s.qvel,
-                    &tape.prev_sensor_readings,
+                    &tape.prev_scene_data,
                 )?
             }
         } else {
-            tape.prev_sensor_readings.clone()
+            tape.prev_scene_data.clone()
         };
 
         let fk_diff_leaves = prev_fk_raw.as_ref().map(fk_to_diff_leaves);
@@ -1099,7 +1102,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             &zero_act,
             &zero_ctrl,
             &prev_commands,
-            Some(&prev_sensors),
+            Some(&prev_scene_data),
             tape.prev_provenance.last_obs_key,
             fk_ref,
             false,

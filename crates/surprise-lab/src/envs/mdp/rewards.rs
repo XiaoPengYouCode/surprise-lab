@@ -9,9 +9,7 @@ use crate::assets::model::Model;
 use crate::envs::env_view::EnvView;
 use crate::envs::manager_based_rl_env_cfg::{JointMask, RewardTermCfg};
 use crate::envs::mdp::commands::{JumpCommand, UniformVelocityCommand};
-use crate::envs::mdp::{
-    relative_root_z, resolve_contact_reading, validate_contact_sensor, validate_opt_sensor_name,
-};
+use crate::envs::mdp::{relative_root_z, resolve_contact_reading, validate_opt_sensor_name};
 use crate::error::{Error, Result};
 use crate::managers::observation_manager::JointSelection;
 use crate::managers::term_registry::{RewardFactory, parse_params, register_reward_term};
@@ -1106,26 +1104,24 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: FeetAirTimeParams = parse_params(FUNC_FEET_AIR_TIME, raw)?;
-                validate_contact_sensor(ctx.sensors, p.sensor.as_deref(), None)?;
-                if !ctx.sensors.has_contact_air_time(p.sensor.as_deref()) {
+                let (sensor, meta) = ctx.require_contact(p.sensor.as_deref(), None)?;
+                if !meta.track_air_time {
                     return Err(Error::InvalidConfig {
                         field: "rewards.feet_air_time.sensor",
                         reason: format!(
-                            "reward `{FUNC_FEET_AIR_TIME}` requires contact sensor `{}` with track_air_time = true",
-                            p.sensor.as_deref().unwrap_or("contact_feet")
+                            "reward `{FUNC_FEET_AIR_TIME}` requires contact sensor `{sensor}` with track_air_time = true"
                         ),
                     });
                 }
                 let threshold = p.threshold;
-                let sensor = p.sensor;
                 Ok((
                     Arc::new(move |view| {
                         let Some(contact) =
-                            resolve_contact_reading(view.sensors, sensor.as_deref(), None)
+                            resolve_contact_reading(view.scene, Some(&sensor), None)
                         else {
                             return Ok(Tensor::zeros([view.num_envs()], &view.next.qpos.device()));
                         };
-                        let air = relu(contact.air_time.clone() - threshold)
+                        let air = relu(contact.current_air_time.clone() - threshold)
                             .mean_dim(1)
                             .squeeze_dim::<1>(1);
                         if let Some(vel_cmd) = view.first_command::<UniformVelocityCommand>() {
@@ -1169,16 +1165,14 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: UndesiredContactsParams = parse_params(FUNC_UNDESIRED_CONTACTS, raw)?;
-                validate_contact_sensor(ctx.sensors, p.sensor.as_deref(), Some("contact_illegal"))?;
+                let (sensor, _) =
+                    ctx.require_contact(p.sensor.as_deref(), Some("contact_illegal"))?;
                 let threshold = f64::from(p.force_threshold);
-                let sensor = p.sensor;
                 Ok((
                     Arc::new(move |view| {
-                        let Some(contact) = resolve_contact_reading(
-                            view.sensors,
-                            sensor.as_deref(),
-                            Some("contact_illegal"),
-                        ) else {
+                        let Some(contact) =
+                            resolve_contact_reading(view.scene, Some(&sensor), None)
+                        else {
                             return Ok(Tensor::zeros([view.num_envs()], &view.next.qpos.device()));
                         };
                         Ok(relu(contact.forces.clone() - threshold)

@@ -6,7 +6,8 @@ use crate::envs::{EventTerm, EventTermCfg, mdp};
 use crate::managers::command_manager::{CommandResetPose, CommandSnapshot};
 use crate::managers::curriculum_manager::EpisodeTerrainStats;
 use crate::managers::{ActionDelayCfg, ActionFilterCfg, MetricKind, MetricTermCfg};
-use crate::sensors::{SensorKind, SensorManagerCfg, SensorTermCfg};
+use crate::scene::InteractiveSceneCfg;
+use crate::sensors::{ImuCfg, RayCasterCfg, SensorCfg};
 use crate::utils::geometry::part;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -237,8 +238,6 @@ fn test_velocity_flat_cfg() -> ManagerBasedRlEnvCfg {
     use crate::managers::curriculum_cfg::CurriculumManagerCfg;
     use crate::managers::metrics_cfg::MetricsManagerCfg;
     use crate::scene::InteractiveSceneCfg;
-    use crate::sensors::SensorManagerCfg;
-    use crate::terrains::TerrainCfg;
 
     let sim = SimCfg::default();
     let policy_terms = vec![
@@ -261,10 +260,8 @@ fn test_velocity_flat_cfg() -> ManagerBasedRlEnvCfg {
     ManagerBasedRlEnvCfg {
         task_id: "test_velocity_flat".into(),
         sim,
-        scene: InteractiveSceneCfg::default(),
-        terrain: TerrainCfg::Plane,
+        scene: InteractiveSceneCfg::standard_locomotion(),
         actions: ActionManagerCfg::model_default(),
-        sensors: SensorManagerCfg::standard_locomotion(),
         commands: CommandManagerCfg {
             terms: vec![mdp::commands::velocity_2d(
                 "base_velocity",
@@ -323,15 +320,17 @@ fn test_velocity_rough_cfg() -> ManagerBasedRlEnvCfg {
 
     let mut cfg = test_velocity_flat_cfg();
     cfg.task_id = "test_velocity_rough".into();
-    cfg.terrain = TerrainCfg::rough_locomotion();
+    cfg.scene.terrain = TerrainCfg::rough_locomotion();
     cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
+    cfg.scene = cfg.scene.with_ray_caster(
+        "height_scan",
+        RayCasterCfg::height_scan_grid([1.2, 0.8], 0.2),
+    );
     if let Some(critic) = cfg.observations.group_mut("critic") {
         critic.terms.push(mdp::observations::height_scan(
             "height_scan",
-            [1.2, 0.8],
-            0.2,
             0.75,
-            true,
+            Some("height_scan".into()),
         ));
     }
     cfg
@@ -389,7 +388,7 @@ fn manager_env_reset_step_and_vjp_match_finite_differences() -> Result<()> {
     let _ = env.reset(None)?;
     let saved_state = env.state.clone();
     let saved_action_state = env.action_state.clone();
-    let saved_sensor_state = env.sensor_state.clone();
+    let saved_sensor_state = env.scene_state.clone();
     let saved_step_count = env.step_count;
 
     let actions_vec: Vec<f32> = (0..2 * act_dim)
@@ -428,7 +427,7 @@ fn manager_env_reset_step_and_vjp_match_finite_differences() -> Result<()> {
         )?;
         probe.state = saved_state.clone();
         probe.action_state = saved_action_state.clone();
-        probe.sensor_state = saved_sensor_state.clone();
+        probe.scene_state = saved_sensor_state.clone();
         probe.step_count = saved_step_count;
         let a_t = Tensor::from_data(TensorData::new(a_vec, [2, act_dim]), &d);
         let out = probe.step(&a_t)?;
@@ -480,7 +479,7 @@ fn manager_env_multistep_bptt_with_delay_filter_and_history_matches_fd() -> Resu
 
     let saved_state = env.state.clone();
     let saved_action_state = env.action_state.clone();
-    let saved_sensor_state = env.sensor_state.clone();
+    let saved_sensor_state = env.scene_state.clone();
     let saved_histories = env.histories.clone();
     let saved_step_count = env.step_count;
     let saved_provenance = env.provenance.clone();
@@ -545,7 +544,7 @@ fn manager_env_multistep_bptt_with_delay_filter_and_history_matches_fd() -> Resu
             ManagerBasedRlEnv::new(backend, Model::new()?, make_cfg(), 2, Mode::Eval, 31, &d)?;
         probe.state = saved_state.clone();
         probe.action_state = saved_action_state.clone();
-        probe.sensor_state = saved_sensor_state.clone();
+        probe.scene_state = saved_sensor_state.clone();
         probe.histories = saved_histories.clone();
         probe.step_count = saved_step_count;
         probe.provenance = saved_provenance.clone();
@@ -706,7 +705,7 @@ fn torque_l2_with_delay_filter_step_vjp_matches_finite_differences() -> Result<(
 
     let saved_state = env.state.clone();
     let saved_action_state = env.action_state.clone();
-    let saved_sensor_state = env.sensor_state.clone();
+    let saved_sensor_state = env.scene_state.clone();
     let saved_step_count = env.step_count;
 
     let a0_vec: Vec<f32> = (0..2 * act_dim)
@@ -739,7 +738,7 @@ fn torque_l2_with_delay_filter_step_vjp_matches_finite_differences() -> Result<(
             ManagerBasedRlEnv::new(backend, Model::new()?, make_cfg(), 2, Mode::Eval, 61, &d)?;
         probe.state = saved_state.clone();
         probe.action_state = saved_action_state.clone();
-        probe.sensor_state = saved_sensor_state.clone();
+        probe.scene_state = saved_sensor_state.clone();
         probe.step_count = saved_step_count;
         let t0 = Tensor::from_data(TensorData::new(a0_cand, [2, act_dim]), &d);
         let t1 = Tensor::from_data(TensorData::new(a1_vec.clone(), [2, act_dim]), &d);
@@ -771,34 +770,23 @@ fn manager_env_imu_and_sensor_height_scan_bptt_matches_fd() -> Result<()> {
     let d = Device::flex();
     let make_cfg = || {
         let mut cfg = test_velocity_rough_cfg().into_play();
-        cfg.sensors = SensorManagerCfg {
-            sensors: vec![
-                SensorTermCfg {
-                    name: "torso_imu".into(),
-                    kind: SensorKind::Imu {
-                        body_name: Some("torso_link".into()),
-                        lin_acc_noise: 0.0,
-                        ang_vel_noise: 0.0,
-                        lin_acc_bias: 0.0,
-                        ang_vel_bias: 0.0,
-                        delay_steps: 0,
-                    },
-                },
-                SensorTermCfg {
-                    name: "height_scan".into(),
-                    kind: SensorKind::HeightScan {
-                        size: [1.0, 0.8],
-                        resolution: 0.25,
-                        offset: 0.75,
-                    },
-                },
-            ],
-        };
+        cfg.scene = InteractiveSceneCfg::single_robot()
+            .with_sensor(
+                "torso_imu",
+                SensorCfg::Imu(ImuCfg {
+                    body_name: Some("torso_link".into()),
+                    ..ImuCfg::default()
+                }),
+            )
+            .with_ray_caster(
+                "height_scan",
+                RayCasterCfg::height_scan_grid([1.0, 0.8], 0.25),
+            );
         let sensor_terms = vec![
             mdp::observations::imu_lin_acc("imu_lin_acc", 0.1, Some("torso_imu".into())),
             mdp::observations::imu_ang_vel("imu_ang_vel", 0.5, Some("torso_imu".into())),
             mdp::observations::imu_projected_gravity("imu_proj_grav", Some("torso_imu".into())),
-            mdp::observations::sensor_height_scan("sensor_scan", Some("height_scan".into())),
+            mdp::observations::height_scan("sensor_scan", 0.75, Some("height_scan".into())),
         ];
         for group in &mut cfg.observations.groups {
             group.history_len = 1;
@@ -826,7 +814,7 @@ fn manager_env_imu_and_sensor_height_scan_bptt_matches_fd() -> Result<()> {
 
     let saved_state = env.state.clone();
     let saved_action_state = env.action_state.clone();
-    let saved_sensor_state = env.sensor_state.clone();
+    let saved_sensor_state = env.scene_state.clone();
     let saved_histories = env.histories.clone();
     let saved_step_count = env.step_count;
     let saved_provenance = env.provenance.clone();
@@ -895,7 +883,7 @@ fn manager_env_imu_and_sensor_height_scan_bptt_matches_fd() -> Result<()> {
             ManagerBasedRlEnv::new(backend, Model::new()?, make_cfg(), 2, Mode::Eval, 73, &d)?;
         probe.state = saved_state.clone();
         probe.action_state = saved_action_state.clone();
-        probe.sensor_state = saved_sensor_state.clone();
+        probe.scene_state = saved_sensor_state.clone();
         probe.histories = saved_histories.clone();
         probe.step_count = saved_step_count;
         probe.provenance = saved_provenance.clone();
@@ -939,19 +927,20 @@ fn manager_env_imu_and_sensor_height_scan_bptt_matches_fd() -> Result<()> {
 fn step_diff_rejects_delayed_imu_instead_of_silently_detaching() -> Result<()> {
     let d = Device::flex();
     let mut cfg = test_velocity_flat_cfg().into_play();
-    cfg.sensors = SensorManagerCfg {
-        sensors: vec![SensorTermCfg {
-            name: "delayed_imu".into(),
-            kind: SensorKind::Imu {
-                body_name: None,
-                lin_acc_noise: 0.0,
-                ang_vel_noise: 0.0,
-                lin_acc_bias: 0.0,
-                ang_vel_bias: 0.0,
-                delay_steps: 2,
-            },
-        }],
-    };
+    cfg.scene = InteractiveSceneCfg::single_robot().with_sensor(
+        "delayed_imu",
+        SensorCfg::Imu(ImuCfg {
+            delay_steps: 2,
+            ..ImuCfg::default()
+        }),
+    );
+    for group in &mut cfg.observations.groups {
+        group.terms.push(mdp::observations::imu_ang_vel(
+            "delayed_imu_ang_vel",
+            1.0,
+            Some("delayed_imu".into()),
+        ));
+    }
     let backend = MockPhysicsBackend {
         dt: 0.02,
         vel_decay: 0.95,
@@ -974,6 +963,172 @@ fn step_diff_rejects_delayed_imu_instead_of_silently_detaching() -> Result<()> {
         }
     ));
     assert_eq!(env.step_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn dead_sensor_pruning_drops_unused_and_skipped_group_sensors() -> Result<()> {
+    use crate::envs::ObsGroupCfg;
+    use crate::managers::CustomObsEntry;
+    use crate::sensors::{ContactBodyFilter, ContactSensorCfg};
+
+    let d = Device::flex();
+    let make_cfg = || {
+        let mut cfg = test_velocity_flat_cfg().into_play();
+        cfg.metrics.terms.clear();
+        cfg.rewards.terms.clear();
+        cfg.terminations.terms.clear();
+        cfg.scene = InteractiveSceneCfg::single_robot()
+            .with_sensor("actor_imu", SensorCfg::Imu(ImuCfg::default()))
+            .with_sensor(
+                "unused_imu",
+                SensorCfg::Imu(ImuCfg {
+                    delay_steps: 2,
+                    ..ImuCfg::default()
+                }),
+            )
+            .with_ray_caster(
+                "critic_scan",
+                RayCasterCfg::height_scan_grid([1.0, 1.0], 0.5),
+            )
+            .with_sensor(
+                "reward_contact",
+                SensorCfg::Contact(ContactSensorCfg {
+                    bodies: ContactBodyFilter::Feet,
+                    force_threshold: 1.0,
+                    track_air_time: true,
+                }),
+            );
+        cfg.observations.groups = vec![
+            ObsGroupCfg {
+                name: "actor".into(),
+                terms: vec![mdp::observations::imu_ang_vel(
+                    "imu_w",
+                    1.0,
+                    Some("actor_imu".into()),
+                )],
+                history_len: 1,
+                enable_corruption: false,
+            },
+            ObsGroupCfg {
+                name: "critic".into(),
+                terms: vec![mdp::observations::height_scan(
+                    "scan",
+                    0.5,
+                    Some("critic_scan".into()),
+                )],
+                history_len: 1,
+                enable_corruption: false,
+            },
+        ];
+        cfg.rewards.terms.push(mdp::rewards::feet_air_time(
+            "air_time",
+            1.0,
+            0.1,
+            Some("reward_contact".into()),
+        ));
+        cfg
+    };
+
+    let backend = || MockPhysicsBackend {
+        dt: 0.02,
+        vel_decay: 0.95,
+    };
+
+    // 1. Default train options: actor_imu, critic_scan, reward_contact kept; unused_imu pruned!
+    let mut full_env =
+        ManagerBasedRlEnv::new(backend(), Model::new()?, make_cfg(), 2, Mode::Train, 7, &d)?;
+    let full_sensors: Vec<&str> = full_env.scene().sensor_names().collect();
+    assert_eq!(
+        full_sensors,
+        vec!["actor_imu", "critic_scan", "reward_contact"]
+    );
+    // Because unused_imu (delay_steps=2) was pruned, step_diff succeeds!
+    assert!(!full_env.scene().has_delayed_imu());
+    let zero_act = Tensor::zeros([2, full_env.action_spec().dim], &d);
+    let _ = full_env.step_diff(&zero_act)?;
+
+    // 2. Eval options skipping "critic" + RewardEval::Skipped: only actor_imu survives!
+    let eval_opts = EnvBuildOptions::default()
+        .for_eval()
+        .with_reward_eval(RewardEval::Skipped);
+    let mut eval_env = ManagerBasedRlEnv::with_options(
+        backend(),
+        Model::new()?,
+        make_cfg(),
+        2,
+        Mode::Eval,
+        7,
+        &d,
+        eval_opts,
+    )?;
+    let eval_sensors: Vec<&str> = eval_env.scene().sensor_names().collect();
+    assert_eq!(eval_sensors, vec!["actor_imu"]);
+    // Critic group spec is still intact for inspection, and stepping actor-only works cleanly.
+    assert!(
+        eval_env
+            .obs_spec()
+            .groups
+            .iter()
+            .any(|g| g.name == "critic")
+    );
+    let out = eval_env.step(&zero_act)?;
+    assert!(out.obs.contains_key("actor"));
+    assert!(!out.obs.contains_key("critic"));
+    // step_diff rejects RewardEval::Skipped (and skip_obs_group) to keep pruning sound.
+    assert!(matches!(
+        eval_env.step_diff(&zero_act).err(),
+        Some(Error::UnsupportedDiffFeature {
+            feature: "RewardEval::Skipped",
+            ..
+        })
+    ));
+
+    // 2b. Eval options skipping only "critic" (rewards enabled): actor_imu + reward_contact kept,
+    // critic_scan pruned, and step_diff rejects skip_obs_group.
+    let mut skip_critic_env = ManagerBasedRlEnv::with_options(
+        backend(),
+        Model::new()?,
+        make_cfg(),
+        2,
+        Mode::Eval,
+        7,
+        &d,
+        EnvBuildOptions::default().for_eval(),
+    )?;
+    let skip_critic_sensors: Vec<&str> = skip_critic_env.scene().sensor_names().collect();
+    assert_eq!(skip_critic_sensors, vec!["actor_imu", "reward_contact"]);
+    assert!(matches!(
+        skip_critic_env.step_diff(&zero_act).err(),
+        Some(Error::UnsupportedDiffFeature {
+            feature: "skip_obs_group",
+            ..
+        })
+    ));
+
+    // 3. Opaque custom obs closure disables pruning so custom code can read any configured sensor.
+    let mut custom_opts = EnvBuildOptions::default();
+    custom_opts.custom.obs.push(CustomObsEntry {
+        group: "actor".into(),
+        name: "custom_probe".into(),
+        dim: 1,
+        func: Arc::new(|view| Ok(Tensor::zeros([view.num_envs(), 1], view.device))),
+    });
+    let custom_env = ManagerBasedRlEnv::with_options(
+        backend(),
+        Model::new()?,
+        make_cfg(),
+        2,
+        Mode::Eval,
+        7,
+        &d,
+        custom_opts,
+    )?;
+    let custom_sensors: Vec<&str> = custom_env.scene().sensor_names().collect();
+    assert_eq!(
+        custom_sensors,
+        vec!["actor_imu", "critic_scan", "reward_contact", "unused_imu"]
+    );
     Ok(())
 }
 
@@ -1451,8 +1606,8 @@ fn prepare_reset_pool_aligns_obs_with_curriculum_tiles() -> Result<()> {
     assert_eq!(floats(out.terminated.float())?, vec![1.0, 0.0]);
 
     let recomputed_sensors =
-        env.sensors
-            .reset(&env.state.qpos, &env.state.qvel, Mode::Eval, Key::seed(1))?;
+        env.scene
+            .reset(&env.state.qpos, &env.state.qvel, false, Key::seed(1))?;
     let zero_act = Tensor::zeros([2, act_dim], &d);
     let zero_ctrl = Tensor::zeros([2, env.actions.num_actuators()], &d);
     let view = env.make_view(
@@ -1461,7 +1616,7 @@ fn prepare_reset_pool_aligns_obs_with_curriculum_tiles() -> Result<()> {
         &zero_act,
         &zero_ctrl,
         &env.commands,
-        Some(&recomputed_sensors.readings),
+        Some(&recomputed_sensors.data),
         Key::seed(1),
         None,
         false,
@@ -1947,7 +2102,7 @@ fn spawn_xy_jitter_adjusts_root_z_for_terrain_height() -> Result<()> {
     // Single box tile with a narrow elevated center box (platform_width = 0.4, height = 0.50).
     // Large XY jitter moves spawn off the central box onto the z = 0 floor, so root Z must drop
     // by ~0.50 m (never stay floating or conversely clip when moving onto a higher surface).
-    cfg.terrain = TerrainCfg::Generator(TerrainGeneratorCfg {
+    cfg.scene.terrain = TerrainCfg::Generator(TerrainGeneratorCfg {
         seed: 7,
         num_rows: 1,
         num_cols: 1,
@@ -1987,7 +2142,7 @@ fn spawn_xy_jitter_adjusts_root_z_for_terrain_height() -> Result<()> {
     let env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 32, Mode::Train, 99, &d)?;
     let nq = env.model().qpos();
     let q = floats(env.state.qpos.clone())?;
-    let terrain = env.terrain.as_ref().expect("terrain sampler");
+    let terrain = env.scene.terrain().expect("terrain sampler");
     let xs: Vec<f32> = (0..32).map(|i| q[i * nq]).collect();
     let ys: Vec<f32> = (0..32).map(|i| q[i * nq + 1]).collect();
     let hs = floats(

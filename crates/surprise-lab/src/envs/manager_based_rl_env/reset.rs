@@ -12,8 +12,8 @@ use crate::managers::action_manager::ActionState;
 use crate::managers::command_manager::{CommandResetPose, CommandSnapshot};
 use crate::managers::curriculum_manager::EpisodeTerrainStats;
 use crate::managers::observation_manager::ObsHistory;
-use crate::sensors::ray_caster::match_device;
-use crate::sensors::sensor_manager::SensorState;
+use crate::scene::SceneState;
+use crate::utils::geometry::match_device;
 use crate::utils::geometry::{cat, part};
 use crate::utils::randomization::{PhysicsDrBatch, Randomization};
 use burn::tensor::{Bool, Device, Tensor, TensorData};
@@ -224,7 +224,7 @@ impl TerrainProgress {
 pub(super) struct ResetPool {
     state: EnvState,
     action_state: ActionState,
-    sensor_state: SensorState,
+    scene_state: SceneState,
     dr: Option<PhysicsDrBatch>,
     obs_frames: BTreeMap<String, ObsHistory>,
     fk: Option<surprise_engine::Kinematics>,
@@ -284,19 +284,15 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let action_state = self
             .actions
             .reset(self.num_envs, key.child(rng_salts::POOL_ACTION))?;
-        let sensor_state = self.sensors.reset(
+        let scene_state = self.scene.reset(
             &state.qpos,
             &state.qvel,
-            self.mode,
+            self.mode == Mode::Train,
             key.child(rng_salts::POOL_SENSORS),
         )?;
         let reset_obs_key = key.child(rng_salts::POOL_OBS);
-        let (raw_frames, pool_fk) = self.eval_static_obs(
-            &state,
-            &pool_commands,
-            &sensor_state.readings,
-            reset_obs_key,
-        )?;
+        let (raw_frames, pool_fk) =
+            self.eval_static_obs(&state, &pool_commands, &scene_state.data, reset_obs_key)?;
         let obs_frames = self.init_histories_from_frames(raw_frames)?;
         let dr = self
             .events
@@ -313,7 +309,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         self.reset_pool = Some(ResetPool {
             state,
             action_state,
-            sensor_state,
+            scene_state,
             dr,
             obs_frames,
             fk: if self.obs.has_fused_evaluator() {
@@ -398,9 +394,9 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         self.action_state =
             self.actions
                 .splice(mask, &pool.action_state, self.action_state.clone())?;
-        self.sensor_state =
-            self.sensors
-                .splice(mask, &pool.sensor_state, self.sensor_state.clone())?;
+        self.scene_state = self
+            .scene
+            .splice(mask, &pool.scene_state, self.scene_state.clone())?;
         if startup.physics.is_none() {
             self.dr = match (&self.dr, &pool.dr) {
                 (Some(cur), Some(fresh)) => Some(PhysicsDrBatch {
@@ -485,7 +481,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let (base_qpos, base_qvel) = match pose_override {
             Some(pose) => {
                 let qpos = if self.commands.anchors_reset_pose_to_terrain()
-                    && let Some(terrain) = &self.generated_terrain
+                    && let Some(terrain) = self.scene.generated_terrain()
                     && !terrain.spawns.is_empty()
                 {
                     let nq = self.model.qpos();
@@ -511,7 +507,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 (qpos, pose.qvel)
             }
             None => {
-                let qpos = if let Some(terrain) = &self.generated_terrain
+                let qpos = if let Some(terrain) = self.scene.generated_terrain()
                     && !terrain.spawns.is_empty()
                 {
                     let nq = self.model.qpos();
@@ -603,7 +599,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
         // Re-sample terrain height on GPU after XY perturbation so robots never spawn clipped
         // into slopes, curbs, or stairs.
-        let qpos = if xy_perturbed && let Some(terrain) = &self.terrain {
+        let qpos = if xy_perturbed && let Some(terrain) = self.scene.terrain() {
             let h_spawn = terrain.sample_xy_raw(base_x, base_y);
             let h_new = terrain.sample_xy_raw(part(&qpos, 0, 1), part(&qpos, 1, 1));
             let delta_z = match_device(h_new - h_spawn, &qpos.device());
@@ -639,7 +635,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         tile_override: Option<usize>,
     ) -> Result<ObsBatch> {
         let tile_indices: Vec<usize> = if let Some(tile_idx) = tile_override
-            && let Some(terrain) = &self.generated_terrain
+            && let Some(terrain) = self.scene.generated_terrain()
             && !terrain.spawns.is_empty()
         {
             vec![tile_idx.min(terrain.spawns.len() - 1); self.num_envs]
@@ -712,15 +708,15 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let action_state = self
             .actions
             .reset(self.num_envs, reset_key.child(rng_salts::RESET_ACTION))?;
-        let sensor_state = self.sensors.reset(
+        let scene_state = self.scene.reset(
             &fresh.qpos,
             &fresh.qvel,
-            self.mode,
+            self.mode == Mode::Train,
             reset_key.child(rng_salts::RESET_SENSORS),
         )?;
         let obs_key = reset_key.child(rng_salts::RESET_OBS);
         let (raw_frames, reset_fk) =
-            self.eval_static_obs(&fresh, &self.commands, &sensor_state.readings, obs_key)?;
+            self.eval_static_obs(&fresh, &self.commands, &scene_state.data, obs_key)?;
         let histories = self.init_histories_from_frames(raw_frames)?;
 
         if let Some(progress) = &mut self.terrain_progress {
@@ -728,11 +724,11 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         }
         self.state = fresh;
         self.action_state = action_state;
-        self.sensor_state = sensor_state;
+        self.scene_state = scene_state;
         self.dr = dr;
         self.histories = histories;
         self.provenance = StepProvenance {
-            prev_sensor: None,
+            prev_scene: None,
             last_fk: reset_fk,
             last_obs_key: obs_key,
             last_reset: Some(LastReset {
@@ -827,13 +823,13 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             self.action_state =
                 self.actions
                     .splice(mask, &fresh_action, self.action_state.clone())?;
-            self.sensor_state = self.sensors.reset_subset(
+            self.scene_state = self.scene.reset_subset(
                 &self.state.qpos,
                 &self.state.qvel,
                 done_vec,
-                self.mode,
+                self.mode == Mode::Train,
                 reset_key.child(rng_salts::RESET_SENSORS),
-                self.sensor_state.clone(),
+                self.scene_state.clone(),
             )?;
 
             if startup.physics.is_none() {
@@ -864,7 +860,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             let (raw_frames, reset_fk) = self.eval_static_obs(
                 &self.state,
                 &self.commands,
-                &self.sensor_state.readings,
+                &self.scene_state.data,
                 reset_obs_key,
             )?;
             let fresh_histories = self.init_histories_from_frames(raw_frames)?;

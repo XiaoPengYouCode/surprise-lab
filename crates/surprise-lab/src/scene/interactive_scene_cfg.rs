@@ -9,6 +9,11 @@
 //!   and auxiliary rigid objects in the scene.
 
 use crate::assets::Model;
+use crate::sensors::{
+    ContactBodyFilter, ContactSensorCfg, ImuCfg, RayCasterCameraCfg, RayCasterCfg, SensorCfg,
+    SensorEntryCfg,
+};
+use crate::terrains::TerrainCfg;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -428,16 +433,20 @@ pub struct RigidObjectCfg {
     pub is_static: bool,
 }
 
-/// Top-level scene blueprint declaring parallel environments, spacing, articulations,
-/// and auxiliary rigid objects (`InteractiveSceneCfg`).
+/// Top-level scene blueprint declaring parallel environments, spacing, terrain, articulations,
+/// auxiliary rigid objects, and sensors (`InteractiveSceneCfg`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InteractiveSceneCfg {
     pub num_envs: usize,
     pub env_spacing: f32,
     #[serde(default)]
+    pub terrain: TerrainCfg,
+    #[serde(default)]
     pub articulations: Vec<ArticulationCfg>,
     #[serde(default)]
     pub rigid_objects: Vec<RigidObjectCfg>,
+    #[serde(default)]
+    pub sensors: Vec<SensorEntryCfg>,
 }
 
 impl Default for InteractiveSceneCfg {
@@ -447,15 +456,117 @@ impl Default for InteractiveSceneCfg {
 }
 
 impl InteractiveSceneCfg {
-    /// Standard single-articulation scene (`"robot"`, 256 envs, 2.5 m spacing).
+    /// Standard single-articulation scene (`"robot"`, 256 envs, 2.5 m spacing, flat plane).
     #[must_use]
     pub fn single_robot() -> Self {
         Self {
             num_envs: 256,
             env_spacing: 2.5,
+            terrain: TerrainCfg::Plane,
             articulations: vec![ArticulationCfg::default()],
             rigid_objects: Vec::new(),
+            sensors: Vec::new(),
         }
+    }
+
+    /// Sets the procedural terrain configuration for the scene.
+    #[must_use]
+    pub fn with_terrain(mut self, terrain: TerrainCfg) -> Self {
+        self.terrain = terrain;
+        self
+    }
+
+    /// Standard locomotion scene: single `"robot"` articulation + foot contact sensor + root IMU.
+    #[must_use]
+    pub fn standard_locomotion() -> Self {
+        Self::single_robot().with_standard_locomotion_sensors()
+    }
+
+    /// Attaches the standard locomotion sensor suite (foot/wheel contact sensor + root IMU).
+    #[must_use]
+    pub fn with_standard_locomotion_sensors(mut self) -> Self {
+        self.upsert_sensor(SensorEntryCfg {
+            name: "contact_feet".into(),
+            cfg: SensorCfg::Contact(ContactSensorCfg {
+                bodies: ContactBodyFilter::Feet,
+                force_threshold: 1.0,
+                track_air_time: true,
+            }),
+        });
+        self.upsert_sensor(SensorEntryCfg {
+            name: "imu".into(),
+            cfg: SensorCfg::Imu(ImuCfg {
+                lin_acc_noise: 0.20,
+                ang_vel_noise: 0.05,
+                lin_acc_bias: 0.05,
+                ang_vel_bias: 0.01,
+                ..ImuCfg::default()
+            }),
+        });
+        self
+    }
+
+    /// Upserts a `"contact_illegal"` contact sensor tracking all non-foot bodies.
+    #[must_use]
+    pub fn with_illegal_contact(mut self, force_threshold: f32) -> Self {
+        self.upsert_sensor(SensorEntryCfg {
+            name: "contact_illegal".into(),
+            cfg: SensorCfg::Contact(ContactSensorCfg {
+                bodies: ContactBodyFilter::NonFeet,
+                force_threshold,
+                track_air_time: false,
+            }),
+        });
+        self
+    }
+
+    /// Upserts a named [`crate::sensors::RayCaster`].
+    #[must_use]
+    pub fn with_ray_caster(mut self, name: impl Into<String>, cfg: RayCasterCfg) -> Self {
+        self.upsert_sensor(SensorEntryCfg {
+            name: name.into(),
+            cfg: SensorCfg::RayCaster(cfg),
+        });
+        self
+    }
+
+    /// Upserts a named [`crate::sensors::RayCasterCamera`].
+    #[must_use]
+    pub fn with_ray_caster_camera(
+        mut self,
+        name: impl Into<String>,
+        cfg: RayCasterCameraCfg,
+    ) -> Self {
+        self.upsert_sensor(SensorEntryCfg {
+            name: name.into(),
+            cfg: SensorCfg::RayCasterCamera(cfg),
+        });
+        self
+    }
+
+    /// Upserts an arbitrary named [`SensorCfg`].
+    #[must_use]
+    pub fn with_sensor(mut self, name: impl Into<String>, cfg: SensorCfg) -> Self {
+        self.upsert_sensor(SensorEntryCfg {
+            name: name.into(),
+            cfg,
+        });
+        self
+    }
+
+    /// Inserts or replaces a sensor by `entry.name`.
+    pub fn upsert_sensor(&mut self, entry: SensorEntryCfg) {
+        if let Some(slot) = self.sensors.iter_mut().find(|s| s.name == entry.name) {
+            *slot = entry;
+        } else {
+            self.sensors.push(entry);
+        }
+    }
+
+    /// Returns a declared sensor entry by name, if present.
+    #[must_use]
+    pub fn sensor(&self, name: &str) -> Option<&SensorEntryCfg> {
+        self.sensors.iter().find(|s| s.name == name)
     }
 
     /// True if any articulation or rigid object in the scene has the given `name`.
@@ -511,6 +622,8 @@ impl InteractiveSceneCfg {
                 ),
             });
         }
+
+        self.terrain.validate()?;
 
         let mut seen = BTreeSet::new();
         for art in &self.articulations {
@@ -573,6 +686,23 @@ impl InteractiveSceneCfg {
                 obj.init_pos,
                 obj.init_quat,
             )?;
+        }
+
+        let mut seen_sensors = BTreeSet::new();
+        for entry in &self.sensors {
+            if entry.name.trim().is_empty() {
+                return Err(Error::InvalidConfig {
+                    field: "scene.sensors.name",
+                    reason: "sensor name must be non-empty".into(),
+                });
+            }
+            if !seen_sensors.insert(entry.name.as_str()) {
+                return Err(Error::DuplicateName {
+                    kind: "sensor",
+                    name: entry.name.clone(),
+                });
+            }
+            entry.cfg.validate()?;
         }
 
         Ok(())

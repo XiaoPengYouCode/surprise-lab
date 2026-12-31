@@ -16,8 +16,6 @@ use surprise_lab::managers::{
     ActionManagerCfg, BucketSamplerCfg, CurriculumManagerCfg, MetricsManagerCfg,
 };
 use surprise_lab::scene::InteractiveSceneCfg;
-use surprise_lab::sensors::SensorManagerCfg;
-use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::RunnerCfg;
 use surprise_rl::{LeafOptim, LrScheduleCfg};
 
@@ -30,9 +28,7 @@ pub fn env_cfg() -> TrackingEnvCfg {
         task_id: TASK_ID.into(),
         sim,
         scene: InteractiveSceneCfg::default(),
-        terrain: TerrainCfg::Plane,
         actions: ActionManagerCfg::model_default(),
-        sensors: SensorManagerCfg::default(),
         motion: MotionCommandParams {
             mirror_prob: 0.5,
             sampling: MotionSamplingCfg::weighted_groups([

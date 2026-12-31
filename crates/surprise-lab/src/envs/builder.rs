@@ -15,7 +15,7 @@ use crate::managers::action_cfg::{
 use crate::managers::curriculum_cfg::{CurriculumManagerCfg, CurriculumTerm, CurriculumTermCfg};
 use crate::managers::metrics_cfg::{MetricKind, MetricTermCfg, MetricsManagerCfg};
 use crate::scene::{ArticulationCfg, InteractiveSceneCfg, RigidObjectCfg};
-use crate::sensors::{SensorKind, SensorManagerCfg, SensorTermCfg};
+use crate::sensors::{SensorCfg, SensorEntryCfg};
 use crate::terrains::TerrainCfg;
 
 /// Fluent builder for [`ObsGroupCfg`].
@@ -290,9 +290,7 @@ impl EnvCfgBuilder {
                 task_id: task_id.into(),
                 sim: SimCfg::default(),
                 scene: InteractiveSceneCfg::default(),
-                terrain: TerrainCfg::Plane,
                 actions: ActionManagerCfg::model_default(),
-                sensors: SensorManagerCfg::default(),
                 observations: ObservationManagerCfg::default(),
                 commands: CommandManagerCfg::default(),
                 events: EventManagerCfg::default(),
@@ -352,7 +350,7 @@ impl EnvCfgBuilder {
 
     #[must_use]
     pub fn terrain(mut self, terrain: TerrainCfg) -> Self {
-        self.cfg.terrain = terrain;
+        self.cfg.scene.terrain = terrain;
         self
     }
 
@@ -384,16 +382,10 @@ impl EnvCfgBuilder {
     }
 
     #[must_use]
-    pub fn sensors(mut self, sensors: SensorManagerCfg) -> Self {
-        self.cfg.sensors = sensors;
-        self
-    }
-
-    #[must_use]
-    pub fn sensor(mut self, name: impl Into<String>, kind: SensorKind) -> Self {
-        self.cfg.sensors.upsert(SensorTermCfg {
+    pub fn sensor(mut self, name: impl Into<String>, cfg: SensorCfg) -> Self {
+        self.cfg.scene.upsert_sensor(SensorEntryCfg {
             name: name.into(),
-            kind,
+            cfg,
         });
         self
     }

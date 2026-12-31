@@ -22,8 +22,6 @@ use surprise_lab::managers::action_cfg::ActionManagerCfg;
 use surprise_lab::managers::curriculum_cfg::CurriculumManagerCfg;
 use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::InteractiveSceneCfg;
-use surprise_lab::sensors::SensorManagerCfg;
-use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
 use surprise_rl::{LrScheduleCfg, OBS_CRITIC, OBS_POLICY};
 
@@ -285,9 +283,7 @@ pub struct LocomotionVelocityEnvCfg {
     pub sim: SimCfg,
     #[serde(default)]
     pub scene: InteractiveSceneCfg,
-    pub terrain: TerrainCfg,
     pub actions: ActionManagerCfg,
-    pub sensors: SensorManagerCfg,
     pub commands: LocomotionCommandsCfg,
     pub observations: ObservationManagerCfg,
     pub events: EventManagerCfg,
@@ -306,9 +302,7 @@ impl LocomotionVelocityEnvCfg {
             task_id: self.task_id,
             sim: self.sim,
             scene: self.scene,
-            terrain: self.terrain,
             actions: self.actions,
-            sensors: self.sensors,
             observations: self.observations,
             commands: self.commands.into_command_manager_cfg(),
             events: self.events,

@@ -15,7 +15,8 @@ pub mod terminations;
 
 use crate::envs::env_view::EnvView;
 use crate::error::{Error, Result};
-use crate::sensors::sensor_manager::{ContactReading, SensorManager, SensorReadings};
+use crate::scene::SceneData;
+use crate::sensors::ContactSensorData;
 use crate::utils::geometry::part;
 use burn::tensor::Tensor;
 
@@ -58,49 +59,20 @@ pub fn validate_opt_sensor_name(
     Ok(())
 }
 
-/// Validates that a contact sensor exists in `sensors` (checking `default_fallback` then default
-/// `"contact_feet"` when `sensor` is `None`).
-pub fn validate_contact_sensor(
-    sensors: &SensorManager,
-    sensor: Option<&str>,
-    default_fallback: Option<&str>,
-) -> Result<()> {
-    let ok = match sensor {
-        Some(name) => sensors.has_contact(Some(name)),
-        None => match default_fallback {
-            Some(fb) => sensors.has_contact(Some(fb)) || sensors.has_contact(None),
-            None => sensors.has_contact(None),
-        },
-    };
-    if !ok {
-        let missing = sensor
-            .or(default_fallback)
-            .unwrap_or("contact_feet")
-            .to_owned();
-        return Err(Error::UnknownSensor {
-            kind: "contact sensor",
-            name: missing,
-        });
-    }
-    Ok(())
-}
-
-/// Resolves a contact sensor reading from `sensors` (checking `default_fallback` then default
+/// Resolves a contact sensor data payload from `scene` (checking `default_fallback` then default
 /// `"contact_feet"` when `sensor` is `None`).
 #[must_use]
 pub fn resolve_contact_reading<'a>(
-    sensors: Option<&'a SensorReadings>,
+    scene: Option<&'a SceneData>,
     sensor: Option<&str>,
     default_fallback: Option<&str>,
-) -> Option<&'a ContactReading> {
-    let readings = sensors?;
+) -> Option<&'a ContactSensorData> {
+    let data = scene?;
     match sensor {
-        Some(name) => readings.contact(Some(name)),
+        Some(name) => data.contact(Some(name)),
         None => match default_fallback {
-            Some(fb) => readings
-                .contact(Some(fb))
-                .or_else(|| readings.contact(None)),
-            None => readings.contact(None),
+            Some(fb) => data.contact(Some(fb)).or_else(|| data.contact(None)),
+            None => data.contact(None),
         },
     }
 }

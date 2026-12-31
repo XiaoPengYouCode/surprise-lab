@@ -130,7 +130,7 @@ mod tests {
         CompileContext, compile_obs_term, validate_obs_term,
     };
     use surprise_lab::managers::{ActionManager, CommandManager};
-    use surprise_lab::sensors::{SensorManager, SensorManagerCfg};
+    use surprise_lab::scene::{InteractiveScene, InteractiveSceneCfg};
     use surprise_lab::utils::geometry::Kinematics;
 
     #[test]
@@ -168,18 +168,20 @@ mod tests {
         commands.insert("base_velocity", Box::new(vel_cmd));
         commands.insert("gait_phase", gait_cmd);
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, dt, &d)?;
+        let scene =
+            InteractiveScene::compile(&InteractiveSceneCfg::default(), &model, None, None, dt, &d)?;
         let extras = BTreeMap::new();
         let ctx = CompileContext {
             model: &model,
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: None,
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
 
         let q = Tensor::zeros([2, nq], &d);

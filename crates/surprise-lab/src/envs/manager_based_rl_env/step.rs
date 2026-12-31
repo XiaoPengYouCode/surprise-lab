@@ -1,7 +1,7 @@
 //! Forward control-step post-processing, interval events, and deferred metric recording.
 
 use super::{
-    ManagerBasedRlEnv, PhysicsBackend, PrevSensorStep, ResetPolicy, RewardEval, StepResult,
+    ManagerBasedRlEnv, PhysicsBackend, PrevSceneStep, ResetPolicy, RewardEval, StepResult,
     bool_vec, fk_to_leaves, rng_salts, sanitize,
 };
 use crate::envs::env_state::EnvState;
@@ -13,7 +13,7 @@ use crate::error::Result;
 use crate::managers::action_manager::ActionState;
 use crate::managers::command_manager::CommandSnapshot;
 use crate::managers::metrics_manager::{masked_max_1d, masked_mean_1d, masked_mean_rows};
-use crate::sensors::sensor_manager::{SensorReadings, SensorState};
+use crate::scene::{SceneData, SceneState};
 use crate::utils::geometry::part;
 use burn::tensor::{Bool, Tensor};
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ use surprise_kernel::random::{Key, Keys};
 
 pub(super) struct FinishStepResult {
     pub(super) out: StepOutput,
-    pub(super) next_sensor_readings: SensorReadings,
+    pub(super) next_scene_data: SceneData,
     pub(super) done: Tensor<1, Bool>,
     pub(super) post_cmd_snap: Option<BTreeMap<String, CommandSnapshot>>,
     pub(super) reached_fk: Option<surprise_engine::Kinematics>,
@@ -31,7 +31,7 @@ pub(super) struct FinishStepResult {
 impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     fn relative_root_z(&self, qpos: &Tensor<2>) -> Tensor<1> {
         let z = part(qpos, 2, 1);
-        match &self.terrain {
+        match self.scene.terrain() {
             Some(t) => (z - t.root_ground_z(qpos)).squeeze_dim::<1>(1),
             None => z.squeeze_dim::<1>(1),
         }
@@ -103,7 +103,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     fn record_step_metrics(
         &mut self,
         next_state: &EnvState,
-        next_sensor_state: &SensorState,
+        next_scene_state: &SceneState,
         actions: &Tensor<2>,
         reward_terms: Vec<(String, Tensor<1>)>,
         reward_matrix: Option<(Vec<String>, Tensor<2>)>,
@@ -150,11 +150,16 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         }
 
         if self.metrics.tracks_contact()
-            && let Some(c) = next_sensor_state.readings.contact(None)
+            && let Some(c) = next_scene_state.data.contact(None)
         {
             let forces = c.forces.clone().mean_dim(1).squeeze_dim::<1>(1).inner();
             let in_contact = c.in_contact.clone().mean_dim(1).squeeze_dim::<1>(1).inner();
-            let air_time = c.air_time.clone().mean_dim(1).squeeze_dim::<1>(1).inner();
+            let air_time = c
+                .current_air_time
+                .clone()
+                .mean_dim(1)
+                .squeeze_dim::<1>(1)
+                .inner();
             let stacked: Tensor<2> = Tensor::stack(vec![forces, in_contact, air_time], 0);
             let means = masked_mean_rows(&stacked, active_mask);
             self.deferred_metrics.record_mean_batch(
@@ -216,15 +221,15 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         );
         let sensor_key = step_key.child(rng_salts::STEP_SENSORS);
         let obs_key = step_key.child(rng_salts::STEP_OBS);
-        let next_sensor_state = self.sensors.update(
-            &self.sensor_state,
+        let next_scene_state = self.scene.update(
+            &self.scene_state,
             &next_state.qpos,
             &next_state.qvel,
             Some(&step_res.contact_forces),
-            self.mode,
+            self.mode == Mode::Train,
             sensor_key,
         )?;
-        let next_sensor_readings = next_sensor_state.readings.detached();
+        let next_scene_data = next_scene_state.data.detached();
 
         let pre_fk_full = self.compute_state_fk(&next_state)?;
         let pre_fk_leaves = pre_fk_full.as_ref().map(fk_to_leaves);
@@ -235,7 +240,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 actions,
                 ctrl,
                 &self.commands,
-                Some(&next_sensor_state.readings),
+                Some(&next_scene_state.data),
                 obs_key,
                 pre_fk_leaves.as_ref(),
                 true,
@@ -287,7 +292,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
         self.record_step_metrics(
             &next_state,
-            &next_sensor_state,
+            &next_scene_state,
             actions,
             reward_terms,
             reward_matrix,
@@ -296,13 +301,13 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             self.active_mask = Some(prev.bool_and(done.clone().bool_not()));
         }
 
-        self.provenance.prev_sensor = Some(PrevSensorStep {
-            state: self.sensor_state.detached(),
+        self.provenance.prev_scene = Some(PrevSceneStep {
+            state: self.scene_state.detached(),
             key: sensor_key,
         });
         self.state = next_state;
         self.action_state = next_action_state;
-        self.sensor_state = next_sensor_state;
+        self.scene_state = next_scene_state;
 
         // Advance command generators (resampling, heading/carrot integration, jump phase tick,
         // motion frame advance) and optional residual base controller on the post-physics state.
@@ -335,7 +340,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 actions,
                 ctrl,
                 &self.commands,
-                Some(&self.sensor_state.readings),
+                Some(&self.scene_state.data),
                 obs_key,
                 pre_fk.as_ref(),
                 false,
@@ -375,14 +380,14 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         }
 
         if state_mutated_by_interval {
-            if let Some(prev_sensor) = &self.provenance.prev_sensor {
-                self.sensors.refresh_kinematics_in_place(
-                    &mut self.sensor_state,
-                    &prev_sensor.state,
+            if let Some(prev_scene) = &self.provenance.prev_scene {
+                self.scene.refresh_kinematics_in_place(
+                    &mut self.scene_state,
+                    &prev_scene.state,
                     &self.state.qpos,
                     &self.state.qvel,
                     qpos_mutated_by_interval,
-                    self.mode,
+                    self.mode == Mode::Train,
                     sensor_key,
                 )?;
             }
@@ -391,7 +396,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 actions,
                 ctrl,
                 &self.commands,
-                &self.sensor_state.readings,
+                &self.scene_state.data,
                 obs_key,
             )?;
             self.histories = self.push_histories(&self.histories, post_frames)?;
@@ -456,7 +461,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 truncated,
                 metrics: BTreeMap::new(),
             },
-            next_sensor_readings,
+            next_scene_data,
             done,
             post_cmd_snap,
             reached_fk: pre_fk_full,

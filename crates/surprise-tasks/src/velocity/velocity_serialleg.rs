@@ -15,8 +15,6 @@ use surprise_lab::managers::action_cfg::ActionManagerCfg;
 use surprise_lab::managers::curriculum_cfg::CurriculumManagerCfg;
 use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::InteractiveSceneCfg;
-use surprise_lab::sensors::SensorManagerCfg;
-use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::RunnerCfg;
 
 pub const TASK_ID: &str = "Surprise-Velocity-SerialLeg-v0";
@@ -27,10 +25,8 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     LocomotionVelocityEnvCfg {
         task_id: TASK_ID.into(),
         sim,
-        scene: InteractiveSceneCfg::default(),
-        terrain: TerrainCfg::Plane,
+        scene: InteractiveSceneCfg::standard_locomotion(),
         actions: ActionManagerCfg::model_default(),
-        sensors: SensorManagerCfg::standard_locomotion(),
         commands: LocomotionCommandsCfg {
             base_velocity: Some(VelocityCommandParams {
                 lin_vel_x: [-1.5, 1.5],

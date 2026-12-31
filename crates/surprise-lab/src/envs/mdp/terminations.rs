@@ -5,9 +5,7 @@
 
 use crate::envs::env_view::EnvView;
 use crate::envs::manager_based_rl_env_cfg::{TerminationKind, TerminationTermCfg};
-use crate::envs::mdp::{
-    relative_root_z, resolve_contact_reading, validate_contact_sensor, validate_opt_sensor_name,
-};
+use crate::envs::mdp::{relative_root_z, resolve_contact_reading, validate_opt_sensor_name};
 use crate::error::{Error, Result};
 use crate::managers::term_registry::{TerminationFactory, parse_params, register_termination_term};
 use crate::utils::geometry::{cat, gravity_z, unit_root};
@@ -417,15 +415,11 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: IllegalContactParams = parse_params(FUNC_ILLEGAL_CONTACT, raw)?;
-                validate_contact_sensor(ctx.sensors, p.sensor.as_deref(), Some("contact_illegal"))?;
+                let (sensor, _) =
+                    ctx.require_contact(p.sensor.as_deref(), Some("contact_illegal"))?;
                 let force_threshold = f64::from(p.force_threshold);
-                let sensor = p.sensor;
                 Ok(Arc::new(move |view| {
-                    match resolve_contact_reading(
-                        view.sensors,
-                        sensor.as_deref(),
-                        Some("contact_illegal"),
-                    ) {
+                    match resolve_contact_reading(view.scene, Some(&sensor), None) {
                         Some(contact) => Ok(contact
                             .forces
                             .clone()
@@ -455,7 +449,7 @@ mod tests {
     use crate::managers::command_manager::CommandManager;
     use crate::managers::term_registry::{CompileContext, TermRegistry};
     use crate::managers::termination_manager::{CompiledTerminationTerm, TerminationManager};
-    use crate::sensors::{SensorManager, SensorManagerCfg};
+    use crate::scene::{InteractiveScene, InteractiveSceneCfg};
     use crate::utils::geometry::Kinematics;
     use burn::tensor::Device;
     use std::collections::BTreeMap;
@@ -466,7 +460,14 @@ mod tests {
         let d = Device::flex();
         let model = Model::new()?;
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
-        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, 0.02, &d)?;
+        let scene = InteractiveScene::compile(
+            &InteractiveSceneCfg::default(),
+            &model,
+            None,
+            None,
+            0.02,
+            &d,
+        )?;
         let commands = CommandManager::new();
         let extras = BTreeMap::new();
         let ctx = CompileContext {
@@ -474,11 +475,12 @@ mod tests {
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: None,
             commands: &commands,
             dt: 0.02,
             extras: &extras,
+            sensor_usage: None,
         };
 
         let specs = vec![

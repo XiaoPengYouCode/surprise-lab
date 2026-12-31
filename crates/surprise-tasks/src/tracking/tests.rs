@@ -1030,7 +1030,7 @@ fn verify_fused_metal_tracking_reward(mirrored_flags: Option<&[bool]>) -> TestRe
         ActionManager, CommandManager, CompileContext, CompiledRewardTerm, RewardManager,
         compile_command_term, compile_fused_reward, compile_reward_term,
     };
-    use surprise_lab::sensors::SensorManager;
+    use surprise_lab::scene::InteractiveScene;
     use surprise_lab::utils::geometry::Kinematics;
 
     register_plugin();
@@ -1049,7 +1049,7 @@ fn verify_fused_metal_tracking_reward(mirrored_flags: Option<&[bool]>) -> TestRe
     }
     let lib = Arc::new(fixture(&d)?);
     let actions = ActionManager::compile(&cfg.actions, &model, &d)?;
-    let sensors = SensorManager::compile(&cfg.sensors, &model, None, cfg.sim.control_dt, &d)?;
+    let scene = InteractiveScene::compile(&cfg.scene, &model, None, None, cfg.sim.control_dt, &d)?;
     let kin = Kinematics::new(&model, &d)?;
 
     let mut extras: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>> = BTreeMap::new();
@@ -1062,11 +1062,12 @@ fn verify_fused_metal_tracking_reward(mirrored_flags: Option<&[bool]>) -> TestRe
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: None,
             commands: &empty_cmds,
             dt: cfg.sim.control_dt,
             extras: &extras,
+            sensor_usage: None,
         };
         for entry in &cfg.commands.terms {
             let term = compile_command_term(&ctx_cmd, &entry.func, &entry.params)?;
@@ -1092,11 +1093,12 @@ fn verify_fused_metal_tracking_reward(mirrored_flags: Option<&[bool]>) -> TestRe
         device: &d,
         active_entity_name: "robot",
         actions: &actions,
-        sensors: &sensors,
+        scene: &scene,
         terrain: None,
         commands: &commands,
         dt: cfg.sim.control_dt,
         extras: &extras,
+        sensor_usage: None,
     };
     let mut compiled = Vec::new();
     for entry in &cfg.rewards.terms {
@@ -1511,7 +1513,7 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
         ActionManager, CommandManager, CompileContext, ObsHistory, ObsManager,
         compile_command_term, compile_fused_obs,
     };
-    use surprise_lab::sensors::SensorManager;
+    use surprise_lab::scene::InteractiveScene;
     use surprise_lab::utils::geometry::Kinematics;
 
     register_plugin();
@@ -1534,7 +1536,7 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
     }
     let lib = Arc::new(fixture(&d)?);
     let actions = ActionManager::compile(&cfg.actions, &model, &d)?;
-    let sensors = SensorManager::compile(&cfg.sensors, &model, None, cfg.sim.control_dt, &d)?;
+    let scene = InteractiveScene::compile(&cfg.scene, &model, None, None, cfg.sim.control_dt, &d)?;
     let kin = Kinematics::new(&model, &d)?;
 
     let mut extras: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>> = BTreeMap::new();
@@ -1547,11 +1549,12 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: None,
             commands: &empty_cmds,
             dt: cfg.sim.control_dt,
             extras: &extras,
+            sensor_usage: None,
         };
         for entry in &cfg.commands.terms {
             let term = compile_command_term(&ctx_cmd, &entry.func, &entry.params)?;
@@ -1577,11 +1580,12 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
         device: &d,
         active_entity_name: "robot",
         actions: &actions,
-        sensors: &sensors,
+        scene: &scene,
         terrain: None,
         commands: &commands,
         dt: cfg.sim.control_dt,
         extras: &extras,
+        sensor_usage: None,
     };
     let ref_mgr = ObsManager::compile(&cfg.observations, &ctx)?;
     let mut fused_mgr = ObsManager::compile(&cfg.observations, &ctx)?;

@@ -3,7 +3,7 @@
 //! [`ManagerBasedRlEnv`] is the single unified runtime for all manager-based RL environments
 //! (locomotion, jump, stand-up, RMA, motion tracking, and custom user tasks). It directly
 //! composes all nine peer managers ([`CommandManager`], [`ActionManager`], [`ObsManager`],
-//! [`SensorManager`], [`EventManager`], [`RewardManager`], [`TerminationManager`],
+//! [`InteractiveScene`], [`EventManager`], [`RewardManager`], [`TerminationManager`],
 //! [`CurriculumManager`], [`MetricsManager`]), per-group [`ObsHistory`] ring buffers,
 //! optional [`BaseController`] residual policies, per-world [`PhysicsDrBatch`], and a
 //! pluggable [`PhysicsBackend`] supporting exact multi-step BPTT.
@@ -36,16 +36,16 @@ use crate::managers::curriculum_manager::CurriculumManager;
 use crate::managers::custom_terms::{CustomEventEntry, CustomTerms};
 use crate::managers::event_manager::EventManager;
 use crate::managers::metrics_manager::{DeferredMetrics, MetricsManager};
-use crate::managers::observation_manager::{ObsHistory, ObsManager, TerrainSampler};
+use crate::managers::observation_manager::{ObsHistory, ObsManager};
 use crate::managers::reward_manager::{CompiledRewardTerm, RewardManager};
-use crate::managers::term_registry::{self, CompileContext};
+use crate::managers::term_registry::{self, CompileContext, SensorUsage};
 use crate::managers::termination_manager::{CompiledTerminationTerm, TerminationManager};
-use crate::sensors::sensor_manager::{SensorManager, SensorReadings, SensorState};
-use crate::terrains::{GeneratedTerrain, TerrainCfg};
+use crate::scene::{InteractiveScene, SceneData, SceneState};
+use crate::terrains::{GeneratedTerrain, TerrainCfg, TerrainSampler};
 use crate::utils::geometry::Kinematics;
 use crate::utils::randomization::PhysicsDrBatch;
 use burn::tensor::{Bool, Device, Tensor, TensorData};
-use diff::{LastReset, PrevSensorStep, StepProvenance};
+use diff::{LastReset, PrevSceneStep, StepProvenance};
 use reset::{ResetPool, TerrainProgress};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -230,9 +230,9 @@ fn max_episode_steps_from_cfg(cfg: &ManagerBasedRlEnvCfg) -> u32 {
 /// Unified Isaac Lab-aligned manager-based vectorized RL environment implementing [`VecEnv`]
 /// and [`crate::envs::DiffVecEnv`].
 ///
-/// Directly composes all nine peer managers (`commands`, `actions`, `obs`, `sensors`, `events`,
-/// `rewards`, `terminations`, `curriculum`, `metrics`) alongside batched simulation, action,
-/// sensor, observation-history, and domain-randomization state.
+/// Directly composes the [`InteractiveScene`] with all MDP managers (`commands`, `actions`, `obs`,
+/// `events`, `rewards`, `terminations`, `curriculum`, `metrics`) alongside batched simulation,
+/// action, scene, observation-history, and domain-randomization state.
 pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     backend: B,
     model: Model,
@@ -254,8 +254,6 @@ pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     action_spec: ActionSpec,
     kin: Kinematics,
     clearance_targets: Vec<ClearanceTarget>,
-    generated_terrain: Option<GeneratedTerrain>,
-    terrain: Option<TerrainSampler>,
     needs_kinematics: bool,
     // The 9 peer managers:
     commands: CommandManager,
@@ -263,7 +261,7 @@ pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     base_controller: Option<Box<dyn BaseController>>,
     obs: ObsManager,
     histories: BTreeMap<String, ObsHistory>,
-    sensors: SensorManager,
+    scene: InteractiveScene,
     events: EventManager,
     custom_events: Vec<CustomEventEntry>,
     rewards: RewardManager,
@@ -274,7 +272,7 @@ pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     // Runtime state & caches:
     state: EnvState,
     action_state: ActionState,
-    sensor_state: SensorState,
+    scene_state: SceneState,
     dr: Option<PhysicsDrBatch>,
     active_mask: Option<Tensor<1, Bool>>,
     terrain_progress: Option<TerrainProgress>,
@@ -355,12 +353,12 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             }
         }
 
-        let generated_terrain = env_cfg.terrain.generate()?;
+        let generated_terrain = env_cfg.scene.terrain.generate()?;
         let terrain = generated_terrain
             .as_ref()
             .map(|t| TerrainSampler::from_generated(t, device))
             .transpose()?;
-        let (terrain_rows, terrain_cols) = match &env_cfg.terrain {
+        let (terrain_rows, terrain_cols) = match &env_cfg.scene.terrain {
             TerrainCfg::Generator(g) => (g.num_rows, g.num_cols),
             _ => (1, 1),
         };
@@ -373,15 +371,13 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             active_entity_name,
             device,
         )?;
-        // 2. Sensors
-        let sensors = SensorManager::compile_for_entity_with_scene(
-            &env_cfg.sensors,
+        // 2. InteractiveScene (terrain, render context, sensors)
+        let mut scene = InteractiveScene::compile(
+            &env_cfg.scene,
             &model,
-            terrain.clone(),
-            generated_terrain.as_ref(),
-            &env_cfg.scene.rigid_objects,
+            terrain,
+            generated_terrain,
             env_cfg.sim.control_dt,
-            active_entity_name,
             device,
         )?;
         // 3. Events
@@ -391,6 +387,14 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             CurriculumManager::new(&env_cfg.curriculum, num_envs, terrain_rows, terrain_cols)?;
         // 5. Metrics
         let metrics = MetricsManager::new(&env_cfg.metrics)?;
+
+        let sensor_usage = SensorUsage::new();
+        let has_opaque_consumers = !options.custom.obs.is_empty()
+            || !options.custom.rewards.is_empty()
+            || !options.custom.terminations.is_empty()
+            || !options.custom.events.is_empty()
+            || options.base_controller.is_some();
+
         // 6. Commands
         let mut commands = CommandManager::new();
         for entry in &env_cfg.commands.terms {
@@ -399,11 +403,12 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 device,
                 active_entity_name,
                 actions: &actions,
-                sensors: &sensors,
-                terrain: terrain.as_ref(),
+                scene: &scene,
+                terrain: scene.terrain(),
                 commands: &commands,
                 dt: env_cfg.sim.control_dt,
                 extras: &options.extras,
+                sensor_usage: Some(&sensor_usage),
             };
             let compiled =
                 term_registry::compile_command_term(&cmd_ctx, &entry.func, &entry.params)?;
@@ -416,14 +421,19 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             device,
             active_entity_name,
             actions: &actions,
-            sensors: &sensors,
-            terrain: terrain.as_ref(),
+            scene: &scene,
+            terrain: scene.terrain(),
             commands: &commands,
             dt: env_cfg.sim.control_dt,
             extras: &options.extras,
+            sensor_usage: Some(&sensor_usage),
         };
         // 7. Observations + custom obs
-        let mut obs = ObsManager::compile(&env_cfg.observations, &ctx)?;
+        let mut obs = ObsManager::compile_with_skip(
+            &env_cfg.observations,
+            &ctx,
+            options.skip_obs_group.as_deref(),
+        )?;
         let has_custom_obs = !options.custom.obs.is_empty();
         for entry in options.custom.obs {
             obs.add_custom_term(&entry.group, entry.name, entry.dim, entry.func)?;
@@ -434,12 +444,19 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             obs.set_fused_evaluator(fused);
         }
         // 8. Rewards + custom rewards
+        let untracked_reward_ctx;
+        let reward_ctx = if options.reward_eval == RewardEval::Enabled {
+            &ctx
+        } else {
+            untracked_reward_ctx = ctx.without_sensor_tracking();
+            &untracked_reward_ctx
+        };
         let mut compiled_rewards =
             Vec::with_capacity(env_cfg.rewards.terms.len() + options.custom.rewards.len());
         let mut any_reward_needs_kin = false;
         for entry in &env_cfg.rewards.terms {
             let (func, scale_by_dt, needs_kin) =
-                term_registry::compile_reward_term(&ctx, &entry.func, &entry.params)?;
+                term_registry::compile_reward_term(reward_ctx, &entry.func, &entry.params)?;
             any_reward_needs_kin |= needs_kin;
             compiled_rewards.push(CompiledRewardTerm {
                 name: entry.name.clone(),
@@ -459,7 +476,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             })?;
         }
         if !has_custom_rewards
-            && let Some(fused) = term_registry::compile_fused_reward(&ctx, &env_cfg.rewards.terms)?
+            && let Some(fused) =
+                term_registry::compile_fused_reward(reward_ctx, &env_cfg.rewards.terms)?
         {
             rewards.set_fused_evaluator(fused);
         }
@@ -485,6 +503,19 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 kind: entry.kind,
                 func: entry.func,
             })?;
+        }
+
+        // Metrics contact logging reads the default contact sensor when enabled.
+        if metrics.tracks_contact()
+            && let Some((name, _)) = scene.resolve_contact(None)
+        {
+            sensor_usage.record(name);
+        }
+        // Prune dead sensors that no active command, observation, reward, termination, or metric
+        // references. Opaque custom closures / base controllers keep all sensors intact.
+        if !has_opaque_consumers {
+            let active_sensors = sensor_usage.into_inner();
+            scene.retain_sensors(&active_sensors);
         }
 
         let needs_kinematics = obs.needs_kinematics()
@@ -519,10 +550,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             steps: Tensor::zeros([num_envs], device),
         };
         let placeholder_action = actions.reset(num_envs, Key::seed(seed))?;
-        let placeholder_sensor = sensors.reset(
+        let placeholder_scene = scene.reset(
             &placeholder_state.qpos,
             &placeholder_state.qvel,
-            mode,
+            mode == Mode::Train,
             Key::seed(seed),
         )?;
 
@@ -552,15 +583,13 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             action_spec,
             kin,
             clearance_targets,
-            generated_terrain,
-            terrain,
             needs_kinematics,
             commands,
             actions,
             base_controller: options.base_controller,
             obs,
             histories: BTreeMap::new(),
-            sensors,
+            scene,
             events,
             custom_events: options.custom.events,
             rewards,
@@ -570,7 +599,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             deferred_metrics: DeferredMetrics::default(),
             state: placeholder_state,
             action_state: placeholder_action,
-            sensor_state: placeholder_sensor,
+            scene_state: placeholder_scene,
             dr: None,
             active_mask: None,
             terrain_progress,
@@ -640,8 +669,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     }
 
     #[must_use]
-    pub fn sensors(&self) -> &SensorManager {
-        &self.sensors
+    pub fn scene(&self) -> &InteractiveScene {
+        &self.scene
     }
 
     #[must_use]
@@ -675,8 +704,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     }
 
     #[must_use]
-    pub fn sensor_state(&self) -> &SensorState {
-        &self.sensor_state
+    pub fn scene_state(&self) -> &SceneState {
+        &self.scene_state
     }
 
     #[must_use]
@@ -696,7 +725,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
     #[must_use]
     pub fn generated_terrain(&self) -> Option<&GeneratedTerrain> {
-        self.generated_terrain.as_ref()
+        self.scene.generated_terrain()
     }
 
     #[must_use]
@@ -782,12 +811,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     /// Re-evaluates all observation groups from the current state/commands/sensors without
     /// advancing physics, replacing the newest frame in each history buffer.
     pub fn refresh_current_obs(&mut self, key: Key) -> Result<ObsBatch> {
-        let (frames, fk_full) = self.eval_static_obs(
-            &self.state,
-            &self.commands,
-            &self.sensor_state.readings,
-            key,
-        )?;
+        let (frames, fk_full) =
+            self.eval_static_obs(&self.state, &self.commands, &self.scene_state.data, key)?;
         for (name, frame) in frames {
             if let Some(hist) = self.histories.get_mut(&name) {
                 *hist = hist.replace_latest(frame);
@@ -843,7 +868,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         actions: &Tensor<2>,
         ctrl: &Tensor<2>,
         commands: &CommandManager,
-        sensors: &SensorReadings,
+        scene: &SceneData,
         obs_key: Key,
     ) -> Result<(ObsBatch, Option<surprise_engine::Kinematics>)> {
         let fk_full = self.compute_state_fk(state)?;
@@ -854,7 +879,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             actions,
             ctrl,
             commands,
-            Some(sensors),
+            Some(scene),
             obs_key,
             fk_leaves.as_ref(),
             false,
@@ -869,12 +894,12 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         &self,
         state: &EnvState,
         commands: &CommandManager,
-        sensors: &SensorReadings,
+        scene: &SceneData,
         obs_key: Key,
     ) -> Result<(ObsBatch, Option<surprise_engine::Kinematics>)> {
         let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
         let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
-        self.eval_obs_with_fk(state, &zero_act, &zero_ctrl, commands, sensors, obs_key)
+        self.eval_obs_with_fk(state, &zero_act, &zero_ctrl, commands, scene, obs_key)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -885,7 +910,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         action: &'a Tensor<2>,
         ctrl: &'a Tensor<2>,
         commands: &'a CommandManager,
-        sensors: Option<&'a SensorReadings>,
+        scene: Option<&'a SceneData>,
         obs_key: Key,
         fk_leaves: Option<&'a KinematicsLeaves>,
         is_post_step: bool,
@@ -902,8 +927,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             ctrl,
             &self.actions,
             commands,
-            sensors,
-            self.terrain.as_ref(),
+            scene,
+            self.scene.terrain(),
             obs_key,
             &self.clearance_targets,
             Some(&self.backend),
@@ -1002,7 +1027,7 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
                         &zero_act,
                         &zero_ctrl,
                         &self.commands,
-                        Some(&self.sensor_state.readings),
+                        Some(&self.scene_state.data),
                         reset_key,
                         None,
                         false,

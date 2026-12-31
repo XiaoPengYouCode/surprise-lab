@@ -18,7 +18,7 @@ use surprise_lab::managers::action_cfg::ActionManagerCfg;
 use surprise_lab::managers::curriculum_cfg::CurriculumManagerCfg;
 use surprise_lab::managers::metrics_cfg::{MetricKind, MetricTermCfg, MetricsManagerCfg};
 use surprise_lab::scene::InteractiveSceneCfg;
-use surprise_lab::sensors::SensorManagerCfg;
+use surprise_lab::sensors::RayCasterCfg;
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::RunnerCfg;
 
@@ -32,7 +32,7 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     let mut critic_terms = serialleg_critic_terms(true);
     critic_terms.extend([
         mdp::observations::jump_command("jump_command", None),
-        mdp::observations::height_scan("height_scan", [1.0, 0.6], 0.2, 0.22, true),
+        mdp::observations::height_scan("height_scan", 0.22, Some("height_scan".into())),
     ]);
     let mut metrics = MetricsManagerCfg::standard_locomotion();
     metrics.upsert(MetricTermCfg {
@@ -42,10 +42,13 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     LocomotionVelocityEnvCfg {
         task_id: TASK_ID.into(),
         sim,
-        scene: InteractiveSceneCfg::default(),
-        terrain: TerrainCfg::serialleg_rough(),
+        scene: InteractiveSceneCfg::standard_locomotion()
+            .with_terrain(TerrainCfg::serialleg_rough())
+            .with_ray_caster(
+                "height_scan",
+                RayCasterCfg::height_scan_grid([1.0, 0.6], 0.2),
+            ),
         actions: ActionManagerCfg::model_default(),
-        sensors: SensorManagerCfg::standard_locomotion(),
         commands: LocomotionCommandsCfg {
             base_velocity: Some(VelocityCommandParams {
                 lin_vel_x: [-0.9, 1.0],

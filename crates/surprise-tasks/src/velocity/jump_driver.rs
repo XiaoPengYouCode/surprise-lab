@@ -13,8 +13,8 @@ use surprise_kernel::random::Key;
 use surprise_lab::assets::Model;
 use surprise_lab::envs::mdp::commands::JumpCommand;
 use surprise_lab::envs::{EnvBuildOptions, ManagerBasedRlEnv, Mode, PhysicsBackend, VecEnv};
-use surprise_lab::managers::TerrainSampler;
 use surprise_lab::runtime::SharedRuntime;
+use surprise_lab::terrains::TerrainSampler;
 use surprise_lab::utils::geometry::{Kinematics, part, rotate};
 use surprise_rl::collector::{eval_act_step, init_hidden_opt};
 use surprise_rl::io::put_json;
@@ -436,7 +436,7 @@ impl TaskDriver for JumpDriver {
             } else if raw.eq_ignore_ascii_case("rough_jump_all") {
                 let steps = jump_showcase_steps();
                 let commands = steps.iter().map(|s| s.command).collect();
-                for col_seq in expand_rough_columns(&shared.env_cfg.terrain, commands) {
+                for col_seq in expand_rough_columns(&shared.env_cfg.scene.terrain, commands) {
                     sequences.push(JumpRecordHook::from_steps(
                         col_seq.name,
                         col_seq.tile_override,

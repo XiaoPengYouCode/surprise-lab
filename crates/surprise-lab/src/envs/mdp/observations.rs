@@ -10,7 +10,6 @@ use crate::envs::mdp::{relative_root_z, validate_opt_sensor_name};
 use crate::error::{Error, Result};
 use crate::managers::observation_manager::JointSelection;
 use crate::managers::term_registry::{ObsFactory, parse_params, register_obs_term};
-use crate::sensors::sensor_manager::HeightScanGrid;
 use crate::utils::geometry::{cat, conjugate, gravity, part, rotate, unit_root, yaw};
 use burn::tensor::{Tensor, TensorData};
 use serde::{Deserialize, Serialize};
@@ -38,7 +37,7 @@ pub const FUNC_LAST_ACTION: &str = "lab::last_action";
 pub const FUNC_ROOT_HEIGHT: &str = "lab::root_height";
 /// Registry function ID for privileged domain-randomization context `[friction, com, bias]`.
 pub const FUNC_DOMAIN_CONTEXT: &str = "lab::domain_context";
-/// Registry function ID for body-heading-aligned terrain height scan grid.
+/// Registry function ID for terrain height scan from a `RayCaster` (`pos_z - hits_z - offset`).
 pub const FUNC_HEIGHT_SCAN: &str = "lab::height_scan";
 /// Registry function ID for scaled normal contact force magnitudes.
 pub const FUNC_CONTACT_FORCES: &str = "lab::contact_forces";
@@ -52,18 +51,11 @@ pub const FUNC_IMU_LIN_ACC: &str = "lab::imu_lin_acc";
 pub const FUNC_IMU_ANG_VEL: &str = "lab::imu_ang_vel";
 /// Registry function ID for virtual IMU projected gravity vector.
 pub const FUNC_IMU_PROJECTED_GRAVITY: &str = "lab::imu_projected_gravity";
-/// Registry function ID for sensor-backed terrain height scan readout.
-pub const FUNC_SENSOR_HEIGHT_SCAN: &str = "lab::sensor_height_scan";
 pub const FUNC_RAY_CASTER_DISTANCES: &str = "lab::ray_caster_distances";
-pub const FUNC_RAY_CASTER_HEIGHT_SCAN: &str = "lab::ray_caster_height_scan";
 pub const FUNC_RAY_CASTER_CAMERA_DEPTH: &str = "lab::ray_caster_camera_depth";
 
 fn default_one() -> f32 {
     1.0
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Default, Deserialize)]
@@ -100,18 +92,6 @@ pub struct JointVelParams {
     pub mask: JointMask,
 }
 
-/// Parameters for `"lab::height_scan"`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HeightScanParams {
-    #[serde(alias = "size")]
-    pub size_xy: [f32; 2],
-    pub resolution: f32,
-    #[serde(default)]
-    pub offset: f32,
-    #[serde(default = "default_true")]
-    pub yaw_only: bool,
-}
-
 /// Parameters for unscaled sensor observations.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SensorRefParams {
@@ -135,7 +115,7 @@ pub struct RayCasterDistancesParams {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct RayCasterHeightScanParams {
+pub struct HeightScanParams {
     #[serde(default)]
     pub sensor: Option<String>,
     #[serde(default)]
@@ -286,24 +266,14 @@ pub fn domain_context(name: impl Into<String>) -> ObsTermCfg {
     ObsTermCfg::new(name, FUNC_DOMAIN_CONTEXT, serde_json::json!({}))
 }
 
-/// Builds an [`ObsTermCfg`] for `"lab::height_scan"`.
+/// Builds an [`ObsTermCfg`] for `"lab::height_scan"` reading a scene `RayCaster`
+/// (`sensor_pos_z - ray_hits_z - offset`, matching Isaac Lab's `mdp.height_scan`).
 #[must_use]
-pub fn height_scan(
-    name: impl Into<String>,
-    size_xy: [f32; 2],
-    resolution: f32,
-    offset: f32,
-    yaw_only: bool,
-) -> ObsTermCfg {
+pub fn height_scan(name: impl Into<String>, offset: f32, sensor: Option<String>) -> ObsTermCfg {
     ObsTermCfg::new(
         name,
         FUNC_HEIGHT_SCAN,
-        serde_json::json!({
-            "size_xy": size_xy,
-            "resolution": resolution,
-            "offset": offset,
-            "yaw_only": yaw_only,
-        }),
+        serde_json::json!({ "sensor": sensor, "offset": offset }),
     )
 }
 
@@ -367,35 +337,12 @@ pub fn imu_projected_gravity(name: impl Into<String>, sensor: Option<String>) ->
     )
 }
 
-/// Builds an [`ObsTermCfg`] for `"lab::sensor_height_scan"`.
-#[must_use]
-pub fn sensor_height_scan(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
-    ObsTermCfg::new(
-        name,
-        FUNC_SENSOR_HEIGHT_SCAN,
-        serde_json::json!({ "sensor": sensor }),
-    )
-}
-
 #[must_use]
 pub fn ray_caster_distances(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
     ObsTermCfg::new(
         name,
         FUNC_RAY_CASTER_DISTANCES,
         serde_json::json!({ "sensor": sensor }),
-    )
-}
-
-#[must_use]
-pub fn ray_caster_height_scan(
-    name: impl Into<String>,
-    offset: f32,
-    sensor: Option<String>,
-) -> ObsTermCfg {
-    ObsTermCfg::new(
-        name,
-        FUNC_RAY_CASTER_HEIGHT_SCAN,
-        serde_json::json!({ "sensor": sensor, "offset": offset }),
     )
 }
 
@@ -712,42 +659,6 @@ pub(crate) fn register_terms() {
     );
 
     register_obs_term(
-        FUNC_HEIGHT_SCAN,
-        ObsFactory {
-            validate: |raw| {
-                let p: HeightScanParams = parse_params(FUNC_HEIGHT_SCAN, raw)?;
-                if !p.size_xy[0].is_finite()
-                    || !p.size_xy[1].is_finite()
-                    || p.size_xy[0] <= 0.0
-                    || p.size_xy[1] <= 0.0
-                    || !p.resolution.is_finite()
-                    || p.resolution <= 0.0
-                    || !p.offset.is_finite()
-                {
-                    return Err(Error::InvalidConfig {
-                        field: "observations.groups.terms.height_scan",
-                        reason: format!(
-                            "invalid HeightScan params: size_xy={:?} resolution={} offset={}",
-                            p.size_xy, p.resolution, p.offset
-                        ),
-                    });
-                }
-                Ok(())
-            },
-            compile: Arc::new(|ctx, raw| {
-                let p: HeightScanParams = parse_params(FUNC_HEIGHT_SCAN, raw)?;
-                let grid = HeightScanGrid::compile(p.size_xy, p.resolution, p.offset, ctx.device);
-                let dim = grid.dim();
-                Ok((
-                    Arc::new(move |view| Ok(grid.eval(&view.next.qpos, view.terrain))),
-                    dim,
-                ))
-            }),
-            needs_kinematics: false,
-        },
-    );
-
-    register_obs_term(
         FUNC_CONTACT_FORCES,
         ObsFactory {
             validate: |raw| {
@@ -761,26 +672,19 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: ScaledSensorParams = parse_params(FUNC_CONTACT_FORCES, raw)?;
-                if !ctx.sensors.has_contact(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "contact sensor",
-                        name: p.sensor.unwrap_or_else(|| "contact_feet".into()),
-                    });
-                }
-                let dim = ctx.sensors.contact_dim(p.sensor.as_deref());
+                let (sensor, meta) = ctx.require_contact(p.sensor.as_deref(), None)?;
                 let scale = f64::from(p.scale);
-                let sensor = p.sensor;
                 Ok((
                     Arc::new(move |view| {
-                        let c = view.sensor_contact(sensor.as_deref()).ok_or_else(|| {
+                        let c = view.contact(Some(&sensor)).ok_or_else(|| {
                             Error::MissingSensorReading {
-                                sensor: sensor.clone().unwrap_or_else(|| "contact_feet".into()),
+                                sensor: sensor.clone(),
                                 consumer: FUNC_CONTACT_FORCES,
                             }
                         })?;
                         Ok(c.forces.clone() * scale)
                     }),
-                    dim,
+                    meta.dim,
                 ))
             }),
             needs_kinematics: false,
@@ -800,25 +704,18 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: SensorRefParams = parse_params(FUNC_CONTACT_MASK, raw)?;
-                if !ctx.sensors.has_contact(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "contact sensor",
-                        name: p.sensor.unwrap_or_else(|| "contact_feet".into()),
-                    });
-                }
-                let dim = ctx.sensors.contact_dim(p.sensor.as_deref());
-                let sensor = p.sensor;
+                let (sensor, meta) = ctx.require_contact(p.sensor.as_deref(), None)?;
                 Ok((
                     Arc::new(move |view| {
-                        let c = view.sensor_contact(sensor.as_deref()).ok_or_else(|| {
+                        let c = view.contact(Some(&sensor)).ok_or_else(|| {
                             Error::MissingSensorReading {
-                                sensor: sensor.clone().unwrap_or_else(|| "contact_feet".into()),
+                                sensor: sensor.clone(),
                                 consumer: FUNC_CONTACT_MASK,
                             }
                         })?;
                         Ok(c.in_contact.clone())
                     }),
-                    dim,
+                    meta.dim,
                 ))
             }),
             needs_kinematics: false,
@@ -838,34 +735,26 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: SensorRefParams = parse_params(FUNC_FEET_AIR_TIME, raw)?;
-                if !ctx.sensors.has_contact(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "contact sensor",
-                        name: p.sensor.unwrap_or_else(|| "contact_feet".into()),
-                    });
-                }
-                if !ctx.sensors.has_contact_air_time(p.sensor.as_deref()) {
+                let (sensor, meta) = ctx.require_contact(p.sensor.as_deref(), None)?;
+                if !meta.track_air_time {
                     return Err(Error::InvalidConfig {
                         field: "observations.groups.terms.sensor",
                         reason: format!(
-                            "observation `{FUNC_FEET_AIR_TIME}` requires contact sensor `{}` with track_air_time = true",
-                            p.sensor.as_deref().unwrap_or("contact_feet")
+                            "observation `{FUNC_FEET_AIR_TIME}` requires contact sensor `{sensor}` with track_air_time = true"
                         ),
                     });
                 }
-                let dim = ctx.sensors.contact_dim(p.sensor.as_deref());
-                let sensor = p.sensor;
                 Ok((
                     Arc::new(move |view| {
-                        let c = view.sensor_contact(sensor.as_deref()).ok_or_else(|| {
+                        let c = view.contact(Some(&sensor)).ok_or_else(|| {
                             Error::MissingSensorReading {
-                                sensor: sensor.clone().unwrap_or_else(|| "contact_feet".into()),
+                                sensor: sensor.clone(),
                                 consumer: FUNC_FEET_AIR_TIME,
                             }
                         })?;
-                        Ok(c.air_time.clone())
+                        Ok(c.current_air_time.clone())
                     }),
-                    dim,
+                    meta.dim,
                 ))
             }),
             needs_kinematics: false,
@@ -886,22 +775,16 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: ScaledSensorParams = parse_params(FUNC_IMU_LIN_ACC, raw)?;
-                if !ctx.sensors.has_imu(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "imu sensor",
-                        name: p.sensor.unwrap_or_else(|| "imu".into()),
-                    });
-                }
+                let (sensor, _) = ctx.require_imu(p.sensor.as_deref())?;
                 let scale = f64::from(p.scale);
-                let sensor = p.sensor;
                 Ok((
                     Arc::new(move |view| {
-                        let imu = view.sensor_imu(sensor.as_deref()).ok_or_else(|| {
-                            Error::MissingSensorReading {
-                                sensor: sensor.clone().unwrap_or_else(|| "imu".into()),
-                                consumer: FUNC_IMU_LIN_ACC,
-                            }
-                        })?;
+                        let imu =
+                            view.imu(Some(&sensor))
+                                .ok_or_else(|| Error::MissingSensorReading {
+                                    sensor: sensor.clone(),
+                                    consumer: FUNC_IMU_LIN_ACC,
+                                })?;
                         Ok(imu.lin_acc.clone() * scale)
                     }),
                     3,
@@ -925,22 +808,16 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: ScaledSensorParams = parse_params(FUNC_IMU_ANG_VEL, raw)?;
-                if !ctx.sensors.has_imu(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "imu sensor",
-                        name: p.sensor.unwrap_or_else(|| "imu".into()),
-                    });
-                }
+                let (sensor, _) = ctx.require_imu(p.sensor.as_deref())?;
                 let scale = f64::from(p.scale);
-                let sensor = p.sensor;
                 Ok((
                     Arc::new(move |view| {
-                        let imu = view.sensor_imu(sensor.as_deref()).ok_or_else(|| {
-                            Error::MissingSensorReading {
-                                sensor: sensor.clone().unwrap_or_else(|| "imu".into()),
-                                consumer: FUNC_IMU_ANG_VEL,
-                            }
-                        })?;
+                        let imu =
+                            view.imu(Some(&sensor))
+                                .ok_or_else(|| Error::MissingSensorReading {
+                                    sensor: sensor.clone(),
+                                    consumer: FUNC_IMU_ANG_VEL,
+                                })?;
                         Ok(imu.ang_vel.clone() * scale)
                     }),
                     3,
@@ -963,62 +840,18 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: SensorRefParams = parse_params(FUNC_IMU_PROJECTED_GRAVITY, raw)?;
-                if !ctx.sensors.has_imu(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "imu sensor",
-                        name: p.sensor.unwrap_or_else(|| "imu".into()),
-                    });
-                }
-                let sensor = p.sensor;
+                let (sensor, _) = ctx.require_imu(p.sensor.as_deref())?;
                 Ok((
                     Arc::new(move |view| {
-                        let imu = view.sensor_imu(sensor.as_deref()).ok_or_else(|| {
-                            Error::MissingSensorReading {
-                                sensor: sensor.clone().unwrap_or_else(|| "imu".into()),
-                                consumer: FUNC_IMU_PROJECTED_GRAVITY,
-                            }
-                        })?;
+                        let imu =
+                            view.imu(Some(&sensor))
+                                .ok_or_else(|| Error::MissingSensorReading {
+                                    sensor: sensor.clone(),
+                                    consumer: FUNC_IMU_PROJECTED_GRAVITY,
+                                })?;
                         Ok(imu.projected_gravity.clone())
                     }),
                     3,
-                ))
-            }),
-            needs_kinematics: false,
-        },
-    );
-
-    register_obs_term(
-        FUNC_SENSOR_HEIGHT_SCAN,
-        ObsFactory {
-            validate: |raw| {
-                let p: SensorRefParams = parse_params(FUNC_SENSOR_HEIGHT_SCAN, raw)?;
-                validate_opt_sensor_name(
-                    "observations.groups.terms.sensor",
-                    p.sensor.as_deref(),
-                    FUNC_SENSOR_HEIGHT_SCAN,
-                )
-            },
-            compile: Arc::new(|ctx, raw| {
-                let p: SensorRefParams = parse_params(FUNC_SENSOR_HEIGHT_SCAN, raw)?;
-                if !ctx.sensors.has_height_scan(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "height_scan sensor",
-                        name: p.sensor.unwrap_or_else(|| "height_scan".into()),
-                    });
-                }
-                let dim = ctx.sensors.height_scan_dim(p.sensor.as_deref());
-                let sensor = p.sensor;
-                Ok((
-                    Arc::new(move |view| {
-                        let hs = view.sensor_height_scan(sensor.as_deref()).ok_or_else(|| {
-                            Error::MissingSensorReading {
-                                sensor: sensor.clone().unwrap_or_else(|| "height_scan".into()),
-                                consumer: FUNC_SENSOR_HEIGHT_SCAN,
-                            }
-                        })?;
-                        Ok(hs.clone())
-                    }),
-                    dim,
                 ))
             }),
             needs_kinematics: false,
@@ -1038,19 +871,12 @@ pub(crate) fn register_terms() {
             },
             compile: Arc::new(|ctx, raw| {
                 let p: RayCasterDistancesParams = parse_params(FUNC_RAY_CASTER_DISTANCES, raw)?;
-                if !ctx.sensors.has_ray_caster(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "ray_caster sensor",
-                        name: p.sensor.unwrap_or_else(|| "ray_caster".into()),
-                    });
-                }
-                let dim = ctx.sensors.ray_caster_dim(p.sensor.as_deref());
-                let sensor = p.sensor;
+                let (sensor, dim) = ctx.require_ray_caster(p.sensor.as_deref())?;
                 Ok((
                     Arc::new(move |view| {
-                        let rc = view.sensor_ray_caster(sensor.as_deref()).ok_or_else(|| {
+                        let rc = view.ray_caster(Some(&sensor)).ok_or_else(|| {
                             Error::MissingSensorReading {
-                                sensor: sensor.clone().unwrap_or_else(|| "ray_caster".into()),
+                                sensor: sensor.clone(),
                                 consumer: FUNC_RAY_CASTER_DISTANCES,
                             }
                         })?;
@@ -1064,14 +890,14 @@ pub(crate) fn register_terms() {
     );
 
     register_obs_term(
-        FUNC_RAY_CASTER_HEIGHT_SCAN,
+        FUNC_HEIGHT_SCAN,
         ObsFactory {
             validate: |raw| {
-                let p: RayCasterHeightScanParams = parse_params(FUNC_RAY_CASTER_HEIGHT_SCAN, raw)?;
+                let p: HeightScanParams = parse_params(FUNC_HEIGHT_SCAN, raw)?;
                 validate_opt_sensor_name(
                     "observations.groups.terms.sensor",
                     p.sensor.as_deref(),
-                    FUNC_RAY_CASTER_HEIGHT_SCAN,
+                    FUNC_HEIGHT_SCAN,
                 )?;
                 if !p.offset.is_finite() {
                     return Err(Error::InvalidConfig {
@@ -1082,22 +908,15 @@ pub(crate) fn register_terms() {
                 Ok(())
             },
             compile: Arc::new(|ctx, raw| {
-                let p: RayCasterHeightScanParams = parse_params(FUNC_RAY_CASTER_HEIGHT_SCAN, raw)?;
-                if !ctx.sensors.has_ray_caster(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "ray_caster sensor",
-                        name: p.sensor.unwrap_or_else(|| "ray_caster".into()),
-                    });
-                }
-                let dim = ctx.sensors.ray_caster_dim(p.sensor.as_deref());
-                let sensor = p.sensor;
+                let p: HeightScanParams = parse_params(FUNC_HEIGHT_SCAN, raw)?;
+                let (sensor, dim) = ctx.require_ray_caster(p.sensor.as_deref())?;
                 let offset = f64::from(p.offset);
                 Ok((
                     Arc::new(move |view| {
-                        let rc = view.sensor_ray_caster(sensor.as_deref()).ok_or_else(|| {
+                        let rc = view.ray_caster(Some(&sensor)).ok_or_else(|| {
                             Error::MissingSensorReading {
-                                sensor: sensor.clone().unwrap_or_else(|| "ray_caster".into()),
-                                consumer: FUNC_RAY_CASTER_HEIGHT_SCAN,
+                                sensor: sensor.clone(),
+                                consumer: FUNC_HEIGHT_SCAN,
                             }
                         })?;
                         let pos_z = part(&rc.pos_w, 2, 1).detach();
@@ -1128,46 +947,35 @@ pub(crate) fn register_terms() {
             compile: Arc::new(|ctx, raw| {
                 let p: RayCasterCameraDepthParams =
                     parse_params(FUNC_RAY_CASTER_CAMERA_DEPTH, raw)?;
-                if !ctx.sensors.has_ray_caster_camera(p.sensor.as_deref()) {
-                    return Err(Error::UnknownSensor {
-                        kind: "ray_caster_camera sensor",
-                        name: p.sensor.unwrap_or_else(|| "ray_caster_camera".into()),
-                    });
-                }
-                if !ctx
-                    .sensors
-                    .ray_caster_camera_has_depth(p.sensor.as_deref(), p.use_distance_to_camera)
-                {
+                let (sensor, meta) = ctx.require_ray_caster_camera(p.sensor.as_deref())?;
+                if !meta.has_depth(p.use_distance_to_camera) {
                     let modality = if p.use_distance_to_camera {
                         "distance_to_camera"
                     } else {
                         "distance_to_image_plane or distance_to_camera"
                     };
                     return Err(Error::Invalid(format!(
-                        "ray_caster_camera `{}` does not enable {modality} required by `{FUNC_RAY_CASTER_CAMERA_DEPTH}`",
-                        p.sensor.as_deref().unwrap_or("ray_caster_camera")
+                        "ray_caster_camera `{sensor}` does not enable {modality} required by `{FUNC_RAY_CASTER_CAMERA_DEPTH}`"
                     )));
                 }
-                let dim = ctx.sensors.ray_caster_camera_dim(p.sensor.as_deref());
-                let sensor = p.sensor;
+                let [h, w] = meta.image_shape;
+                let dim = h * w;
                 let use_dist_to_cam = p.use_distance_to_camera;
                 Ok((
                     Arc::new(move |view| {
-                        let cam = view
-                            .sensor_ray_caster_camera(sensor.as_deref())
-                            .ok_or_else(|| Error::MissingSensorReading {
-                                sensor: sensor
-                                    .clone()
-                                    .unwrap_or_else(|| "ray_caster_camera".into()),
+                        let cam = view.ray_caster_camera(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
                                 consumer: FUNC_RAY_CASTER_CAMERA_DEPTH,
-                            })?;
+                            }
+                        })?;
                         let depth = if use_dist_to_cam {
                             cam.distance_to_camera.as_ref()
                         } else {
                             cam.depth()
                         }
                         .ok_or_else(|| Error::MissingSensorReading {
-                            sensor: sensor.clone().unwrap_or_else(|| "ray_caster_camera".into()),
+                            sensor: sensor.clone(),
                             consumer: FUNC_RAY_CASTER_CAMERA_DEPTH,
                         })?;
                         let [n, h, w] = depth.dims();
@@ -1181,7 +989,7 @@ pub(crate) fn register_terms() {
         Arc::new(|ctx, raw| {
             let p: RayCasterCameraDepthParams = parse_params(FUNC_RAY_CASTER_CAMERA_DEPTH, raw)?;
             let [h, w] = ctx
-                .sensors
+                .scene
                 .ray_caster_camera_shape(p.sensor.as_deref())
                 .ok_or_else(|| Error::UnknownSensor {
                     kind: "ray_caster_camera sensor",
@@ -1203,9 +1011,10 @@ mod tests {
     use crate::managers::action_manager::ActionManager;
     use crate::managers::command_manager::CommandManager;
     use crate::managers::term_registry::{CompileContext, compile_obs_term};
+    use crate::scene::{InteractiveScene, InteractiveSceneCfg, SceneData};
     use crate::sensors::{
         GridOrdering, GridPatternCfg, OffsetCfg, RayAlignment, RayCasterCfg, RayCasterData,
-        RayCasterTarget, RayPatternCfg, SensorManager, SensorManagerCfg, SensorReadings,
+        RayCasterTarget, RayPatternCfg, SensorData,
     };
     use crate::utils::geometry::Kinematics;
     use burn::tensor::{Device, Tensor, TensorData};
@@ -1221,7 +1030,7 @@ mod tests {
         let nq = model.qpos();
         let nv = model.qvel();
 
-        let sensor_cfg = SensorManagerCfg::default().ray_caster(
+        let scene_cfg = InteractiveSceneCfg::single_robot().with_ray_caster(
             "terrain_scan",
             RayCasterCfg {
                 body_name: None,
@@ -1242,7 +1051,7 @@ mod tests {
                 target: RayCasterTarget::TerrainAndStatic,
             },
         );
-        let sensors = SensorManager::compile(&sensor_cfg, &model, None, dt, &d)?;
+        let scene = InteractiveScene::compile(&scene_cfg, &model, None, None, dt, &d)?;
         let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
         let commands = CommandManager::new();
         let extras = BTreeMap::new();
@@ -1251,15 +1060,16 @@ mod tests {
             device: &d,
             active_entity_name: "robot",
             actions: &actions,
-            sensors: &sensors,
+            scene: &scene,
             terrain: None,
             commands: &commands,
             dt,
             extras: &extras,
+            sensor_usage: None,
         };
         let (obs_fn, dim, _) = compile_obs_term(
             &ctx,
-            FUNC_RAY_CASTER_HEIGHT_SCAN,
+            FUNC_HEIGHT_SCAN,
             &serde_json::json!({"sensor": "terrain_scan", "offset": 0.75}),
         )?;
         assert_eq!(dim, 6);
@@ -1290,10 +1100,10 @@ mod tests {
         for r in 3..dim {
             hits[r * 3 + 2] = 0.16;
         }
-        let mut readings = SensorReadings::default();
-        readings.ray_casters.insert(
+        let mut readings = SceneData::default();
+        readings.sensors.insert(
             "terrain_scan".into(),
-            RayCasterData {
+            SensorData::ray_caster(RayCasterData {
                 pos_w: Tensor::from_data(TensorData::new(vec![0.0_f32, 0.0, 0.90], [1, 3]), &d),
                 quat_w: Tensor::from_data(
                     TensorData::new(vec![1.0_f32, 0.0, 0.0, 0.0], [1, 4]),
@@ -1302,7 +1112,7 @@ mod tests {
                 ray_hits_w: Tensor::from_data(TensorData::new(hits, [1, dim, 3]), &d),
                 distances: Tensor::zeros([1, dim], &d),
                 normals_w: None,
-            },
+            }),
         );
         let kin = Kinematics::new(&model, &d)?;
         let prev_state = make_state(q_base);

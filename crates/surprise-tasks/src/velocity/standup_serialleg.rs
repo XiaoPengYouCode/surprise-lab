@@ -17,8 +17,6 @@ use surprise_lab::managers::action_cfg::ActionManagerCfg;
 use surprise_lab::managers::curriculum_cfg::CurriculumManagerCfg;
 use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::InteractiveSceneCfg;
-use surprise_lab::sensors::SensorManagerCfg;
-use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
 
 pub const TASK_ID: &str = "Surprise-StandUp-SerialLeg-v0";
@@ -57,10 +55,8 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     LocomotionVelocityEnvCfg {
         task_id: TASK_ID.into(),
         sim,
-        scene: InteractiveSceneCfg::default(),
-        terrain: TerrainCfg::Plane,
+        scene: InteractiveSceneCfg::standard_locomotion(),
         actions: ActionManagerCfg::model_default(),
-        sensors: SensorManagerCfg::standard_locomotion(),
         commands: LocomotionCommandsCfg::default(),
         observations: policy_critic_obs(
             serialleg_policy_terms(false),

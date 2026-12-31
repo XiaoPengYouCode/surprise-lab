@@ -24,7 +24,7 @@ use surprise_lab::managers::action_cfg::ActionManagerCfg;
 use surprise_lab::managers::curriculum_cfg::CurriculumManagerCfg;
 use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::{InteractiveSceneCfg, SceneEntityCfg};
-use surprise_lab::sensors::SensorManagerCfg;
+use surprise_lab::sensors::RayCasterCfg;
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
 use surprise_rl::{LeafOptim, LrScheduleCfg};
@@ -40,16 +40,20 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
     let mut critic_terms = humanoid_critic_terms();
     critic_terms.extend([
         vel_mdp::observations::gait_phase("gait_phase", None, None),
-        mdp::observations::height_scan("height_scan", [1.2, 0.8], 0.2, 0.77, true),
+        mdp::observations::height_scan("height_scan", 0.77, Some("height_scan".into())),
     ]);
 
     LocomotionVelocityEnvCfg {
         task_id: TASK_ID.into(),
         sim,
-        scene: InteractiveSceneCfg::default(),
-        terrain: TerrainCfg::rough_locomotion(),
+        scene: InteractiveSceneCfg::standard_locomotion()
+            .with_terrain(TerrainCfg::rough_locomotion())
+            .with_illegal_contact(1.0)
+            .with_ray_caster(
+                "height_scan",
+                RayCasterCfg::height_scan_grid([1.2, 0.8], 0.2),
+            ),
         actions: ActionManagerCfg::model_default(),
-        sensors: SensorManagerCfg::standard_locomotion().with_illegal_contact(1.0),
         commands: LocomotionCommandsCfg {
             base_velocity: Some(VelocityCommandParams {
                 lin_vel_x: [-0.6, 1.2],

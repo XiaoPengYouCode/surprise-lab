@@ -36,7 +36,7 @@ pub use metrics_manager::{
 };
 pub use observation_manager::{
     CompiledObsGroup, CompiledObsTerm, FusedObsEvaluator, FusedObsVjp, JointSelection, ObsHistory,
-    ObsManager, TerrainSampler,
+    ObsManager,
 };
 pub use reward_manager::{
     CompiledRewardTerm, FusedRewardEvaluator, FusedRewardVjp, RewardFn, RewardManager, RewardOutput,
@@ -48,7 +48,7 @@ pub use sampler::{
 pub use term_registry::{
     CommandCompileFn, CommandFactory, CompileContext, CompiledObsTermMeta, FusedObsCompileFn,
     FusedRewardCompileFn, ObsCompileFn, ObsFactory, ObsFn, ObsShapeFn, ObsVjpDotCompileFn,
-    ObsVjpDotFn, RewardCompileFn, RewardFactory, TermRegistry, TerminationCompileFn,
+    ObsVjpDotFn, RewardCompileFn, RewardFactory, SensorUsage, TermRegistry, TerminationCompileFn,
     TerminationFactory, compile_command_term, compile_fused_obs, compile_fused_reward,
     compile_obs_term, compile_obs_term_full, compile_reward_term, compile_termination_term,
     parse_params, register_command_term, register_fused_obs_compiler,
