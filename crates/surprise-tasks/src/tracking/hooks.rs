@@ -19,6 +19,7 @@ use std::time::Instant;
 use surprise_engine::ForestEngine;
 use surprise_kernel::random::Key;
 use surprise_lab::envs::{ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, RewardEval, VecEnv};
+use surprise_lab::managers::BucketSamplerCfg;
 use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt, required_obs};
 use surprise_rl::config::Dimensions;
 use surprise_rl::runner::{EvalReport, TrainingHooks};
@@ -339,6 +340,7 @@ pub struct TrackingHooks {
     valid: Vec<bool>,
     mirror_enabled: bool,
     bin_prior: Option<Vec<f32>>,
+    adaptive_cfg: BucketSamplerCfg,
     gmax: f64,
     base_policy: Option<Arc<BeniOnnxBase>>,
     rollout_frames: Vec<u32>,
@@ -363,9 +365,15 @@ impl TrackingHooks {
         let bin_prior = mc
             .resolve_bin_prior(SAMPLER_BIN_FRAMES)
             .map_err(|e| RlError::Invalid(e.to_string()))?;
+        let adaptive_cfg = mc.sampling_cfg().adaptive.clone();
         let valid = library.valid_frames();
-        let sampler = Sampler::with_options(&valid, mirror_enabled, bin_prior.as_deref())
-            .map_err(|e| RlError::Invalid(e.to_string()))?;
+        let sampler = Sampler::with_adaptive(
+            &valid,
+            mirror_enabled,
+            bin_prior.as_deref(),
+            adaptive_cfg.clone(),
+        )
+        .map_err(|e| RlError::Invalid(e.to_string()))?;
         let probes = ProbeSchedule::new_mirrored(&library.clips, seed, mirror_enabled)
             .map_err(|e| RlError::Invalid(e.to_string()))?;
         let gmax = motion_tracking_gmax(env.env_cfg());
@@ -375,6 +383,7 @@ impl TrackingHooks {
             valid,
             mirror_enabled,
             bin_prior,
+            adaptive_cfg,
             gmax,
             base_policy,
             rollout_frames: Vec::new(),
@@ -417,6 +426,9 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for TrackingHooks {
         }
         sampler
             .set_prior(self.bin_prior.as_deref(), &self.valid)
+            .map_err(|e| RlError::Checkpoint(e.to_string()))?;
+        sampler
+            .set_adaptive(self.adaptive_cfg.clone(), Some(&ckpt.tensors))
             .map_err(|e| RlError::Checkpoint(e.to_string()))?;
         self.sampler = sampler;
 

@@ -118,6 +118,7 @@ pub(super) fn adam_step(
     g_coeff: f32,
     inv_bc2: f32,
     step_scale: f32,
+    decay_factor: f32,
     #[comptime] clamp_grad: bool,
 ) {
     let i = ABSOLUTE_POS_X as usize;
@@ -132,7 +133,7 @@ pub(super) fn adam_step(
     let vi = v[i] * b2 + (gi * gi) * one_m_b2;
     let m_hat = mi * m_coeff + gi * g_coeff;
     let denom = f32::sqrt(vi * inv_bc2) + 1e-8f32;
-    p_out[i] = p[i] - (m_hat / denom) * step_scale;
+    p_out[i] = p[i] * decay_factor - (m_hat / denom) * step_scale;
     m_out[i] = mi;
     v_out[i] = vi;
 }

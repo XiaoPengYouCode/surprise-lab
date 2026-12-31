@@ -11,6 +11,7 @@ pub mod metrics_cfg;
 pub mod metrics_manager;
 pub mod observation_manager;
 pub mod reward_manager;
+pub mod sampler;
 pub mod term_registry;
 pub mod termination_manager;
 
@@ -39,6 +40,10 @@ pub use observation_manager::{
 };
 pub use reward_manager::{
     CompiledRewardTerm, FusedRewardEvaluator, FusedRewardVjp, RewardFn, RewardManager, RewardOutput,
+};
+pub use sampler::{
+    BucketSampler, BucketSamplerCfg, BucketSamplerFactory, SAMPLER_BOLTZMANN,
+    SAMPLER_DISCOUNTED_THOMPSON, build_bucket_sampler, register_bucket_sampler,
 };
 pub use term_registry::{
     CommandCompileFn, CommandFactory, CompileContext, CompiledObsTermMeta, FusedObsCompileFn,

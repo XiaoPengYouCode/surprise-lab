@@ -234,6 +234,7 @@ mod metal {
         t: f64,
         lr: f64,
         mult: f64,
+        weight_decay: f64,
         actor: bool,
     ) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
         let dims = p.dims();
@@ -255,6 +256,7 @@ mod metal {
             (1.0 / (1.0 - b1.powf(t)), 0.0)
         };
         let inv_bc2 = 1.0 / (1.0 - b2.powf(t));
+        let decay_factor = (1.0 - lr * mult * weight_decay).clamp(0.0, 1.0) as f32;
         kernels::adam_step::launch(
             &client,
             grid_1d(n),
@@ -276,6 +278,7 @@ mod metal {
             g_coeff as f32,
             inv_bc2 as f32,
             (lr * mult) as f32,
+            decay_factor,
             actor,
         );
         (
@@ -543,7 +546,7 @@ pub fn global_grad_norm(grads: &[Tensor<2>]) -> Option<GlobalGradNorm> {
     }
 }
 
-/// Single-pass fused Adam / Nesterov-Adam step returning `(p_new, m_new, v_new)`.
+/// Single-pass fused Adam / AdamW / Nesterov-Adam step returning `(p_new, m_new, v_new)`.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn adam_step_fused(
@@ -557,15 +560,16 @@ pub fn adam_step_fused(
     t: f64,
     lr: f64,
     mult: f64,
+    weight_decay: f64,
     actor: bool,
 ) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
     #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
     {
-        metal::adam_step_fused(p, g, m, v, norm, b1, b2, t, lr, mult, actor)
+        metal::adam_step_fused(p, g, m, v, norm, b1, b2, t, lr, mult, weight_decay, actor)
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal")))]
     {
-        let _ = (p, g, m, v, norm, b1, b2, t, lr, mult, actor);
+        let _ = (p, g, m, v, norm, b1, b2, t, lr, mult, weight_decay, actor);
         unreachable!("global_grad_norm returns None when Metal fused ops are disabled")
     }
 }

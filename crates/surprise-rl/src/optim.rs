@@ -4,6 +4,30 @@ use serde::{Deserialize, Serialize};
 use crate::network::{Parameter, ParameterRole};
 use crate::{Error, Result};
 
+/// Optimizer rule applied to non-Muon leaf parameters (input/output projections and critic matrices).
+/// Decoupled weight decay in [`LeafOptim::AdamW`] is applied only to 2D weight matrices (`is_matrix`),
+/// never to 1D biases or normalization gains.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LeafOptim {
+    /// Standard pure Adam (Nesterov-Adam on actor leaves, default upstream NablaPO behavior).
+    #[default]
+    Adam,
+    /// Decoupled weight decay (AdamW) on 2D non-Muon weight matrices (e.g. actor output head).
+    AdamW { weight_decay: f64 },
+}
+
+impl LeafOptim {
+    /// Returns the decoupled weight decay coefficient (`0.0` for [`LeafOptim::Adam`]).
+    #[must_use]
+    pub const fn weight_decay(self) -> f64 {
+        match self {
+            Self::Adam => 0.0,
+            Self::AdamW { weight_decay } => weight_decay,
+        }
+    }
+}
+
 /// Configurable learning-rate and policy trust-region schedule for [`crate::Learner`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LrScheduleCfg {
@@ -21,6 +45,9 @@ pub struct LrScheduleCfg {
     pub late_drop: Option<(f64, f64)>,
     /// Minimum trust-region step-size ratio applied to `action_targets`.
     pub trust_step_floor: f64,
+    /// Optimizer variant for non-Muon leaf parameters (defaults to pure [`LeafOptim::Adam`]).
+    #[serde(default)]
+    pub leaf_optim: LeafOptim,
 }
 
 impl Default for LrScheduleCfg {
@@ -45,6 +72,7 @@ impl LrScheduleCfg {
             lr_floor: 0.1,
             late_drop: Some((16000.0, 0.02)),
             trust_step_floor: 0.3,
+            leaf_optim: LeafOptim::Adam,
         }
     }
 
@@ -67,6 +95,7 @@ impl LrScheduleCfg {
             lr_floor: 0.1,
             late_drop: Some(((total * 2.0 / 3.0).round(), 0.02)),
             trust_step_floor: 0.3,
+            leaf_optim: LeafOptim::Adam,
         }
     }
 
@@ -91,7 +120,15 @@ impl LrScheduleCfg {
             lr_floor: 0.1,
             late_drop: None,
             trust_step_floor: 0.3,
+            leaf_optim: LeafOptim::Adam,
         }
+    }
+
+    /// Selects the optimizer variant for non-Muon leaf parameters (e.g. [`LeafOptim::AdamW`]).
+    #[must_use]
+    pub const fn with_leaf_optim(mut self, leaf_optim: LeafOptim) -> Self {
+        self.leaf_optim = leaf_optim;
+        self
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -135,6 +172,12 @@ impl LrScheduleCfg {
             return Err(Error::Invalid(
                 "lr_floor and trust_step_floor must lie in [0, 1]".into(),
             ));
+        }
+        let wd = self.leaf_optim.weight_decay();
+        if !wd.is_finite() || wd < 0.0 {
+            return Err(Error::Invalid(format!(
+                "leaf_optim.weight_decay must be finite and >= 0: {wd}"
+            )));
         }
         Ok(())
     }
@@ -313,8 +356,13 @@ impl Optimizer {
                     (Moment::Adam(m, v), ParameterRole::Adam(mult)) => {
                         let b1 = 0.9f64;
                         let b2 = if self.actor { 0.95f64 } else { 0.999f64 };
+                        let wd = if p.is_matrix {
+                            schedule.leaf_optim.weight_decay()
+                        } else {
+                            0.0
+                        };
                         let (p_new, m_new, v_new) = surprise_kernel::ops::adam_step_fused(
-                            &p.value, &g, m, v, &norm_cube, b1, b2, t, lr, mult, self.actor,
+                            &p.value, &g, m, v, &norm_cube, b1, b2, t, lr, mult, wd, self.actor,
                         );
                         *m = m_new;
                         **v = v_new;
@@ -344,10 +392,10 @@ impl Optimizer {
             if self.actor {
                 g = g.clamp(-0.1, 0.1);
             }
-            let update = match (slot, p.role) {
+            let (update, decay_factor) = match (slot, p.role) {
                 (Moment::Muon(m), ParameterRole::Muon) => {
                     *m = ema(m, &g, 0.95);
-                    orthogonalize(nesterov(m, &g, 0.95, t), precision)
+                    (orthogonalize(nesterov(m, &g, 0.95, t), precision), 1.0)
                 }
                 (Moment::Adam(m, v), ParameterRole::Adam(mult)) => {
                     let b1 = 0.9f64;
@@ -359,7 +407,16 @@ impl Optimizer {
                     } else {
                         m.clone() / (1. - b1.powf(t))
                     };
-                    m_hat / ((v.as_ref().clone() / (1. - b2.powf(t))).sqrt() + 1e-8) * mult
+                    let wd = if p.is_matrix {
+                        schedule.leaf_optim.weight_decay()
+                    } else {
+                        0.0
+                    };
+                    let decay = (1.0 - lr * mult * wd).clamp(0.0, 1.0);
+                    (
+                        m_hat / ((v.as_ref().clone() / (1. - b2.powf(t))).sqrt() + 1e-8) * mult,
+                        decay,
+                    )
                 }
                 _ => {
                     return Err(Error::Invalid(format!(
@@ -368,7 +425,12 @@ impl Optimizer {
                     )));
                 }
             };
-            p.value = p.value.clone() - update * lr;
+            let base = if decay_factor < 1.0 {
+                p.value.clone() * decay_factor
+            } else {
+                p.value.clone()
+            };
+            p.value = base - update * lr;
         }
         Ok(())
     }

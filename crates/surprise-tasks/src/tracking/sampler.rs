@@ -5,7 +5,13 @@ use burn::store::burn_pack::Tensor as PackTensor;
 use burn::tensor::Device;
 use std::collections::BTreeMap;
 use surprise_kernel::random::{Key, Keys};
+use surprise_lab::managers::{BucketSampler, BucketSamplerCfg, build_bucket_sampler};
 use surprise_rl::io::{pack_vector, vector_from_tensors};
+
+fn key_seed(key: Key) -> u64 {
+    let [k0, k1] = key.words();
+    (u64::from(k0) << 32) | u64::from(k1)
+}
 
 const BIN: usize = 50;
 /// Number of 50 Hz frames grouped into each 1-second adaptive sampler bin.
@@ -18,6 +24,8 @@ pub struct Sampler {
     past: Vec<f32>,
     failures: Vec<f64>,
     prior: Option<Vec<f32>>,
+    adaptive_cfg: BucketSamplerCfg,
+    bucket_sampler: Option<Box<dyn BucketSampler>>,
 }
 
 impl Sampler {
@@ -38,6 +46,17 @@ impl Sampler {
         mirrored: bool,
         base_prior: Option<&[f32]>,
     ) -> Result<Self> {
+        Self::with_adaptive(valid, mirrored, base_prior, BucketSamplerCfg::default())
+    }
+
+    /// Constructs a [`Sampler`] with optional sagittal mirroring, per-bin prior weights, and a
+    /// pluggable [`BucketSamplerCfg`] adaptive strategy (e.g. `lab::discounted_thompson`).
+    pub fn with_adaptive(
+        valid: &[bool],
+        mirrored: bool,
+        base_prior: Option<&[f32]>,
+        adaptive: BucketSamplerCfg,
+    ) -> Result<Self> {
         let base_counts = counts(valid);
         let counts = if mirrored {
             let mut doubled = Vec::with_capacity(base_counts.len() * 2);
@@ -51,6 +70,14 @@ impl Sampler {
         if bins == 0 {
             return Err(Error::Invalid("no valid reset frames".into()));
         }
+        let bucket_sampler = if adaptive == BucketSamplerCfg::default() {
+            None
+        } else {
+            Some(
+                build_bucket_sampler(&adaptive, counts.len())
+                    .map_err(|e| Error::Invalid(e.to_string()))?,
+            )
+        };
         let mut sampler = Self {
             past: counts
                 .iter()
@@ -59,6 +86,8 @@ impl Sampler {
             stat: vec![1.; counts.len()],
             failures: Vec::new(),
             prior: None,
+            adaptive_cfg: adaptive,
+            bucket_sampler,
         };
         if let Some(p) = base_prior {
             sampler.set_prior(Some(p), valid)?;
@@ -67,6 +96,42 @@ impl Sampler {
             }
         }
         Ok(sampler)
+    }
+
+    /// Configures or restores the pluggable adaptive [`BucketSamplerCfg`] on an existing sampler
+    /// (for example after loading a checkpoint via [`Self::from_tensors`]).
+    pub fn set_adaptive(
+        &mut self,
+        adaptive: BucketSamplerCfg,
+        tensors: Option<&BTreeMap<String, PackTensor>>,
+    ) -> Result<()> {
+        if adaptive == BucketSamplerCfg::default() {
+            self.adaptive_cfg = adaptive;
+            self.bucket_sampler = None;
+            return Ok(());
+        }
+        let mut bs = build_bucket_sampler(&adaptive, self.stat.len())
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        if let Some(map) = tensors {
+            let mut loaded: Vec<(&'static str, Vec<f32>)> = Vec::new();
+            for (key, _) in bs.state_vectors() {
+                if map.contains_key(key) {
+                    let vec: Vec<f32> = vector_from_tensors(map, key)?;
+                    if vec.len() == self.stat.len() {
+                        loaded.push((key, vec));
+                    }
+                }
+            }
+            if !loaded.is_empty() {
+                let refs: Vec<(&str, &[f32])> =
+                    loaded.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                bs.load_state_vectors(&refs)
+                    .map_err(|e| Error::Checkpoint(e.to_string()))?;
+            }
+        }
+        self.adaptive_cfg = adaptive;
+        self.bucket_sampler = Some(bs);
+        Ok(())
     }
 
     /// Attaches (or clears) a per-bin prior distribution (`len == num_bins`) derived from the
@@ -150,6 +215,9 @@ impl Sampler {
             let copy = p.clone();
             p.extend_from_slice(&copy);
         }
+        if let Some(bs) = &mut self.bucket_sampler {
+            bs.expand_mirrored();
+        }
         Ok(())
     }
 
@@ -168,6 +236,13 @@ impl Sampler {
         ];
         if !self.failures.is_empty() {
             tensors.push(pack_vector("sampler.failures", self.failures.clone()));
+        }
+        if let Some(bs) = &self.bucket_sampler {
+            for (key, vals) in bs.state_vectors() {
+                if key != "sampler.stat" && key != "sampler.past" && key != "sampler.failures" {
+                    tensors.push(pack_vector(key, vals));
+                }
+            }
         }
         tensors
     }
@@ -195,10 +270,17 @@ impl Sampler {
             past,
             failures,
             prior: None,
+            adaptive_cfg: BucketSamplerCfg::default(),
+            bucket_sampler: None,
         })
     }
 
-    fn weights(&self, counts: &[usize]) -> Vec<f32> {
+    fn weights(&self, counts: &[usize], seed: u64) -> Vec<f32> {
+        if let Some(bs) = &self.bucket_sampler {
+            let active: Vec<bool> = counts.iter().map(|&c| c > 0).collect();
+            let prior = self.prior.as_deref().filter(|p| p.len() == counts.len());
+            return bs.weights(&active, prior, seed);
+        }
         let prior = self.prior.as_deref().filter(|p| p.len() == counts.len());
         let max_logit = self
             .stat
@@ -234,7 +316,7 @@ impl Sampler {
                 "checkpoint sampler and references differ".into(),
             ));
         }
-        let weights = self.weights(&counts);
+        let weights = self.weights(&counts, key_seed(key));
         let uniform = 1. / counts.iter().filter(|&&n| n > 0).count() as f32;
         let prior = self.prior.as_deref().filter(|p| p.len() == counts.len());
         let past_sum = self.past.iter().map(|&v| f64::from(v)).sum::<f64>() as f32;
@@ -312,7 +394,7 @@ impl Sampler {
         double_counts.extend_from_slice(&base_counts);
         double_counts.extend_from_slice(&base_counts);
 
-        let weights = self.weights(&double_counts);
+        let weights = self.weights(&double_counts, key_seed(key));
         let uniform = 1. / double_counts.iter().filter(|&&n| n > 0).count() as f32;
         let prior = self
             .prior
@@ -387,20 +469,36 @@ impl Sampler {
         }
         let mut sum = vec![0.; self.stat.len()];
         let mut visits = vec![0_u32; self.stat.len()];
+        let mut observations = if self.bucket_sampler.is_some() {
+            Vec::with_capacity(frames.len())
+        } else {
+            Vec::new()
+        };
         for (&frame, &r) in frames.iter().zip(returns) {
             let idx = usize::try_from(frame)?;
             if idx >= valid.len() || !r.is_finite() {
                 return Err(Error::Invalid("invalid sampler observation".into()));
             }
-            sum[idx / BIN] += r;
-            visits[idx / BIN] += 1;
+            let bin = idx / BIN;
+            sum[bin] += r;
+            visits[bin] += 1;
+            if self.bucket_sampler.is_some() {
+                observations.push((bin, r));
+            }
         }
         for ((v, s), n) in self.stat.iter_mut().zip(sum).zip(visits) {
             if n > 0 {
                 *v = 0.9 * *v + 0.1 * s / n as f32;
             }
         }
-        for (p, w) in self.weights(&counts(valid)).into_iter().zip(&mut self.past) {
+        if let Some(bs) = &mut self.bucket_sampler {
+            bs.update(&observations);
+        }
+        for (p, w) in self
+            .weights(&counts(valid), 0)
+            .into_iter()
+            .zip(&mut self.past)
+        {
             *w = 0.995 * *w + 0.005 * p;
         }
         Ok(())
@@ -432,6 +530,11 @@ impl Sampler {
         }
         let mut sum = vec![0.; self.stat.len()];
         let mut visits = vec![0_u32; self.stat.len()];
+        let mut observations = if self.bucket_sampler.is_some() {
+            Vec::with_capacity(frames.len())
+        } else {
+            Vec::new()
+        };
         for ((&frame, &is_mir), &r) in frames.iter().zip(mirrored).zip(returns) {
             let idx = usize::try_from(frame)?;
             if idx >= valid.len() || !r.is_finite() {
@@ -444,16 +547,26 @@ impl Sampler {
             };
             sum[bin] += r;
             visits[bin] += 1;
+            if self.bucket_sampler.is_some() {
+                observations.push((bin, r));
+            }
         }
         for ((v, s), n) in self.stat.iter_mut().zip(sum).zip(visits) {
             if n > 0 {
                 *v = 0.9 * *v + 0.1 * s / n as f32;
             }
         }
+        if let Some(bs) = &mut self.bucket_sampler {
+            bs.update(&observations);
+        }
         let mut double_counts = Vec::with_capacity(base_bins * 2);
         double_counts.extend_from_slice(&base_counts);
         double_counts.extend_from_slice(&base_counts);
-        for (p, w) in self.weights(&double_counts).into_iter().zip(&mut self.past) {
+        for (p, w) in self
+            .weights(&double_counts, 0)
+            .into_iter()
+            .zip(&mut self.past)
+        {
             *w = 0.995 * *w + 0.005 * p;
         }
         Ok(())
@@ -532,6 +645,9 @@ impl Sampler {
                 if previous != Some(bin) {
                     if let Some(w) = self.failures.get_mut(bin) {
                         *w += 1.;
+                    }
+                    if let Some(bs) = &mut self.bucket_sampler {
+                        bs.record_failure(bin, 1.0);
                     }
                     previous = Some(bin);
                 }

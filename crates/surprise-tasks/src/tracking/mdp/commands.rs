@@ -11,8 +11,9 @@ use surprise_kernel::random::{Key, Keys};
 use surprise_lab::assets::Model;
 use surprise_lab::envs::{CommandTermCfg, EnvState, EnvView, Mode, SensorNoiseCfg};
 use surprise_lab::managers::{
-    BaseController, CommandFactory, CommandManager, CommandResetPose, CommandSnapshot, CommandTerm,
-    DeferredMetrics, MetricsManager, masked_mean_rows, parse_params, register_command_term,
+    BaseController, BucketSamplerCfg, CommandFactory, CommandManager, CommandResetPose,
+    CommandSnapshot, CommandTerm, DeferredMetrics, MetricsManager, build_bucket_sampler,
+    masked_mean_rows, parse_params, register_command_term,
 };
 use surprise_lab::utils::geometry::{
     angle_squared, cat, columns, conjugate, gravity_z, multiply, part, rotate, yaw,
@@ -137,6 +138,9 @@ pub enum MotionSamplingPrior {
 pub struct MotionSamplingCfg {
     #[serde(default)]
     pub prior: MotionSamplingPrior,
+    /// Adaptive bucket sampler strategy (defaults to `lab::boltzmann(-25.0)`).
+    #[serde(default)]
+    pub adaptive: BucketSamplerCfg,
 }
 
 impl MotionSamplingCfg {
@@ -145,6 +149,7 @@ impl MotionSamplingCfg {
     pub fn uniform_bins() -> Self {
         Self {
             prior: MotionSamplingPrior::UniformBins,
+            adaptive: BucketSamplerCfg::default(),
         }
     }
 
@@ -153,6 +158,7 @@ impl MotionSamplingCfg {
     pub fn uniform_clips() -> Self {
         Self {
             prior: MotionSamplingPrior::UniformClips,
+            adaptive: BucketSamplerCfg::default(),
         }
     }
 
@@ -164,7 +170,16 @@ impl MotionSamplingCfg {
                 groups: groups.into_iter().collect(),
                 unmatched_weight: None,
             },
+            adaptive: BucketSamplerCfg::default(),
         }
+    }
+
+    /// Selects the pluggable adaptive [`surprise_lab::managers::BucketSampler`] strategy
+    /// (e.g. `BucketSamplerCfg::discounted_thompson(...)`).
+    #[must_use]
+    pub fn with_adaptive(mut self, adaptive: BucketSamplerCfg) -> Self {
+        self.adaptive = adaptive;
+        self
     }
 
     /// Sets an explicit relative weight for clips matching none of the declared groups.
@@ -179,8 +194,9 @@ impl MotionSamplingCfg {
         self
     }
 
-    /// Validates group names, patterns, and weights at configuration boundaries.
+    /// Validates group names, patterns, weights, and adaptive sampler config at configuration boundaries.
     pub fn validate(&self) -> LabResult<()> {
+        let _ = build_bucket_sampler(&self.adaptive, 1)?;
         match &self.prior {
             MotionSamplingPrior::UniformBins | MotionSamplingPrior::UniformClips => Ok(()),
             MotionSamplingPrior::WeightedGroups {
