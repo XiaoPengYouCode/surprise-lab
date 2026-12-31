@@ -976,19 +976,13 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             friction: tape.prev_state.friction.clone(),
             com: tape.prev_state.com.clone(),
         };
-        let prev_fk_raw = if any_obs_needs_kin {
-            match &tape.prev_provenance.last_fk {
-                Some(fk) => Some(fk.clone()),
-                None => self.backend.kinematics(&prev_phys, &prev_domain)?,
-            }
-        } else {
-            None
-        };
         let prev_commands = self.commands.at_snapshot(&tape.prev_command_snap)?;
         let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
         let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
 
         // Pure analytical zero-autodiff obs_vjp fast path when fused evaluator is attached.
+        // Defer full-body `prev_fk_raw` computation until actually needed (e.g., `FusedTrackingObs::vjp`
+        // folds torso orientation gradients analytically via `torso_chain` and never touches `fk`).
         let distinct_reset_key = tape.prev_provenance.has_distinct_reset_obs_key();
         let any_needs_reset_splice = active_groups.iter().any(|(_, group_name, grp_corr, _)| {
             self.group_needs_reset_obs_splice(group_name, *grp_corr, distinct_reset_key)
@@ -997,7 +991,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             && !self.sensors.has_differentiable_kinematics()
             && !any_needs_reset_splice
         {
-            let raw_fk_leaves = prev_fk_raw.as_ref().map(fk_to_leaves);
+            let raw_fk_leaves = tape.prev_provenance.last_fk.as_ref().map(fk_to_leaves);
             let raw_view = self.make_view(
                 &tape.prev_state,
                 &tape.prev_state,
@@ -1017,24 +1011,40 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 state_grad.qpos = state_grad.qpos + fused.d_qpos;
                 state_grad.qvel = state_grad.qvel + fused.d_qvel;
                 state_grad.previous = state_grad.previous + fused.d_previous;
-                if let Some(fk) = &prev_fk_raw {
-                    self.accumulate_fk_vjp(
-                        &prev_phys,
-                        &prev_domain,
-                        fk,
-                        FkGrads {
-                            xpos: fused.d_xpos.map(Tensor::inner),
-                            xquat: fused.d_xquat.map(Tensor::inner),
-                            cvel: fused.d_cvel.map(Tensor::inner),
-                            subtree_com: fused.d_subtree_com.map(Tensor::inner),
-                        },
-                        &mut state_grad.qpos,
-                        &mut state_grad.qvel,
-                    )?;
+                let fk_grads = FkGrads {
+                    xpos: fused.d_xpos.map(Tensor::inner),
+                    xquat: fused.d_xquat.map(Tensor::inner),
+                    cvel: fused.d_cvel.map(Tensor::inner),
+                    subtree_com: fused.d_subtree_com.map(Tensor::inner),
+                };
+                if !fk_grads.is_empty() {
+                    let fk_for_vjp = match &tape.prev_provenance.last_fk {
+                        Some(fk) => Some(fk.clone()),
+                        None => self.backend.kinematics(&prev_phys, &prev_domain)?,
+                    };
+                    if let Some(fk) = &fk_for_vjp {
+                        self.accumulate_fk_vjp(
+                            &prev_phys,
+                            &prev_domain,
+                            fk,
+                            fk_grads,
+                            &mut state_grad.qpos,
+                            &mut state_grad.qvel,
+                        )?;
+                    }
                 }
                 return Ok(state_grad);
             }
         }
+
+        let prev_fk_raw = if any_obs_needs_kin {
+            match &tape.prev_provenance.last_fk {
+                Some(fk) => Some(fk.clone()),
+                None => self.backend.kinematics(&prev_phys, &prev_domain)?,
+            }
+        } else {
+            None
+        };
 
         let s = ManagerBasedCotangent::leaves(&tape.prev_state);
         let mut prev_vel_leaves: BTreeMap<String, Tensor<2>> = BTreeMap::new();

@@ -1256,7 +1256,8 @@ impl Learner {
             critic_pre
                 .clone()
                 .without_autodiff()
-                .reshape([m, self.spec.critic.obs_dim]),
+                .reshape([m, self.spec.critic.obs_dim])
+                .cast(DType::F32),
         );
         let valid_critic = pre_bad.bool_or(y_bad).bool_not().float();
         let pre_norm = self.critic.normalize(&pre_safe).cast(self.precision);
@@ -1266,23 +1267,32 @@ impl Learner {
             .reshape([m, self.spec.critic.obs_dim]);
         let critic_key = self.key.child(2);
         let mini = m / CRITIC_MINIBATCHES;
+        let critic_chunk = chunk_rows.max(65536).min(mini.max(1));
         let mut losses = Vec::new();
         for epoch in 0..CRITIC_EPOCHS {
-            let perm = critic_key.child(epoch).permutation(rows);
+            let perm = critic_key.child(epoch).fast_permutation(rows);
             for ids in perm.chunks_exact(mini) {
                 let model = self.critic.trainable(self.precision);
                 let ids_t = indices(ids, device);
                 let mask = valid_critic.clone().select(0, ids_t.clone());
                 let divisor = mask.clone().sum().clamp_min(1.0);
                 let mut gradients = Accumulator::default();
-                for (chunk, subset) in ids.chunks(chunk_rows).enumerate() {
-                    let row = chunk * chunk_rows;
-                    let ix = ids_t.clone().slice_dim(0, row..row + subset.len());
+                for (chunk, subset) in ids.chunks(critic_chunk).enumerate() {
+                    let row = chunk * critic_chunk;
+                    let ix = if subset.len() == ids.len() {
+                        ids_t.clone()
+                    } else {
+                        ids_t.clone().slice_dim(0, row..row + subset.len())
+                    };
                     let pred = model
                         .value_normalized(&pre_norm.clone().select(0, ix.clone()), self.precision);
                     let err = (pred - y.clone().select(0, ix)).square();
-                    let loss = (err * mask.clone().slice_dim(0, row..row + subset.len())).sum()
-                        / divisor.clone();
+                    let chunk_mask = if subset.len() == ids.len() {
+                        mask.clone()
+                    } else {
+                        mask.clone().slice_dim(0, row..row + subset.len())
+                    };
+                    let loss = (err * chunk_mask).sum() / divisor.clone();
                     gradients.add(&loss, model.net.params())?;
                     losses.push(loss.without_autodiff());
                 }
@@ -1296,8 +1306,12 @@ impl Learner {
         }
         let critic_loss =
             mean_loss_tensor(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
-        let (mean, var) =
-            compute_batch_mean_var(&post, chunk_rows, &self.critic.mean, &self.critic.var);
+        let (mean, var) = compute_batch_mean_var(
+            &post,
+            chunk_rows.max(65536),
+            &self.critic.mean,
+            &self.critic.var,
+        );
         self.critic.mean = ema(&self.critic.mean, &mean, 0.99);
         self.critic.var = ema(&self.critic.var, &var, 0.99);
         let loss_pair = Tensor::cat(vec![actor_loss, critic_loss], 0)
@@ -1715,23 +1729,23 @@ impl Learner {
             .history
             .clone()
             .without_autodiff()
-            .reshape([m, hist_w])
-            .cast(self.precision);
-        let history_compact = if hist_w == compact_hist {
+            .reshape([m, hist_w]);
+        let history_raw = if history_raw.dtype() == self.precision {
+            history_raw
+        } else {
+            history_raw.cast(self.precision)
+        };
+        let history = if hist_w == compact_hist {
             history_raw
         } else {
             policy_frames(&history_raw, hist_channels)
         };
-        let (history, bad_hist) = sanitize_2d(history_compact);
-        let (goal, bad_goal) = sanitize_2d(
-            batch
-                .goal
-                .clone()
-                .without_autodiff()
-                .reshape([m, goal_dim])
-                .cast(self.precision),
-        );
-        let live = live.mask_fill(bad_hist.bool_or(bad_goal), 0.0);
+        let goal_raw = batch.goal.clone().without_autodiff().reshape([m, goal_dim]);
+        let goal = if goal_raw.dtype() == self.precision {
+            goal_raw
+        } else {
+            goal_raw.cast(self.precision)
+        };
         let reg_key = self.key.child(1).child(2);
         let mut losses = Vec::new();
         for step in 0..ACTOR_STEPS {
@@ -1740,22 +1754,44 @@ impl Learner {
                 .child(step)
                 .regression_indices(regression_rows, t, w);
             let ids_t = indices(&ids, &device);
-            let mask = live.clone().select(0, ids_t.clone());
+            let (x_step, bad_x) = sanitize_2d(history.clone().select(0, ids_t.clone()));
+            let (g_step, bad_g) = sanitize_2d(goal.clone().select(0, ids_t.clone()));
+            let y_step = target.clone().select(0, ids_t.clone());
+            let mask = live
+                .clone()
+                .select(0, ids_t)
+                .mask_fill(bad_x.bool_or(bad_g), 0.0);
             let divisor = mask.clone().sum().clamp_min(1.);
             let mut gradients = Accumulator::default();
             for (chunk, subset) in ids.chunks(chunk_rows).enumerate() {
                 let row = chunk * chunk_rows;
-                let ix = ids_t.clone().slice_dim(0, row..row + subset.len());
-                let x = history.clone().select(0, ix.clone());
-                let g = goal.clone().select(0, ix.clone());
-                let y = target.clone().select(0, ix);
+                let end = row + subset.len();
+                let x = if subset.len() == ids.len() {
+                    x_step.clone()
+                } else {
+                    x_step.clone().slice_dim(0, row..end)
+                };
+                let g = if subset.len() == ids.len() {
+                    g_step.clone()
+                } else {
+                    g_step.clone().slice_dim(0, row..end)
+                };
+                let y = if subset.len() == ids.len() {
+                    y_step.clone()
+                } else {
+                    y_step.clone().slice_dim(0, row..end)
+                };
                 let err = ((model.apply_compact(&x, &g, self.precision) - y)
                     * reg_weight.clone().unsqueeze_dim(0))
                 .square()
                 .mean_dim(1)
                 .squeeze_dim::<1>(1);
-                let loss = (err * mask.clone().slice_dim(0, row..row + subset.len())).sum()
-                    / divisor.clone();
+                let chunk_mask = if subset.len() == ids.len() {
+                    mask.clone()
+                } else {
+                    mask.clone().slice_dim(0, row..end)
+                };
+                let loss = (err * chunk_mask).sum() / divisor.clone();
                 gradients.add(&loss, model.params())?;
                 losses.push(loss.without_autodiff());
             }
@@ -1817,7 +1853,7 @@ fn compute_batch_mean_var(
     let mut valid_count = Tensor::<1>::zeros([1], &device);
     for offset in (0..m).step_by(chunk_rows) {
         let end = (offset + chunk_rows).min(m);
-        let values = data.clone().slice_dim(0, offset..end);
+        let values = data.clone().slice_dim(0, offset..end).cast(DType::F32);
         let bad_elem = values.clone().is_finite().bool_not();
         let valid_row = bad_elem.clone().any_dim(1).bool_not().float();
         let safe = values.mask_fill(bad_elem, 0.0) * valid_row.clone();

@@ -1305,12 +1305,13 @@ fn verify_fused_metal_tracking_reward(mirrored_flags: Option<&[bool]>) -> TestRe
         let ref_fwd = ref_mgr.compute(&raw_view, cur_scales, true)?;
         assert_close(
             "fwd.total",
-            &floats(fused_fwd.total)?,
+            &floats(fused_fwd.total.clone())?,
             &floats(ref_fwd.total)?,
             1e-5,
         )?;
-        assert_eq!(fused_fwd.breakdown.len(), ref_fwd.breakdown.len());
-        for ((fnm, ft), (rnm, rt)) in fused_fwd.breakdown.iter().zip(ref_fwd.breakdown.iter()) {
+        let fused_bd = fused_fwd.breakdown_rows();
+        assert_eq!(fused_bd.len(), ref_fwd.breakdown.len());
+        for ((fnm, ft), (rnm, rt)) in fused_bd.iter().zip(ref_fwd.breakdown.iter()) {
             assert_eq!(fnm, rnm);
             assert_close(
                 &format!("breakdown.{fnm}"),

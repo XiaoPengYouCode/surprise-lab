@@ -814,6 +814,9 @@ pub(crate) fn register_terms() {
 
 struct FusedTrackingReward {
     terms: Vec<(String, usize, f64)>,
+    breakdown_names: Vec<String>,
+    breakdown_slot_ids: Tensor<1, Int>,
+    breakdown_is_identity: bool,
     inv_std2: [f32; 9],
     fli_params: [f32; 3],
     tb_params: [f32; 4],
@@ -959,25 +962,19 @@ impl FusedRewardEvaluator for FusedTrackingReward {
             return Ok(None);
         };
 
-        let breakdown = if let Some(bd) = out.breakdown {
-            self.terms
-                .iter()
-                .map(|(name, slot, _)| {
-                    let row = bd
-                        .clone()
-                        .slice_dim(0, *slot..*slot + 1)
-                        .squeeze_dim::<1>(0)
-                        .inner();
-                    (name.clone(), row)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let breakdown_matrix = out.breakdown.map(|bd| {
+            let mat = if self.breakdown_is_identity {
+                bd.inner()
+            } else {
+                bd.select(0, self.breakdown_slot_ids.clone()).inner()
+            };
+            (self.breakdown_names.clone(), mat)
+        });
 
         Ok(Some(RewardOutput {
             total: out.total,
-            breakdown,
+            breakdown: Vec::new(),
+            breakdown_matrix,
         }))
     }
 
@@ -1164,8 +1161,21 @@ fn try_compile_fused_tracking_reward(
     let soft_lo: Vec<f32> = ctx.model.soft[0].iter().map(|&v| v as f32).collect();
     let soft_hi: Vec<f32> = ctx.model.soft[1].iter().map(|&v| v as f32).collect();
 
+    let breakdown_names: Vec<String> = terms.iter().map(|(name, _, _)| name.clone()).collect();
+    let breakdown_is_identity = terms.len() == crate::tracking::fused_reward::TRACKING_REWARD_SLOTS
+        && terms.iter().enumerate().all(|(i, (_, slot, _))| *slot == i);
+    let slot_ids_vals: Vec<i32> = terms
+        .iter()
+        .map(|(_, slot, _)| i32::try_from(*slot))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let breakdown_slot_ids =
+        Tensor::from_data(TensorData::new(slot_ids_vals, [terms.len()]), ctx.device);
+
     Ok(Some(Arc::new(FusedTrackingReward {
         terms,
+        breakdown_names,
+        breakdown_slot_ids,
+        breakdown_is_identity,
         inv_std2,
         fli_params,
         tb_params,

@@ -589,8 +589,8 @@ impl BpttRolloutCollector {
             }
 
             actions.push(action);
-            critic_pre.push(critic_obs);
-            critic_post_seq.push(post_critic.clone());
+            critic_pre.push(critic_obs.cast(storage));
+            critic_post_seq.push(post_critic.clone().cast(storage));
             rewards.push(reward);
             terminals.push(terminated.clone());
             dones.push(done.clone());

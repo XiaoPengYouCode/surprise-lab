@@ -508,15 +508,21 @@ impl ObsHistory {
     /// Splices every history slot per world using `done` (`true` selects `reset`, `false` keeps `self`).
     #[must_use]
     pub fn splice(&self, done: &Tensor<1, Bool>, reset: &ObsHistory) -> Self {
-        let mask_2d = done
-            .clone()
-            .unsqueeze_dim::<2>(1)
-            .expand(self.stacked.dims());
-        Self {
-            stacked: self
-                .stacked
+        let stacked = if let Some(fast) =
+            surprise_kernel::history::splice_rows_2d_metal(done, &reset.stacked, &self.stacked)
+        {
+            fast
+        } else {
+            let mask_2d = done
                 .clone()
-                .mask_where(mask_2d, reset.stacked.clone()),
+                .unsqueeze_dim::<2>(1)
+                .expand(self.stacked.dims());
+            self.stacked
+                .clone()
+                .mask_where(mask_2d, reset.stacked.clone())
+        };
+        Self {
+            stacked,
             history_len: self.history_len,
             frame_dim: self.frame_dim,
         }

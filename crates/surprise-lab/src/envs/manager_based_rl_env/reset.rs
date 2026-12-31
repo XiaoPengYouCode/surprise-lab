@@ -316,7 +316,11 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             sensor_state,
             dr,
             obs_frames,
-            fk: pool_fk,
+            fk: if self.obs.has_fused_evaluator() {
+                None
+            } else {
+                pool_fk
+            },
             reset_obs_key,
             command_snap,
             base_ctrl_snap,
@@ -408,9 +412,13 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         }
         self.histories = Self::splice_histories(&self.histories, mask, &pool.obs_frames);
         let reset_obs_key = pool.reset_obs_key;
-        self.provenance.last_fk = match (self.provenance.last_fk.take(), &pool.fk) {
-            (Some(cur_fk), Some(pool_fk)) => Some(splice_kinematics(mask, pool_fk, cur_fk)),
-            _ => None,
+        self.provenance.last_fk = if self.obs.has_fused_evaluator() {
+            None
+        } else {
+            match (self.provenance.last_fk.take(), &pool.fk) {
+                (Some(cur_fk), Some(pool_fk)) => Some(splice_kinematics(mask, pool_fk, cur_fk)),
+                _ => None,
+            }
         };
         Ok(reset_obs_key)
     }

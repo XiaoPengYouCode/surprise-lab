@@ -98,6 +98,28 @@ impl Key {
         }
         ids
     }
+
+    /// Returns a uniform O(N) Fisher-Yates permutation of `0..size` seeded deterministically from
+    /// this key (much faster than multi-round sort-based [`Self::permutation`] for large batches).
+    pub fn fast_permutation(self, size: u32) -> Vec<u32> {
+        let n = size as usize;
+        let mut ids: Vec<u32> = (0..size).collect();
+        if n <= 1 {
+            return ids;
+        }
+        let [k0, k1] = self.0;
+        let mut state = ((u64::from(k0) << 32) | u64::from(k1)) ^ 0x9E37_79B9_7F4A_7C15;
+        for i in (1..n).rev() {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let r = z ^ (z >> 31);
+            let j = (r as usize) % (i + 1);
+            ids.swap(i, j);
+        }
+        ids
+    }
 }
 
 #[cfg(test)]

@@ -32,6 +32,32 @@ pub struct RewardOutput {
     pub total: Tensor<1>,
     /// Optional detached per-term weighted contributions `(term_name, [N])` for logging.
     pub breakdown: Vec<(String, Tensor<1>)>,
+    /// Optional packed `[K, N]` detached per-term breakdown matrix returned by fused evaluators
+    /// (avoids `K` individual slices followed by `Tensor::stack` in the training hot path).
+    pub breakdown_matrix: Option<(Vec<String>, Tensor<2>)>,
+}
+
+impl RewardOutput {
+    /// Returns per-term `(name, [N])` rows, unpacking `breakdown_matrix` on demand if present.
+    #[must_use]
+    pub fn breakdown_rows(&self) -> Vec<(String, Tensor<1>)> {
+        if let Some((names, mat)) = &self.breakdown_matrix {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let row = mat
+                        .clone()
+                        .slice_dim(0, i..i + 1)
+                        .squeeze_dim::<1>(0)
+                        .inner();
+                    (name.clone(), row)
+                })
+                .collect()
+        } else {
+            self.breakdown.clone()
+        }
+    }
 }
 
 /// Analytical gradients returned by [`FusedRewardEvaluator::vjp`].
@@ -232,7 +258,11 @@ impl RewardManager {
         }
 
         let total = total.unwrap_or_else(|| Tensor::zeros([n], &dev));
-        Ok(RewardOutput { total, breakdown })
+        Ok(RewardOutput {
+            total,
+            breakdown,
+            breakdown_matrix: None,
+        })
     }
 }
 

@@ -191,6 +191,9 @@ fn param_row(values: &[f64], device: &Device) -> Tensor<2> {
 }
 
 fn splice_tensor_2(mask: &Tensor<1, Bool>, fresh: &Tensor<2>, current: Tensor<2>) -> Tensor<2> {
+    if let Some(fast) = surprise_kernel::history::splice_rows_2d_metal(mask, fresh, &current) {
+        return fast;
+    }
     let m = mask.clone().unsqueeze_dim::<2>(1).expand(current.dims());
     current.mask_where(m, fresh.clone())
 }

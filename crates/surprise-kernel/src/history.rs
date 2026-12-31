@@ -39,6 +39,96 @@ mod metal {
         ))
     }
 
+    /// Single-dispatch row-wise splice `out[w, c] = mask[w] ? fresh[w, c] : current[w, c]`.
+    /// Avoids expanding `[N]` -> `[N, D]` and only reads the selected source tensor per row.
+    #[cube(launch)]
+    fn splice_rows_2d_kernel<B: Int>(
+        mask: &[B],
+        fresh: &[f32],
+        current: &[f32],
+        out: &mut [f32],
+        n: u32,
+        cols: u32,
+    ) {
+        let idx = ABSOLUTE_POS;
+        let n_u = n as usize;
+        let c_u = cols as usize;
+        if idx >= n_u * c_u {
+            terminate!();
+        }
+        let w = idx / c_u;
+        if mask[w] != B::new(0) {
+            out[idx] = fresh[idx];
+        } else {
+            out[idx] = current[idx];
+        }
+    }
+
+    pub(super) fn splice_rows_2d(
+        mask: &Tensor<1, Bool>,
+        fresh: &Tensor<2>,
+        current: &Tensor<2>,
+    ) -> Option<Tensor<2>> {
+        if fresh.is_tracked() || current.is_tracked() {
+            return None;
+        }
+        let [n, cols] = current.dims();
+        if n == 0 || cols == 0 || fresh.dims() != [n, cols] || mask.dims() != [n] {
+            return None;
+        }
+        let device = current.device().without_autodiff();
+        let DispatchDevice::Cube(cube_device @ CubeDevice::Metal(_)) = device.as_dispatch() else {
+            return None;
+        };
+        if fresh.device().without_autodiff() != device || mask.device().without_autodiff() != device
+        {
+            return None;
+        }
+        let is_u32 = match mask.dtype() {
+            DType::Bool(BoolStore::U32) => true,
+            DType::Bool(BoolStore::U8) => false,
+            _ => return None,
+        };
+        let fresh_c = to_f32(fresh)?;
+        let cur_c = to_f32(current)?;
+        let mask_c = into_contiguous(mask.clone().try_into_primitive::<Wgpu>().ok()?);
+        let client = cur_c.client.clone();
+        let elems = n.checked_mul(cols)?;
+        let out_handle = client.empty(elems.checked_mul(size_of::<f32>())?.max(4));
+        let blocks = u32::try_from(elems).ok()?.div_ceil(256);
+        let n_u32 = u32::try_from(n).ok()?;
+        let cols_u32 = u32::try_from(cols).ok()?;
+        // SAFETY: All buffers are verified contiguous with exact lengths matching kernel bounds.
+        unsafe {
+            if is_u32 {
+                splice_rows_2d_kernel::launch::<u32>(
+                    &client,
+                    CubeCount::Static(blocks, 1, 1),
+                    CubeDim::new_1d(256),
+                    BufferArg::from_raw_parts(mask_c.handle, n),
+                    BufferArg::from_raw_parts(fresh_c.handle, elems),
+                    BufferArg::from_raw_parts(cur_c.handle, elems),
+                    BufferArg::from_raw_parts(out_handle.clone(), elems),
+                    n_u32,
+                    cols_u32,
+                );
+            } else {
+                splice_rows_2d_kernel::launch::<u8>(
+                    &client,
+                    CubeCount::Static(blocks, 1, 1),
+                    CubeDim::new_1d(256),
+                    BufferArg::from_raw_parts(mask_c.handle, n),
+                    BufferArg::from_raw_parts(fresh_c.handle, elems),
+                    BufferArg::from_raw_parts(cur_c.handle, elems),
+                    BufferArg::from_raw_parts(out_handle.clone(), elems),
+                    n_u32,
+                    cols_u32,
+                );
+            }
+        }
+        Some(wrap_f32(&client, &cube_device, [n, cols], out_handle))
+    }
+
     /// Single-dispatch shift-left + append kernel for contiguous `[N, L * D]` observation history.
     #[cube(launch)]
     fn obs_history_shift_push_kernel(
@@ -310,6 +400,24 @@ mod metal {
             wrap_f32(&client, cube_device, [num_envs, frame_dim], df_handle),
             wrap_f32(&client, cube_device, [num_envs, pend_cols], np_handle),
         ))
+    }
+}
+
+/// Single-dispatch Metal row-wise splice `out[w, :] = mask[w] ? fresh[w, :] : current[w, :]`.
+#[must_use]
+pub fn splice_rows_2d_metal(
+    mask: &Tensor<1, Bool>,
+    fresh: &Tensor<2>,
+    current: &Tensor<2>,
+) -> Option<Tensor<2>> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        metal::splice_rows_2d(mask, fresh, current)
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (mask, fresh, current);
+        None
     }
 }
 

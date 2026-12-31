@@ -106,18 +106,28 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         next_sensor_state: &SensorState,
         actions: &Tensor<2>,
         reward_terms: Vec<(String, Tensor<1>)>,
+        reward_matrix: Option<(Vec<String>, Tensor<2>)>,
     ) {
         let active_mask = self.active_mask.as_ref();
-        if self.metrics.tracks_reward_breakdown() && !reward_terms.is_empty() {
-            let mut names = Vec::with_capacity(reward_terms.len());
-            let mut vals = Vec::with_capacity(reward_terms.len());
-            for (name, contrib) in reward_terms {
-                names.push(format!("reward/{name}"));
-                vals.push(contrib.inner());
+        if self.metrics.tracks_reward_breakdown() {
+            if let Some((raw_names, stacked)) = reward_matrix {
+                let names = raw_names
+                    .into_iter()
+                    .map(|name| format!("reward/{name}"))
+                    .collect();
+                let means = masked_mean_rows(&stacked, active_mask);
+                self.deferred_metrics.record_mean_batch(names, means);
+            } else if !reward_terms.is_empty() {
+                let mut names = Vec::with_capacity(reward_terms.len());
+                let mut vals = Vec::with_capacity(reward_terms.len());
+                for (name, contrib) in reward_terms {
+                    names.push(format!("reward/{name}"));
+                    vals.push(contrib.inner());
+                }
+                let stacked: Tensor<2> = Tensor::stack(vals, 0);
+                let means = masked_mean_rows(&stacked, active_mask);
+                self.deferred_metrics.record_mean_batch(names, means);
             }
-            let stacked: Tensor<2> = Tensor::stack(vals, 0);
-            let means = masked_mean_rows(&stacked, active_mask);
-            self.deferred_metrics.record_mean_batch(names, means);
         }
 
         // Delegate command-owned metrics (vel/lin_err, vel/ang_err, jump/*, tracking/*).
@@ -218,7 +228,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
         let pre_fk_full = self.compute_state_fk(&next_state)?;
         let pre_fk_leaves = pre_fk_full.as_ref().map(fk_to_leaves);
-        let (reward, reward_terms, terminated, truncated, pre_fk, detached_cache) = {
+        let (reward, reward_terms, reward_matrix, terminated, truncated, pre_fk, detached_cache) = {
             let mut pre_view = self.make_view(
                 &self.state,
                 &next_state,
@@ -230,15 +240,23 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 pre_fk_leaves.as_ref(),
                 true,
             );
-            let (reward, reward_terms) = match self.reward_eval {
-                RewardEval::Skipped => (Tensor::zeros([self.num_envs], &self.device), Vec::new()),
+            let (reward, reward_terms, reward_matrix) = match self.reward_eval {
+                RewardEval::Skipped => (
+                    Tensor::zeros([self.num_envs], &self.device),
+                    Vec::new(),
+                    None,
+                ),
                 RewardEval::Enabled => {
                     let rew_out = self.rewards.compute(
                         &pre_view,
                         Some(self.curriculum.reward_multipliers()),
                         self.metrics.tracks_reward_breakdown(),
                     )?;
-                    (sanitize(rew_out.total), rew_out.breakdown)
+                    (
+                        sanitize(rew_out.total),
+                        rew_out.breakdown,
+                        rew_out.breakdown_matrix,
+                    )
                 }
             };
             let (term, trunc) = self.terminations.compute(&pre_view)?;
@@ -248,7 +266,15 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             } else {
                 DetachedStepCache::default()
             };
-            (reward, reward_terms, term, trunc, pre_fk, detached_cache)
+            (
+                reward,
+                reward_terms,
+                reward_matrix,
+                term,
+                trunc,
+                pre_fk,
+                detached_cache,
+            )
         };
         let done = terminated.clone().bool_or(truncated.clone());
 
@@ -259,7 +285,13 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             progress.accumulate_cmd(&vel_cmd, dt);
         }
 
-        self.record_step_metrics(&next_state, &next_sensor_state, actions, reward_terms);
+        self.record_step_metrics(
+            &next_state,
+            &next_sensor_state,
+            actions,
+            reward_terms,
+            reward_matrix,
+        );
         if let Some(prev) = self.active_mask.take() {
             self.active_mask = Some(prev.bool_and(done.clone().bool_not()));
         }
