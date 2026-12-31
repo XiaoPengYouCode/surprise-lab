@@ -1888,3 +1888,133 @@ fn skip_rewards_returns_zero_rewards_with_identical_terminations() -> Result<()>
     assert!(!lean_out.obs.contains_key("critic"));
     Ok(())
 }
+
+#[test]
+fn gpu_terrain_progress_keeps_reset_pool_active_and_promotes_on_flush() -> Result<()> {
+    let d = Device::flex();
+    let mut cfg = test_velocity_rough_cfg();
+    cfg.curriculum = crate::managers::curriculum_cfg::CurriculumManagerCfg::rough_locomotion();
+    let backend = MockPhysicsBackend {
+        dt: 0.02,
+        vel_decay: 0.95,
+    };
+    let mut env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 2, Mode::Train, 42, &d)?;
+    env.prepare_rollout(Key::seed(43))?;
+    assert!(
+        env.can_use_gpu_reset_pool(),
+        "GPU reset pool must remain enabled when terrain curriculum is active"
+    );
+
+    // Command forward velocity and simulate world 0 travelling far, world 1 falling.
+    env.set_velocity_commands(Tensor::from_data(
+        TensorData::new(vec![1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0], [2, 3]),
+        &d,
+    ))?;
+    let act = Tensor::zeros([2, env.action_spec().dim], &d);
+    for _ in 0..20 {
+        let _ = env.step(&act)?;
+    }
+
+    // Move world 0 +1.0 m horizontally so ratio > promote_frac, and force timeout on world 0 + fall on world 1.
+    let nq = env.model().qpos();
+    let mut q = floats(env.state.qpos.clone())?;
+    q[0] += 1.0;
+    q[nq + 2] = -5.0; // world 1 falls
+    env.state.qpos = Tensor::from_data(TensorData::new(q, [2, nq]), &d);
+    env.state.steps = Tensor::from_data(
+        TensorData::new(vec![env.max_episode_steps() as i32, 0], [2]),
+        &d,
+    );
+    let out = env.step(&act)?;
+    assert_eq!(floats(out.truncated.float())?[0], 1.0);
+    assert_eq!(floats(out.terminated.float())?[1], 1.0);
+
+    // Flush via update_curriculum -> world 0 promotes from 0 to 1, world 1 stays clamped at 0.
+    let snap = env.update_curriculum(1, &BTreeMap::new());
+    assert_eq!(env.curriculum().terrain_levels(), &[1, 0]);
+    assert!((snap.mean_terrain_level - 0.5).abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn spawn_xy_jitter_adjusts_root_z_for_terrain_height() -> Result<()> {
+    use crate::terrains::{
+        MeshBoxTerrainCfg, SubTerrainCfg, SubTerrainEntry, TerrainCfg, TerrainGeneratorCfg,
+    };
+
+    let d = Device::flex();
+    let mut cfg = test_velocity_flat_cfg();
+    // Single box tile with a narrow elevated center box (platform_width = 0.4, height = 0.50).
+    // Large XY jitter moves spawn off the central box onto the z = 0 floor, so root Z must drop
+    // by ~0.50 m (never stay floating or conversely clip when moving onto a higher surface).
+    cfg.terrain = TerrainCfg::Generator(TerrainGeneratorCfg {
+        seed: 7,
+        num_rows: 1,
+        num_cols: 1,
+        tile_size: [6.0, 6.0],
+        horizontal_scale: 0.05,
+        border_width: 0.5,
+        curriculum: false,
+        difficulty_range: [0.0, 1.0],
+        difficulty_jitter: false,
+        sampler_resolution: Some(0.05),
+        sub_terrains: vec![SubTerrainEntry {
+            name: "step_box".into(),
+            proportion: 1.0,
+            cfg: SubTerrainCfg::MeshBox(MeshBoxTerrainCfg {
+                box_height_range: [0.50, 0.50],
+                platform_width: 0.6,
+                double_box: false,
+            }),
+        }],
+    });
+    cfg.events = crate::envs::EventManagerCfg {
+        terms: vec![crate::envs::EventTermCfg {
+            name: "xy_jitter".into(),
+            mode: crate::envs::EventMode::Reset,
+            term: crate::envs::EventTerm::ResetPoseNoise {
+                pos: [1.5, 1.5, 0.0],
+                rot_axis: [0.0; 3],
+                joints: 0.0,
+            },
+            preserve_on_play: false,
+        }],
+    };
+    let backend = MockPhysicsBackend {
+        dt: 0.02,
+        vel_decay: 0.95,
+    };
+    let env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 32, Mode::Train, 99, &d)?;
+    let nq = env.model().qpos();
+    let q = floats(env.state.qpos.clone())?;
+    let terrain = env.terrain.as_ref().expect("terrain sampler");
+    let xs: Vec<f32> = (0..32).map(|i| q[i * nq]).collect();
+    let ys: Vec<f32> = (0..32).map(|i| q[i * nq + 1]).collect();
+    let hs = floats(
+        terrain
+            .sample_xy_raw(
+                Tensor::from_data(TensorData::new(xs, [32, 1]), &d),
+                Tensor::from_data(TensorData::new(ys, [32, 1]), &d),
+            )
+            .squeeze_dim::<1>(1),
+    )?;
+    let nominal = env.nominal_z() as f32;
+    let mut saw_low = false;
+    for i in 0..32 {
+        let z = q[i * nq + 2];
+        let expected_z = hs[i] + nominal;
+        assert!(
+            (z - expected_z).abs() < 1e-3,
+            "world {i}: root z={z} != terrain_h ({}) + nominal ({nominal}) = {expected_z}",
+            hs[i]
+        );
+        if hs[i] < 0.1 {
+            saw_low = true;
+        }
+    }
+    assert!(
+        saw_low,
+        "expected at least one world jittered off the central box"
+    );
+    Ok(())
+}

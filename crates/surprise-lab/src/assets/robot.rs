@@ -332,12 +332,14 @@ impl RobotSpec {
             }
             let body_lower = model.bodies[g.body].name.to_lowercase();
             let geom_lower = g.name.to_lowercase();
-            let is_foot = model.foot_geoms.iter().any(|f| f == &g.name)
-                || geom_lower.contains("foot")
-                || geom_lower.contains("ankle")
-                || body_lower.contains("foot")
-                || body_lower.contains("ankle_roll")
-                || body_lower.contains("ankle_x");
+            let is_foot = if !model.foot_geoms.is_empty() {
+                model.foot_geoms.iter().any(|f| f == &g.name)
+            } else {
+                geom_lower.contains("foot")
+                    || body_lower.contains("foot")
+                    || body_lower.contains("ankle_roll")
+                    || body_lower.contains("ankle_x")
+            };
             if !is_foot {
                 continue;
             }
@@ -409,12 +411,14 @@ impl RobotSpec {
             let link_idx = g.body - 1;
             let body_lower = model.bodies[g.body].name.to_lowercase();
             let geom_lower = g.name.to_lowercase();
-            let is_foot = model.foot_geoms.iter().any(|f| f == &g.name)
-                || geom_lower.contains("foot")
-                || geom_lower.contains("ankle")
-                || body_lower.contains("foot")
-                || body_lower.contains("ankle_roll")
-                || body_lower.contains("ankle_x");
+            let is_foot = if !model.foot_geoms.is_empty() {
+                model.foot_geoms.iter().any(|f| f == &g.name)
+            } else {
+                geom_lower.contains("foot")
+                    || body_lower.contains("foot")
+                    || body_lower.contains("ankle_roll")
+                    || body_lower.contains("ankle_x")
+            };
             if is_foot {
                 continue;
             }

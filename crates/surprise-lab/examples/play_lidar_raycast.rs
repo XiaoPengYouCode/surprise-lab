@@ -287,6 +287,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         horizontal_scale: 0.1,
         border_width: 1.0,
         curriculum: false,
+        difficulty_range: [0.0, 1.0],
+        difficulty_jitter: false,
+        sampler_resolution: None,
         sub_terrains: vec![
             SubTerrainEntry {
                 name: "wave".into(),
@@ -294,6 +297,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cfg: SubTerrainCfg::Wave {
                     amplitude: 0.12,
                     num_waves: 2.0,
+                    platform_width: 0.0,
+                    border_width: 0.0,
                 },
             },
             SubTerrainEntry {
@@ -304,6 +309,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_height: 0.06,
                     step: 0.01,
                     downsampled_scale: 0.4,
+                    platform_width: 0.0,
+                    border_width: 0.0,
                 },
             },
         ],

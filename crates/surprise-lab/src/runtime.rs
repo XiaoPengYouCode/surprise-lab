@@ -156,10 +156,10 @@ pub fn default_com_body(model: &EngineModel) -> Result<&str> {
 
 /// Replaces the world floor `Plane` geom in `model` with a generated procedural terrain.
 pub fn inject_terrain(model: &mut EngineModel, terrain: &GeneratedTerrain) -> Result<()> {
-    let floor = model
+    let floor_idx = model
         .geoms
-        .iter_mut()
-        .find(|g| g.body == 0 && g.kind == GeomType::Plane)
+        .iter()
+        .position(|g| g.body == 0 && g.kind == GeomType::Plane)
         .ok_or_else(|| {
             Error::Invalid("cannot inject terrain: model has no world Plane floor".into())
         })?;
@@ -179,6 +179,7 @@ pub fn inject_terrain(model: &mut EngineModel, terrain: &GeneratedTerrain) -> Re
                 size: *size,
                 data: data.iter().map(|&v| f64::from(v)).collect(),
             });
+            let floor = &mut model.geoms[floor_idx];
             floor.kind = GeomType::Hfield;
             floor.dataid = i32::try_from(hf_id)?;
             floor.pos = *pos;
@@ -200,6 +201,7 @@ pub fn inject_terrain(model: &mut EngineModel, terrain: &GeneratedTerrain) -> Re
                 0.5,
                 min_z - 0.5,
             ));
+            let floor = &mut model.geoms[floor_idx];
             floor.kind = GeomType::BoxTerrain;
             floor.dataid = i32::try_from(bt_id)?;
             floor.pos = [0.0, 0.0, 0.0];
@@ -209,6 +211,77 @@ pub fn inject_terrain(model: &mut EngineModel, terrain: &GeneratedTerrain) -> Re
                 half_extents_xy[1],
                 (max_z - min_z).max(1.0),
             ];
+        }
+        TerrainGeometry::Hybrid { hfield, boxes } => {
+            let hf_id = model.hfields.len();
+            model.hfields.push(HFieldData {
+                name: "terrain_hfield".into(),
+                nrow: hfield.nrow,
+                ncol: hfield.ncol,
+                size: hfield.size,
+                data: hfield.data.iter().map(|&v| f64::from(v)).collect(),
+            });
+            let floor_template = model.geoms[floor_idx].clone();
+            {
+                let floor = &mut model.geoms[floor_idx];
+                floor.kind = GeomType::Hfield;
+                floor.dataid = i32::try_from(hf_id)?;
+                floor.pos = hfield.pos;
+                floor.quat = [1.0, 0.0, 0.0, 0.0];
+                floor.size = [hfield.size[0], hfield.size[1], hfield.size[2]];
+            }
+
+            let bt_id = model.box_terrains.len();
+            let aabbs: Vec<[f64; 6]> = boxes.boxes.iter().map(|b| b.to_aabb()).collect();
+            model.box_terrains.push(BoxTerrainData::from_aabbs(
+                "terrain_boxes",
+                aabbs,
+                0.5,
+                boxes.min_z - 0.5,
+            ));
+            let mut box_floor = floor_template;
+            box_floor.name = if box_floor.name.is_empty() {
+                "terrain_boxes".into()
+            } else {
+                format!("{}_boxes", box_floor.name)
+            };
+            box_floor.kind = GeomType::BoxTerrain;
+            box_floor.dataid = i32::try_from(bt_id)?;
+            box_floor.pos = [0.0, 0.0, 0.0];
+            box_floor.quat = [1.0, 0.0, 0.0, 0.0];
+            box_floor.size = [
+                boxes.half_extents_xy[0],
+                boxes.half_extents_xy[1],
+                (boxes.max_z - boxes.min_z).max(1.0),
+            ];
+            let box_floor_idx = model.geoms.len();
+            model.geoms.push(box_floor);
+
+            let orig_pair_count = model.pairs.len();
+            let mut cloned_pairs = Vec::new();
+            let mut cloned_foot_pairs = Vec::new();
+            for pair_idx in 0..orig_pair_count {
+                let pair = &model.pairs[pair_idx];
+                if pair.geom1 == floor_idx || pair.geom2 == floor_idx {
+                    let mut cloned = pair.clone();
+                    if cloned.geom1 == floor_idx {
+                        cloned.geom1 = box_floor_idx;
+                    }
+                    if cloned.geom2 == floor_idx {
+                        cloned.geom2 = box_floor_idx;
+                    }
+                    if !cloned.name.is_empty() {
+                        cloned.name = format!("{}_boxes", cloned.name);
+                    }
+                    let new_pair_idx = orig_pair_count + cloned_pairs.len();
+                    if model.foot_pairs.contains(&pair_idx) {
+                        cloned_foot_pairs.push(new_pair_idx);
+                    }
+                    cloned_pairs.push(cloned);
+                }
+            }
+            model.pairs.extend(cloned_pairs);
+            model.foot_pairs.extend(cloned_foot_pairs);
         }
     }
     Ok(())
@@ -263,4 +336,191 @@ pub fn build_shared_runtime(
         forest,
         model,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terrains::{
+        MeshInvertedPyramidStairsTerrainCfg, SubTerrainCfg, SubTerrainEntry, TerrainCfg,
+        TerrainGeneratorCfg,
+    };
+    use surprise_model::{Body, ContactPair, Geom, Options};
+
+    fn minimal_model_with_floor() -> EngineModel {
+        let floor = Geom {
+            name: "floor".into(),
+            kind: GeomType::Plane,
+            body: 0,
+            size: [0.0, 0.0, 1.0],
+            pos: [0.0; 3],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            rbound: 0.0,
+            friction: [0.9, 0.01, 0.002],
+            condim: 3,
+            solmix: 1.0,
+            solref: [0.015, 1.0],
+            solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+            margin: 0.0,
+            gap: 0.0,
+            priority: 1,
+            contype: 3,
+            conaffinity: 7,
+            group: 0,
+            dataid: -1,
+        };
+        let foot = Geom {
+            name: "left_foot".into(),
+            kind: GeomType::Sphere,
+            body: 1,
+            size: [0.05, 0.0, 0.0],
+            pos: [0.0; 3],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            rbound: 0.05,
+            friction: [0.8, 0.005, 0.0001],
+            condim: 3,
+            solmix: 1.0,
+            solref: [0.02, 1.0],
+            solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+            margin: 0.0,
+            gap: 0.0,
+            priority: 0,
+            contype: 1,
+            conaffinity: 1,
+            group: 0,
+            dataid: -1,
+        };
+        EngineModel {
+            robot: "test".into(),
+            source: "unit_test".into(),
+            bodies: vec![Body {
+                name: "world".into(),
+                parent: 0,
+                pos: [0.0; 3],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                ipos: [0.0; 3],
+                iquat: [1.0, 0.0, 0.0, 0.0],
+                mass: 0.0,
+                inertia: [0.0; 3],
+                gravcomp: 0.0,
+                jntnum: 0,
+                jntadr: 0,
+                dofnum: 0,
+                dofadr: 0,
+                geomnum: 1,
+                geomadr: 0,
+                rootid: 0,
+                weldid: 0,
+            }],
+            joints: Vec::new(),
+            dofs: Vec::new(),
+            geoms: vec![floor, foot],
+            pairs: vec![ContactPair {
+                name: "floor_left_foot".into(),
+                geom1: 0,
+                geom2: 1,
+                dim: 3,
+                friction: [0.9, 0.9, 0.005, 0.0001, 0.0001],
+                solref: [0.015, 1.0],
+                solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+                margin: 0.0,
+                gap: 0.0,
+            }],
+            actuators: Vec::new(),
+            options: Options {
+                timestep: 0.002,
+                gravity: [0.0, 0.0, -9.81],
+                integrator: 0,
+                solver: 2,
+                cone: 0,
+                iterations: 4,
+                ls_iterations: 4,
+                tolerance: 1e-8,
+                ls_tolerance: 1e-2,
+                impratio: 1.0,
+                ccd_iterations: 0,
+                disableflags: 0,
+                enableflags: 0,
+                noslip_iterations: 0,
+                noslip_tolerance: 1e-6,
+            },
+            init_qpos: Vec::new(),
+            foot_pairs: vec![0],
+            foot_geoms: vec!["left_foot".into()],
+            com_body: "world".into(),
+            substeps_per_control_step: 10,
+            mujoco_version: "test".into(),
+            meshes: Vec::new(),
+            hfields: Vec::new(),
+            box_terrains: Vec::new(),
+            equalities: Vec::new(),
+            tendons: Vec::new(),
+            cameras: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inject_terrain_hybrid_clones_floor_geom_and_contact_pairs() -> Result<()> {
+        let mut model = minimal_model_with_floor();
+        let cfg = TerrainCfg::Generator(TerrainGeneratorCfg {
+            seed: 5,
+            num_rows: 1,
+            num_cols: 2,
+            tile_size: [6.0, 6.0],
+            horizontal_scale: 0.1,
+            border_width: 1.0,
+            curriculum: false,
+            difficulty_range: [0.0, 1.0],
+            difficulty_jitter: false,
+            sampler_resolution: Some(0.05),
+            sub_terrains: vec![
+                SubTerrainEntry {
+                    name: "wave".into(),
+                    proportion: 0.5,
+                    cfg: SubTerrainCfg::Wave {
+                        amplitude: 0.08,
+                        num_waves: 2.0,
+                        platform_width: 1.5,
+                        border_width: 0.2,
+                    },
+                },
+                SubTerrainEntry {
+                    name: "inv_stairs".into(),
+                    proportion: 0.5,
+                    cfg: SubTerrainCfg::MeshInvertedPyramidStairs(
+                        MeshInvertedPyramidStairsTerrainCfg {
+                            border_width: 0.5,
+                            step_height_range: [0.05, 0.15],
+                            step_width: 0.35,
+                            platform_width: 1.5,
+                            holes: false,
+                        },
+                    ),
+                },
+            ],
+        });
+        let terrain = cfg.generate()?.expect("hybrid");
+        inject_terrain(&mut model, &terrain)?;
+
+        assert_eq!(model.hfields.len(), 1);
+        assert_eq!(model.box_terrains.len(), 1);
+        assert_eq!(model.geoms.len(), 3);
+        assert_eq!(model.geoms[0].kind, GeomType::Hfield);
+        assert_eq!(model.geoms[0].dataid, 0);
+        assert_eq!(model.geoms[2].kind, GeomType::BoxTerrain);
+        assert_eq!(model.geoms[2].dataid, 0);
+        assert_eq!(model.geoms[2].friction, model.geoms[0].friction);
+        assert_eq!(model.geoms[2].solref, model.geoms[0].solref);
+        assert_eq!(model.geoms[2].solimp, model.geoms[0].solimp);
+        assert_eq!(model.geoms[2].contype, model.geoms[0].contype);
+        assert_eq!(model.geoms[2].conaffinity, model.geoms[0].conaffinity);
+
+        assert_eq!(model.pairs.len(), 2);
+        assert_eq!(model.pairs[0].geom1, 0);
+        assert_eq!(model.pairs[0].geom2, 1);
+        assert_eq!(model.pairs[1].geom1, 2);
+        assert_eq!(model.pairs[1].geom2, 1);
+        assert_eq!(model.foot_pairs, vec![0, 1]);
+        Ok(())
+    }
 }

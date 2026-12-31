@@ -65,7 +65,7 @@ impl LrScheduleCfg {
             decay_start,
             decay_end: total,
             lr_floor: 0.1,
-            late_drop: None,
+            late_drop: Some(((total * 2.0 / 3.0).round(), 0.02)),
             trust_step_floor: 0.3,
         }
     }

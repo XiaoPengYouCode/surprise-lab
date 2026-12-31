@@ -66,6 +66,14 @@ pub enum CurriculumTerm {
         demote_frac: f32,
         /// Maximum terrain level (0-based inclusive). `None` infers `num_rows - 1` from terrain.
         max_level: Option<usize>,
+        /// Optional maximum initial terrain level (`0..=k.min(max_row)`). When `Some(k)`,
+        /// environments initialize uniformly across `0..=k.min(max_row)` deterministically.
+        #[serde(default)]
+        max_init_level: Option<usize>,
+        /// When `true`, promoting past `max_row` wraps deterministically to `0..=max_row`
+        /// to prevent catastrophic forgetting of easier terrains.
+        #[serde(default)]
+        wrap_on_max: bool,
     },
     /// Progressively expands `Velocity2D` linear and angular command limits from
     /// `initial_scale` to `1.0` over `[start_update, end_update]`, optionally gated
@@ -121,6 +129,8 @@ impl CurriculumManagerCfg {
                         promote_frac: 0.65,
                         demote_frac: 0.35,
                         max_level: None,
+                        max_init_level: None,
+                        wrap_on_max: false,
                     },
                 },
                 CurriculumTermCfg {
@@ -145,6 +155,36 @@ impl CurriculumManagerCfg {
                         promote_frac: 0.50,
                         demote_frac: 0.25,
                         max_level: None,
+                        max_init_level: None,
+                        wrap_on_max: false,
+                    },
+                },
+                CurriculumTermCfg {
+                    name: "dr_ramp".into(),
+                    term: CurriculumTerm::DomainRandScale {
+                        initial_scale: 0.25,
+                        start_update: 0,
+                        end_update: 400,
+                    },
+                },
+            ],
+        }
+    }
+
+    /// Isaac Lab-grade G1 BFM rough-terrain curriculum with stratified initial levels
+    /// (`0..=4`) and max-level wrap-around (`wrap_on_max: true`) to prevent forgetting.
+    #[must_use]
+    pub fn g1_bfm_rough() -> Self {
+        Self {
+            terms: vec![
+                CurriculumTermCfg {
+                    name: "terrain_levels".into(),
+                    term: CurriculumTerm::TerrainLevels {
+                        promote_frac: 0.50,
+                        demote_frac: 0.25,
+                        max_level: None,
+                        max_init_level: Some(4),
+                        wrap_on_max: true,
                     },
                 },
                 CurriculumTermCfg {

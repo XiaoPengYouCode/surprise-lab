@@ -141,6 +141,19 @@ pub trait CommandTerm: Send + Sync {
         None
     }
 
+    /// Optional horizontal velocity target `[N, >=2]` (`[vx, vy, ...]`) used by terrain-level
+    /// curriculum progress tracking (`TerrainProgress`). Defaults to `None`.
+    fn terrain_progress_velocity(&self) -> Option<Tensor<2>> {
+        None
+    }
+
+    /// When `true` and a generated terrain with spawn tiles is active, `ManagerBasedRlEnv`
+    /// anchors a returned [`CommandResetPose`]'s XY to each world's terrain spawn `(sx, sy)`
+    /// and shifts Z by `+sz`. Defaults to `false`.
+    fn anchors_reset_pose_to_terrain(&self) -> bool {
+        false
+    }
+
     /// Optional zero-gradient diagnostic metrics hook invoked after each rollout step.
     fn record_metrics(
         &self,
@@ -209,6 +222,24 @@ impl CommandManager {
     #[must_use]
     pub fn command_tensor(&self, name: &str) -> Option<Tensor<2>> {
         self.terms.get(name).and_then(|t| t.command_tensor())
+    }
+
+    /// Returns the first registered command term's horizontal velocity target `[N, >=2]` for
+    /// terrain-level curriculum progress tracking.
+    #[must_use]
+    pub fn terrain_progress_velocity(&self) -> Option<Tensor<2>> {
+        self.terms
+            .values()
+            .find_map(|t| t.terrain_progress_velocity())
+    }
+
+    /// Returns `true` when any registered command term requests terrain-spawn XY/Z anchoring for
+    /// its [`CommandResetPose`].
+    #[must_use]
+    pub fn anchors_reset_pose_to_terrain(&self) -> bool {
+        self.terms
+            .values()
+            .any(|t| t.anchors_reset_pose_to_terrain())
     }
 
     /// Retrieves an immutable typed reference to the named command term.

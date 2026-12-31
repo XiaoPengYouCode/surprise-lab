@@ -107,6 +107,8 @@ pub(crate) struct ForestDims {
     pub has_equality: bool,
     pub has_tendon: bool,
     pub has_muscle: bool,
+    pub has_free_root: bool,
+    pub root_free_qadr: usize,
     pub torso: usize,
     pub integrator: u32,
     pub iterations: usize,
@@ -349,6 +351,12 @@ impl PackedForestModel {
         let has_equality = flags.has_equality;
         let has_tendon = flags.has_tendon;
         let has_muscle = flags.has_muscle;
+        let has_free_root = nb > 1 && layout.jtype[1] == JTYPE_FREE;
+        let root_free_qadr = if has_free_root {
+            layout.qadr[1] as usize
+        } else {
+            0
+        };
         let neq = model.equalities.len();
         let ntendon = model.tendons.len();
         let noslip_iterations = model.options.noslip_iterations.max(0) as usize;
@@ -1296,6 +1304,8 @@ impl PackedForestModel {
             has_equality,
             has_tendon,
             has_muscle,
+            has_free_root,
+            root_free_qadr,
             torso: layout.torso,
             integrator: model.options.integrator as u32,
             iterations: model.options.iterations.clamp(1, 50) as usize,
@@ -1528,6 +1538,24 @@ fn mat3_tmul_vec(m: &mut [f32], at: usize, v: Vec3) -> Vec3 {
         m[at + 1] * v.x + m[at + 4] * v.y + m[at + 7] * v.z,
         m[at + 2] * v.x + m[at + 5] * v.y + m[at + 8] * v.z,
     )
+}
+
+#[cube]
+fn spatial_origin_q(mat: &mut [f32], q_off: usize, #[comptime] d: ForestDims) -> Vec3 {
+    if d.has_free_root {
+        Vec3::load_mut(mat, q_off + d.root_free_qadr)
+    } else {
+        Vec3::zero()
+    }
+}
+
+#[cube]
+fn spatial_origin_work(work: &mut [f32], base: usize, #[comptime] d: ForestDims) -> Vec3 {
+    if d.has_free_root {
+        Vec3::load_mut(work, base + d.w_xpos + 3)
+    } else {
+        Vec3::zero()
+    }
 }
 
 #[cube]
@@ -2618,6 +2646,7 @@ fn eval_tendon_gpu(
         }
     } else if num >= 2 {
         // Spatial polyline tendon.
+        let o = spatial_origin_work(work, base, d);
         let mut i = 0usize;
         while i + 1 < num {
             let b0 = model_u[d.u_tendon_item_id + adr + i] as usize;
@@ -2633,7 +2662,7 @@ fn eval_tendon_gpu(
             length += slen;
             if slen > 1e-10f32 {
                 let dir = seg.div(slen);
-                let tau1 = p1.cross(dir);
+                let tau1 = p1.sub(o).cross(dir);
                 let mut cur = 0usize;
                 cur = b1;
                 while cur > 0 {
@@ -2654,7 +2683,7 @@ fn eval_tendon_gpu(
                     }
                     cur = model_u[d.u_parent + cur] as usize;
                 }
-                let tau0 = p0.cross(dir);
+                let tau0 = p0.sub(o).cross(dir);
                 let mut cur = 0usize;
                 cur = b0;
                 while cur > 0 {
@@ -4050,7 +4079,10 @@ fn compute_kin_and_dyn(
     }
     sync_cube();
 
-    // 1. 32-lane level-parallel forward kinematics + cdof + cdof_dot + cvel (at O = 0).
+    // 1. 32-lane level-parallel forward kinematics + cdof + cdof_dot + cvel
+    // (spatial Plücker quantities expressed at floating root origin `o` to avoid FP32
+    // parallel-axis cancellation at large world coordinates).
+    let o = spatial_origin_q(mat, q_off, d);
     let mut lv = 1usize;
     while lv <= d.max_depth {
         let ls = model_u[d.u_level_ptr + lv] as usize;
@@ -4097,7 +4129,7 @@ fn compute_kin_and_dyn(
                         e = Vec3::new(0.0, 1.0, 0.0);
                     }
                     let axis = qb.rotate(e);
-                    let lin = xb.cross(axis);
+                    let lin = xb.sub(o).cross(axis);
                     let c_at = base + d.w_cdof + (da + 3 + k) * 6;
                     axis.store(work, c_at);
                     lin.store(work, c_at + 3);
@@ -4140,7 +4172,7 @@ fn compute_kin_and_dyn(
                 qb.store(work, base + d.w_xquat + b * 4);
 
                 let axis = qb.rotate(laxis);
-                let lin = anchor.cross(axis);
+                let lin = anchor.sub(o).cross(axis);
                 let c_at = base + d.w_cdof + da * 6;
                 axis.store(work, c_at);
                 lin.store(work, c_at + 3);
@@ -4191,7 +4223,7 @@ fn compute_kin_and_dyn(
                         e = Vec3::new(0.0, 1.0, 0.0);
                     }
                     let axis = qb.rotate(e);
-                    let lin = anchor.cross(axis);
+                    let lin = anchor.sub(o).cross(axis);
                     let c_at = base + d.w_cdof + (da + k) * 6;
                     axis.store(work, c_at);
                     lin.store(work, c_at + 3);
@@ -4270,9 +4302,10 @@ fn compute_kin_and_dyn(
         let ci_at = base + d.w_cinert + b * 10;
         let crb_at = base + d.w_crb + b * 10;
 
-        let cx = xip.x;
-        let cy = xip.y;
-        let cz = xip.z;
+        let c_rel = xip.sub(o);
+        let cx = c_rel.x;
+        let cy = c_rel.y;
+        let cz = c_rel.z;
         let r00 = work[r_at];
         let r01 = work[r_at + 1];
         let r02 = work[r_at + 2];
@@ -4504,7 +4537,9 @@ fn compute_kin_and_dyn(
                     model_f[d.f_opts + 1] * mass * gcomp,
                     model_f[d.f_opts + 2] * mass * gcomp,
                 );
-                let t_comp = Vec3::load_mut(work, base + d.w_xipos + b * 3).cross(f_comp);
+                let t_comp = Vec3::load_mut(work, base + d.w_xipos + b * 3)
+                    .sub(o)
+                    .cross(f_comp);
                 f0 += t_comp.x;
                 f1 += t_comp.y;
                 f2 += t_comp.z;
@@ -5531,6 +5566,7 @@ fn detect_and_build_constraints(
     let ncon = ncon_total;
 
     // Build constraint rows (equalities + joint/tendon limits + contacts).
+    let o = spatial_origin_work(work, base, d);
     let mut nrow = 0usize;
     let mut nec = 0usize;
 
@@ -5677,7 +5713,7 @@ fn detect_and_build_constraints(
                                     work[j_at + k] = 0.0f32;
                                     k += 1;
                                 }
-                                let tau1 = p1.cross(axis);
+                                let tau1 = p1.sub(o).cross(axis);
                                 let mut cur = 0usize;
                                 cur = b1;
                                 while cur > 0 {
@@ -5698,7 +5734,7 @@ fn detect_and_build_constraints(
                                     }
                                     cur = model_u[d.u_parent + cur] as usize;
                                 }
-                                let tau2 = p2.cross(axis);
+                                let tau2 = p2.sub(o).cross(axis);
                                 let mut cur = 0usize;
                                 cur = b2;
                                 while cur > 0 {
@@ -6066,9 +6102,10 @@ fn detect_and_build_constraints(
                         work[j2 + k] = 0.0f32;
                         k += 1;
                     }
-                    let tn = cpos.cross(cn);
-                    let tt1 = cpos.cross(ct1);
-                    let tt2 = cpos.cross(ct2);
+                    let c_rel = cpos.sub(o);
+                    let tn = c_rel.cross(cn);
+                    let tt1 = c_rel.cross(ct1);
+                    let tt2 = c_rel.cross(ct2);
                     let mut v0 = 0.0f32;
                     let mut v1 = 0.0f32;
                     let mut v2 = 0.0f32;
@@ -6181,7 +6218,7 @@ fn detect_and_build_constraints(
                         work[j0 + k] = 0.0f32;
                         k += 1;
                     }
-                    let tn = cpos.cross(cn);
+                    let tn = cpos.sub(o).cross(cn);
                     let mut vel = 0.0f32;
                     let mut cur = 0usize;
                     cur = b2;
@@ -6253,9 +6290,10 @@ fn detect_and_build_constraints(
                         work[j3 + k] = 0.0f32;
                         k += 1;
                     }
-                    let tn = cpos.cross(cn);
-                    let tt1 = cpos.cross(ct1);
-                    let tt2 = cpos.cross(ct2);
+                    let c_rel = cpos.sub(o);
+                    let tn = c_rel.cross(cn);
+                    let tt1 = c_rel.cross(ct1);
+                    let tt2 = c_rel.cross(ct2);
                     let mut vn_acc = 0.0f32;
                     let mut vt1_acc = 0.0f32;
                     let mut vt2_acc = 0.0f32;
@@ -8817,6 +8855,7 @@ fn accumulate_vjp_rnea(
     }
 
     // 2b. 32-lane parallel per-body spatial inertia adjoint -> bar_cacc, bar_cvel, bar_xpos, bar_trq.
+    let o = spatial_origin_work(work, base, d);
     let mut b = 1usize + lane;
     while b < d.nb {
         let ci_at = base + d.w_cinert + b * 10;
@@ -8901,8 +8940,9 @@ fn accumulate_vjp_rnea(
 
         let zw = r_vec3(qvel_in, work, ca_s, ca_w, sh);
         let zv = r_vec3(qvel_in, work, ca_s + 3, ca_w + 3, sh);
-        let pu = uv.add(uw.cross(xip));
-        let pz = zv.add(zw.cross(xip));
+        let xip_rel = xip.sub(o);
+        let pu = uv.add(uw.cross(xip_rel));
+        let pz = zv.add(zw.cross(xip_rel));
         let mut bar_xip = pz.cross(uw).add(pu.cross(zw)).scale(mass);
         let r0 = mat3_col(work, r_at, 0);
         let r1 = mat3_col(work, r_at, 1);
@@ -8993,8 +9033,8 @@ fn accumulate_vjp_rnea(
                 sh,
             );
 
-            let pu2 = bpm_v.add(bpm_w.cross(xip));
-            let pz2 = vv.add(vw.cross(xip));
+            let pu2 = bpm_v.add(bpm_w.cross(xip_rel));
+            let pz2 = vv.add(vw.cross(xip_rel));
             bar_xip = bar_xip.add(pz2.cross(bpm_w).add(pu2.cross(vw)).scale(mass));
             bar_trq_i = bar_trq_i
                 .add(r0.cross(bpm_w).scale(in0 * vw.dot(r0)))
@@ -10251,8 +10291,9 @@ fn run_forest_substep_vjp_rnea(
                         let c1 = -dw * j_lam;
                         let c1b = c1 * b_val;
                         let c2 = -dw * res;
-                        let tau1 = p1.cross(axis);
-                        let tau2 = p2.cross(axis);
+                        let o = spatial_origin_work(work, base, d);
+                        let tau1 = p1.sub(o).cross(axis);
+                        let tau2 = p2.sub(o).cross(axis);
                         if b1 > 0 {
                             let s1 = b1 * 6;
                             r_add(
@@ -10722,7 +10763,9 @@ fn run_forest_substep_vjp_rnea(
                         c1 = -dw * j_lam;
                         c1b = c1 * b_val;
                         c2 = -dw * res;
-                        f_tau = cpos.cross(axis);
+                        let o = spatial_origin_work(work, base, d);
+                        let cpos_rel = cpos.sub(o);
+                        f_tau = cpos_rel.cross(axis);
 
                         let w1_diff = r_vec3(
                             mat,
@@ -10799,7 +10842,7 @@ fn run_forest_substep_vjp_rnea(
                                         .sub(Vec3::load_mut(work, base + d.w_cvel + b1 * 6 + 3))
                                         .scale(b_val),
                                 )
-                                .add(w1_diff.cross(cpos));
+                                .add(w1_diff.cross(cpos_rel));
                                 let v2_diff = r_vec3(
                                     mat,
                                     work,
@@ -10814,7 +10857,7 @@ fn run_forest_substep_vjp_rnea(
                                     base + d.w_v_u2 + b1 * 6 + 3,
                                     sh,
                                 ))
-                                .add(w2_diff.cross(cpos));
+                                .add(w2_diff.cross(cpos_rel));
                                 let bar_axis = v1_diff.scale(c1).add(v2_diff.scale(c2));
                                 let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
                                 let p2 = Vec3::load_mut(work, base + d.w_gpos + g2 * 3);
@@ -11358,13 +11401,16 @@ fn run_forest_substep_vjp_rnea(
                                     let v0 = Vec3::load_mut(work, base + d.w_v_u2 + b0 * 6 + 3);
                                     let w1 = Vec3::load_mut(work, base + d.w_v_u2 + b1 * 6);
                                     let v1 = Vec3::load_mut(work, base + d.w_v_u2 + b1 * 6 + 3);
-                                    let vp0 = v0.add(w0.cross(p0));
-                                    let vp1 = v1.add(w1.cross(p1));
+                                    let o = spatial_origin_work(work, base, d);
+                                    let p0_rel = p0.sub(o);
+                                    let p1_rel = p1.sub(o);
+                                    let vp0 = v0.add(w0.cross(p0_rel));
+                                    let vp1 = v1.add(w1.cross(p1_rel));
                                     let dv = vp1.sub(vp0);
                                     let bar_diff =
                                         dv.sub(dir.scale(dir.dot(dv))).scale(tau / seg_len);
                                     if b1 > 0 {
-                                        let tau1 = p1.cross(dir);
+                                        let tau1 = p1_rel.cross(dir);
                                         let g1 = base + d.w_bar_cfrc + b1 * 6;
                                         work[g1] = work[g1] + tau * tau1.x;
                                         work[g1 + 1] = work[g1 + 1] + tau * tau1.y;
@@ -11380,7 +11426,7 @@ fn run_forest_substep_vjp_rnea(
                                             .store(work, base + d.w_bar_trq + b1 * 3);
                                     }
                                     if b0 > 0 {
-                                        let tau0 = p0.cross(dir);
+                                        let tau0 = p0_rel.cross(dir);
                                         let g0 = base + d.w_bar_cfrc + b0 * 6;
                                         work[g0] = work[g0] - tau * tau0.x;
                                         work[g0 + 1] = work[g0 + 1] - tau * tau0.y;
@@ -11529,11 +11575,13 @@ fn run_forest_substep_vjp_rnea(
     }
 
     // 7. 32-lane parallel conversion `bar_cdof` -> `(bar_xpos[b], bar_trq[b])`.
+    let o = spatial_origin_work(work, base, d);
     let mut b = 1usize + lane;
     while b < d.nb {
         let jt = model_u[d.u_jtype + b];
         let da = model_u[d.u_dadr + b] as usize;
         let xb = Vec3::load_mut(work, base + d.w_xpos + b * 3);
+        let xb_rel = xb.sub(o);
         let mut bx = Vec3::load_mut(work, base + d.w_bar_xpos + b * 3);
         let mut bt = Vec3::load_mut(work, base + d.w_bar_trq + b * 3);
         if jt == JTYPE_FREE {
@@ -11544,7 +11592,7 @@ fn run_forest_substep_vjp_rnea(
                 let bw = Vec3::load_mut(work, base + d.w_bar_cdof + dof * 6);
                 let bv = Vec3::load_mut(work, base + d.w_bar_cdof + dof * 6 + 3);
                 bx = bx.add(w_d.cross(bv));
-                let bar_wd = bw.add(bv.cross(xb));
+                let bar_wd = bw.add(bv.cross(xb_rel));
                 bt = bt.add(w_d.cross(bar_wd));
                 k += 1;
             }
@@ -11557,11 +11605,11 @@ fn run_forest_substep_vjp_rnea(
             if d.has_jpos {
                 let qb = Quat::load_mut(work, base + d.w_xquat + b * 4);
                 let r_anchor = qb.rotate(Vec3::load(model_f, d.f_jpos + b * 3));
-                let anchor = xb.add(r_anchor);
-                let bar_wd = bw.add(bv.cross(anchor));
+                let anchor_rel = xb_rel.add(r_anchor);
+                let bar_wd = bw.add(bv.cross(anchor_rel));
                 bt = bt.add(r_anchor.cross(bar_anchor)).add(w_d.cross(bar_wd));
             } else {
-                let bar_wd = bw.add(bv.cross(xb));
+                let bar_wd = bw.add(bv.cross(xb_rel));
                 bt = bt.add(w_d.cross(bar_wd));
             }
         } else if d.has_ball && jt == JTYPE_BALL {
@@ -11576,11 +11624,11 @@ fn run_forest_substep_vjp_rnea(
                 if d.has_jpos {
                     let qb = Quat::load_mut(work, base + d.w_xquat + b * 4);
                     let r_anchor = qb.rotate(Vec3::load(model_f, d.f_jpos + b * 3));
-                    let anchor = xb.add(r_anchor);
-                    let bar_wd = bw.add(bv.cross(anchor));
+                    let anchor_rel = xb_rel.add(r_anchor);
+                    let bar_wd = bw.add(bv.cross(anchor_rel));
                     bt = bt.add(r_anchor.cross(bar_anchor)).add(w_d.cross(bar_wd));
                 } else {
-                    let bar_wd = bw.add(bv.cross(xb));
+                    let bar_wd = bw.add(bv.cross(xb_rel));
                     bt = bt.add(w_d.cross(bar_wd));
                 }
                 k += 1;

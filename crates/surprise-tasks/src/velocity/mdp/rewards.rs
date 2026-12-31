@@ -56,6 +56,10 @@ pub const FUNC_FEET_TOO_NEAR: &str = "velocity::feet_too_near";
 pub const FUNC_FEET_ORIENTATION_L2: &str = "velocity::feet_orientation_l2";
 /// Registry function ID for zero-command standing stillness penalty.
 pub const FUNC_STAND_STILL: &str = "velocity::stand_still";
+/// Registry function ID for contralateral anti-phase hip-to-shoulder arm swing coupling penalty.
+pub const FUNC_ARM_SWING_COUPLING: &str = "velocity::arm_swing_coupling";
+/// Registry function ID for differentiable LAFAN1-fitted phase-conditioned human walking prior.
+pub const FUNC_HUMAN_GAIT_REF: &str = "velocity::human_gait_ref";
 
 fn default_edge_step_threshold() -> f64 {
     0.03
@@ -387,6 +391,153 @@ impl Default for GaitPhaseClearanceParams {
 struct StandStillParams {
     #[serde(default)]
     command_name: Option<String>,
+}
+
+fn default_arm_swing_gain() -> f64 {
+    0.65
+}
+
+fn default_arm_swing_max() -> f64 {
+    0.45
+}
+
+/// Parameters for `"velocity::arm_swing_coupling"`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArmSwingCouplingParams {
+    /// Target shoulder-pitch swing ratio relative to contralateral hip-pitch deviation.
+    #[serde(default = "default_arm_swing_gain")]
+    pub gain: f64,
+    /// Clamp bound (rad) on the target shoulder-pitch swing around default pose.
+    #[serde(default = "default_arm_swing_max")]
+    pub max_swing: f64,
+}
+
+impl Default for ArmSwingCouplingParams {
+    fn default() -> Self {
+        Self {
+            gain: default_arm_swing_gain(),
+            max_swing: default_arm_swing_max(),
+        }
+    }
+}
+
+impl ArmSwingCouplingParams {
+    fn validate(&self) -> LabResult<()> {
+        if !self.gain.is_finite() || self.gain < 0.0 {
+            return Err(LabError::InvalidConfig {
+                field: "rewards.arm_swing_coupling.gain",
+                reason: format!("gain must be finite and >= 0, got {}", self.gain),
+            });
+        }
+        if !self.max_swing.is_finite() || self.max_swing <= 0.0 {
+            return Err(LabError::InvalidConfig {
+                field: "rewards.arm_swing_coupling.max_swing",
+                reason: format!("max_swing must be finite and > 0, got {}", self.max_swing),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn default_human_ref_vel() -> f64 {
+    0.80
+}
+fn default_human_phase_shift() -> f64 {
+    0.10
+}
+fn default_human_hip_weight() -> f64 {
+    1.0
+}
+fn default_human_knee_weight() -> f64 {
+    1.2
+}
+fn default_human_ankle_weight() -> f64 {
+    0.35
+}
+fn default_human_arm_weight() -> f64 {
+    1.4
+}
+fn default_human_arm_scale() -> f64 {
+    1.4
+}
+
+/// Parameters for `"velocity::human_gait_ref"` (differentiable symmetric 2-harmonic LAFAN1
+/// phase-conditioned human walking kinematic prior).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HumanGaitRefParams {
+    /// Reference forward speed (m/s) where harmonic amplitude equals `1.0`.
+    #[serde(default = "default_human_ref_vel")]
+    pub ref_vel: f64,
+    /// Phase shift aligning LAFAN1 heel-strike with `GaitPhaseCommand` `phi = 0`.
+    #[serde(default = "default_human_phase_shift")]
+    pub phase_shift: f64,
+    #[serde(default = "default_human_hip_weight")]
+    pub hip_weight: f64,
+    #[serde(default = "default_human_knee_weight")]
+    pub knee_weight: f64,
+    #[serde(default = "default_human_ankle_weight")]
+    pub ankle_weight: f64,
+    #[serde(default = "default_human_arm_weight")]
+    pub arm_weight: f64,
+    /// Multiplier on human shoulder-pitch swing amplitude (`1.4` yields ~±15–20° fluid swing).
+    #[serde(default = "default_human_arm_scale")]
+    pub arm_swing_scale: f64,
+    #[serde(default)]
+    pub command_name: Option<String>,
+    #[serde(default)]
+    pub velocity_command_name: Option<String>,
+}
+
+impl Default for HumanGaitRefParams {
+    fn default() -> Self {
+        Self {
+            ref_vel: default_human_ref_vel(),
+            phase_shift: default_human_phase_shift(),
+            hip_weight: default_human_hip_weight(),
+            knee_weight: default_human_knee_weight(),
+            ankle_weight: default_human_ankle_weight(),
+            arm_weight: default_human_arm_weight(),
+            arm_swing_scale: default_human_arm_scale(),
+            command_name: None,
+            velocity_command_name: None,
+        }
+    }
+}
+
+impl HumanGaitRefParams {
+    fn validate(&self) -> LabResult<()> {
+        if !self.ref_vel.is_finite() || self.ref_vel <= 0.05 {
+            return Err(LabError::InvalidConfig {
+                field: "rewards.human_gait_ref.ref_vel",
+                reason: format!("ref_vel must be finite and > 0.05, got {}", self.ref_vel),
+            });
+        }
+        for (field, val) in [
+            ("rewards.human_gait_ref.hip_weight", self.hip_weight),
+            ("rewards.human_gait_ref.knee_weight", self.knee_weight),
+            ("rewards.human_gait_ref.ankle_weight", self.ankle_weight),
+            ("rewards.human_gait_ref.arm_weight", self.arm_weight),
+            (
+                "rewards.human_gait_ref.arm_swing_scale",
+                self.arm_swing_scale,
+            ),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(LabError::InvalidConfig {
+                    field,
+                    reason: format!("must be finite and >= 0, got {val}"),
+                });
+            }
+        }
+        validate_opt_cmd_name(
+            "rewards.human_gait_ref.command_name",
+            self.command_name.as_deref(),
+        )?;
+        validate_opt_cmd_name(
+            "rewards.human_gait_ref.velocity_command_name",
+            self.velocity_command_name.as_deref(),
+        )
+    }
 }
 
 /// Parameters for `"velocity::gait_phase_contact"`.
@@ -1281,6 +1432,26 @@ pub fn feet_orientation_l2(name: impl Into<String>, weight: f64) -> RewardTermCf
         FUNC_FEET_ORIENTATION_L2,
         serde_json::json!({}),
     )
+}
+
+/// Builds a [`RewardTermCfg`] for `"velocity::arm_swing_coupling"`.
+#[must_use]
+pub fn arm_swing_coupling(
+    name: impl Into<String>,
+    weight: f64,
+    params: ArmSwingCouplingParams,
+) -> RewardTermCfg {
+    build_reward_term(name, weight, FUNC_ARM_SWING_COUPLING, params)
+}
+
+/// Builds a [`RewardTermCfg`] for `"velocity::human_gait_ref"`.
+#[must_use]
+pub fn human_gait_ref(
+    name: impl Into<String>,
+    weight: f64,
+    params: HumanGaitRefParams,
+) -> RewardTermCfg {
+    build_reward_term(name, weight, FUNC_HUMAN_GAIT_REF, params)
 }
 
 // ---------------------------------------------------------------------------
@@ -2553,6 +2724,244 @@ pub(crate) fn register_terms() {
                 ))
             }),
             needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_ARM_SWING_COUPLING,
+        RewardFactory {
+            validate: |raw| {
+                let p: ArmSwingCouplingParams = parse_params(FUNC_ARM_SWING_COUPLING, raw)?;
+                p.validate()
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: ArmSwingCouplingParams = parse_params(FUNC_ARM_SWING_COUPLING, raw)?;
+                p.validate()?;
+                let nj = ctx.model.joints();
+                let find_pitch = |needle: &str| -> Option<(usize, f64, f64)> {
+                    let j = (0..nj).find(|&idx| ctx.model.joint_name(idx) == needle)?;
+                    let axis_y = ctx.model.links.get(1 + j).map_or(1.0, |l| l.axis[1]);
+                    let sign = if axis_y < 0.0 { -1.0 } else { 1.0 };
+                    let off = ctx.model.offset.get(j).copied().unwrap_or(0.0);
+                    Some((j, off, sign))
+                };
+                let joints = (
+                    find_pitch("left_hip_pitch_joint"),
+                    find_pitch("right_hip_pitch_joint"),
+                    find_pitch("left_shoulder_pitch_joint"),
+                    find_pitch("right_shoulder_pitch_joint"),
+                );
+                let gain = p.gain;
+                let max_swing = p.max_swing;
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let dev = &view.next.qpos.device();
+                        let (
+                            Some((l_hp, l_hp_off, l_hp_s)),
+                            Some((r_hp, r_hp_off, r_hp_s)),
+                            Some((l_sp, l_sp_off, l_sp_s)),
+                            Some((r_sp, r_sp_off, r_sp_s)),
+                        ) = joints
+                        else {
+                            return Ok(Tensor::zeros([n], dev));
+                        };
+                        let signed_dev = |j: usize, off: f64, s: f64| -> Tensor<1> {
+                            part(&view.next.qpos, 7 + j, 1)
+                                .squeeze_dim::<1>(1)
+                                .sub_scalar(off)
+                                .mul_scalar(s)
+                        };
+                        // Detach hip targets so gradients drive natural contralateral arm swing
+                        // without perturbing leg balance or gait optimization.
+                        let l_hip = signed_dev(l_hp, l_hp_off, l_hp_s).detach();
+                        let r_hip = signed_dev(r_hp, r_hp_off, r_hp_s).detach();
+                        let l_sh = signed_dev(l_sp, l_sp_off, l_sp_s);
+                        let r_sh = signed_dev(r_sp, r_sp_off, r_sp_s);
+                        let l_target = (r_hip * gain).clamp(-max_swing, max_swing);
+                        let r_target = (l_hip * gain).clamp(-max_swing, max_swing);
+                        Ok((l_sh - l_target).square() + (r_sh - r_target).square())
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_reward_term(
+        FUNC_HUMAN_GAIT_REF,
+        RewardFactory {
+            validate: |raw| {
+                let p: HumanGaitRefParams = parse_params(FUNC_HUMAN_GAIT_REF, raw)?;
+                p.validate()
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: HumanGaitRefParams = parse_params(FUNC_HUMAN_GAIT_REF, raw)?;
+                p.validate()?;
+                require_cmd::<GaitPhaseCommand>(
+                    ctx,
+                    "rewards.human_gait_ref",
+                    FUNC_HUMAN_GAIT_REF,
+                    p.command_name.as_deref(),
+                    "GaitPhaseCommand",
+                )?;
+                if let Some(name) = &p.velocity_command_name {
+                    let _ = ctx.commands.get::<UniformVelocityCommand>(name)?;
+                }
+                let nj = ctx.model.joints();
+                // Resolve each joint's (index, default_offset, y-axis sign) so the same LAFAN1
+                // symmetric harmonic targets work identically across opposing-axis (RP1) and
+                // same-axis (G1) humanoids.
+                let find_j = |needle: &str| -> Option<(usize, f64, f64)> {
+                    let j = (0..nj).find(|&idx| ctx.model.joint_name(idx) == needle)?;
+                    let axis_y = ctx.model.links.get(1 + j).map_or(1.0, |l| l.axis[1]);
+                    let sign = if axis_y < 0.0 { -1.0 } else { 1.0 };
+                    let off = ctx.model.offset.get(j).copied().unwrap_or(0.0);
+                    Some((j, off, sign))
+                };
+                // Left canonical convention (+Y axis, matching RP1 left leg/arm):
+                // hip_pitch/ankle_pitch/shoulder_pitch have +Y = flexion/extension; knee has -Y
+                // on RP1 (where negative = bend). We express canonical targets in +Y pitch sign
+                // for hip/ankle/shoulder and in canonical knee-bend sign (negative = bent, matching
+                // RP1 left_knee axis = -Y, so `sign_knee = -sign(axis_y)`).
+                let l_hp = find_j("left_hip_pitch_joint");
+                let r_hp = find_j("right_hip_pitch_joint");
+                let l_kn = find_j("left_knee_joint").map(|(j, o, s)| (j, o, -s));
+                let r_kn = find_j("right_knee_joint").map(|(j, o, s)| (j, o, -s));
+                let l_ap = find_j("left_ankle_pitch_joint");
+                let r_ap = find_j("right_ankle_pitch_joint");
+                let l_sp = find_j("left_shoulder_pitch_joint");
+                let r_sp = find_j("right_shoulder_pitch_joint");
+
+                let ref_vel = p.ref_vel;
+                let phase_shift = p.phase_shift;
+                let w_hip = p.hip_weight;
+                let w_knee = p.knee_weight;
+                let w_ankle = p.ankle_weight;
+                let w_arm = p.arm_weight;
+                let arm_scale = p.arm_swing_scale;
+                let cmd_name = p.command_name;
+                let vel_cmd_name = p.velocity_command_name;
+
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let dev = &view.next.qpos.device();
+                        let gait_cmd = resolve_gait_cmd(view, cmd_name.as_deref())?;
+                        let vel_cmd = match vel_cmd_name.as_deref() {
+                            Some(name) => Some(view.command::<UniformVelocityCommand>(name)?),
+                            None => view.first_command::<UniformVelocityCommand>(),
+                        };
+                        let Some(vc) = vel_cmd else {
+                            return Ok(Tensor::zeros([n], dev));
+                        };
+                        let cmd = vc.commands();
+                        let vx = part(cmd, 0, 1).squeeze_dim::<1>(1);
+                        let vy_abs = part(cmd, 1, 1).squeeze_dim::<1>(1).abs();
+                        // Activate smoothly for forward walking (`vx > 0.10`), tapering off if
+                        // lateral strafing dominates so pure strafe/backward/turn stay natural.
+                        let fwd_gate = ((vx.clone().sub_scalar(0.08)) / 0.30).clamp(0.0, 1.0);
+                        let strafe_fade = (vy_abs.neg().add_scalar(0.35) / 0.25).clamp(0.25, 1.0);
+                        let gate = fwd_gate * strafe_fade;
+                        let amp = (vx / ref_vel).clamp(0.35, 1.25);
+
+                        let phi_l = gait_cmd.phase().clone().add_scalar(phase_shift);
+                        let phi_r = phi_l.clone().add_scalar(0.5);
+
+                        let eval_side = |phi: Tensor<1>,
+                                         hp: Option<(usize, f64, f64)>,
+                                         kn: Option<(usize, f64, f64)>,
+                                         ap: Option<(usize, f64, f64)>,
+                                         sp: Option<(usize, f64, f64)>|
+                         -> Tensor<1> {
+                            let t1 = phi.clone().mul_scalar(std::f64::consts::TAU);
+                            let t2 = phi.mul_scalar(2.0 * std::f64::consts::TAU);
+                            let c1 = t1.clone().cos();
+                            let s1 = t1.sin();
+                            let c2 = t2.clone().cos();
+                            let s2 = t2.sin();
+
+                            let mut side_cost = Tensor::zeros([n], dev);
+                            if let Some((j, off, sgn)) = hp
+                                && w_hip > 0.0
+                            {
+                                // LAFAN1 hip_pitch deviation around default pose (-0.18):
+                                let delta_ref = (c1.clone().mul_scalar(-0.29)
+                                    + s1.clone().mul_scalar(-0.13)
+                                    + c2.clone().mul_scalar(-0.05)
+                                    + s2.clone().mul_scalar(0.02)
+                                    - 0.06)
+                                    * amp.clone();
+                                let q_dev = part(&view.next.qpos, 7 + j, 1)
+                                    .squeeze_dim::<1>(1)
+                                    .sub_scalar(off)
+                                    .mul_scalar(sgn);
+                                side_cost =
+                                    side_cost + (q_dev - delta_ref).square().mul_scalar(w_hip);
+                            }
+                            if let Some((j, off, sgn)) = kn
+                                && w_knee > 0.0
+                            {
+                                // LAFAN1 knee deviation around default pose (-0.50):
+                                // bends cleanly to ~-1.05 rad during swing, extends to ~-0.24 in stance.
+                                let delta_ref = (c1.clone().mul_scalar(-0.24)
+                                    + s1.clone().mul_scalar(0.35)
+                                    + c2.clone().mul_scalar(0.01)
+                                    + s2.clone().mul_scalar(0.15)
+                                    - 0.04)
+                                    * amp.clone();
+                                let q_dev = part(&view.next.qpos, 7 + j, 1)
+                                    .squeeze_dim::<1>(1)
+                                    .sub_scalar(off)
+                                    .mul_scalar(sgn);
+                                side_cost =
+                                    side_cost + (q_dev - delta_ref).square().mul_scalar(w_knee);
+                            }
+                            if let Some((j, off, sgn)) = ap
+                                && w_ankle > 0.0
+                            {
+                                // LAFAN1 ankle_pitch heel-strike & toe-off modulation:
+                                let delta_ref = (c1.clone().mul_scalar(0.13)
+                                    + s1.clone().mul_scalar(0.01)
+                                    + c2.clone().mul_scalar(-0.03)
+                                    + s2.clone().mul_scalar(-0.01)
+                                    + 0.12)
+                                    * amp.clone();
+                                let q_dev = part(&view.next.qpos, 7 + j, 1)
+                                    .squeeze_dim::<1>(1)
+                                    .sub_scalar(off)
+                                    .mul_scalar(sgn);
+                                side_cost =
+                                    side_cost + (q_dev - delta_ref).square().mul_scalar(w_ankle);
+                            }
+                            if let Some((j, off, sgn)) = sp
+                                && w_arm > 0.0
+                            {
+                                // LAFAN1 anti-phase human shoulder-pitch swing (~±15–20°):
+                                let delta_ref = (c1.mul_scalar(0.12)
+                                    + s1.mul_scalar(0.055)
+                                    + c2.mul_scalar(-0.02)
+                                    + s2.mul_scalar(-0.01))
+                                    * amp.clone().mul_scalar(arm_scale);
+                                let q_dev = part(&view.next.qpos, 7 + j, 1)
+                                    .squeeze_dim::<1>(1)
+                                    .sub_scalar(off)
+                                    .mul_scalar(sgn);
+                                side_cost =
+                                    side_cost + (q_dev - delta_ref).square().mul_scalar(w_arm);
+                            }
+                            side_cost
+                        };
+
+                        let cost_l = eval_side(phi_l, l_hp, l_kn, l_ap, l_sp);
+                        let cost_r = eval_side(phi_r, r_hp, r_kn, r_ap, r_sp);
+                        Ok((cost_l + cost_r) * gate)
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: false,
         },
     );
 }

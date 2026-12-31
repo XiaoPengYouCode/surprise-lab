@@ -533,6 +533,10 @@ impl CommandTerm for UniformVelocityCommand {
         Some(self.commands.clone())
     }
 
+    fn terrain_progress_velocity(&self) -> Option<Tensor<2>> {
+        Some(self.commands.clone())
+    }
+
     fn record_metrics(
         &self,
         state: &EnvState,

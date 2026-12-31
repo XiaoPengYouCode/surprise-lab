@@ -1,7 +1,7 @@
 //! Reset sampling, masked reset splicing, and pre-sampled GPU reset pool management.
 
 use super::{
-    LastReset, ManagerBasedRlEnv, PhysicsBackend, ResetPolicy, StepProvenance, bool_vec, rng_salts,
+    LastReset, ManagerBasedRlEnv, PhysicsBackend, ResetPolicy, StepProvenance, rng_salts,
     splice_tensor_2,
 };
 use crate::envs::env_state::EnvState;
@@ -12,17 +12,16 @@ use crate::managers::action_manager::ActionState;
 use crate::managers::command_manager::{CommandResetPose, CommandSnapshot};
 use crate::managers::curriculum_manager::EpisodeTerrainStats;
 use crate::managers::observation_manager::ObsHistory;
+use crate::sensors::ray_caster::match_device;
 use crate::sensors::sensor_manager::SensorState;
-use crate::utils::geometry::part;
+use crate::utils::geometry::{cat, part};
 use crate::utils::randomization::{PhysicsDrBatch, Randomization};
-use burn::tensor::{Bool, Tensor, TensorData};
+use burn::tensor::{Bool, Device, Tensor, TensorData};
 use std::collections::BTreeMap;
 use surprise_kernel::random::{Key, Keys};
 
-fn read_xy(qpos: &Tensor<2>) -> Result<Vec<[f32; 2]>> {
-    let flat = part(qpos, 0, 2).try_into_data()?.try_into_vec_as::<f32>()?;
-    Ok(flat.as_chunks::<2>().0.to_vec())
-}
+/// Minimum commanded horizontal distance (m) matching `CurriculumManager::on_episode_end`.
+const TERRAIN_MIN_CMD_DIST: f32 = 0.25;
 
 fn splice_tensor_3(mask: &Tensor<1, Bool>, fresh: &Tensor<3>, current: Tensor<3>) -> Tensor<3> {
     let m = mask
@@ -82,18 +81,141 @@ fn splice_env_state(
     next
 }
 
-/// Per-world horizontal progress tracked only when terrain-level curriculum is active.
+/// GPU-resident per-world horizontal progress tracked only when terrain-level curriculum is active.
+///
+/// Keeps spawn coordinates, commanded horizontal distance, and completed-episode accumulators
+/// strictly on-device so `step()` never triggers GPU↔CPU stalls. Completed episode stats are
+/// read back in a single batched transfer during `flush_terrain_progress()`.
 pub(super) struct TerrainProgress {
-    pub(super) spawn_xy: Vec<[f32; 2]>,
-    pub(super) cmd_dist: Vec<f32>,
+    base_dev: Device,
+    spawn_xy: Tensor<2>,
+    cmd_dist: Tensor<1>,
+    done_moved_sum: Tensor<1>,
+    done_cmd_sum: Tensor<1>,
+    done_ok_count: Tensor<1>,
+    done_fall_count: Tensor<1>,
+    has_pending: bool,
 }
 
 impl TerrainProgress {
-    pub(super) fn new(num_envs: usize) -> Self {
+    pub(super) fn new(num_envs: usize, device: &Device) -> Self {
+        let base_dev = device.clone().without_autodiff();
         Self {
-            spawn_xy: vec![[0.0, 0.0]; num_envs],
-            cmd_dist: vec![0.0; num_envs],
+            spawn_xy: Tensor::zeros([num_envs, 2], &base_dev),
+            cmd_dist: Tensor::zeros([num_envs], &base_dev),
+            done_moved_sum: Tensor::zeros([num_envs], &base_dev),
+            done_cmd_sum: Tensor::zeros([num_envs], &base_dev),
+            done_ok_count: Tensor::zeros([num_envs], &base_dev),
+            done_fall_count: Tensor::zeros([num_envs], &base_dev),
+            base_dev,
+            has_pending: false,
         }
+    }
+
+    pub(super) fn reset_all(&mut self, qpos: &Tensor<2>) {
+        let n = qpos.dims()[0];
+        self.spawn_xy = part(qpos, 0, 2).without_autodiff();
+        self.cmd_dist = Tensor::zeros([n], &self.base_dev);
+        self.clear_accumulators(n);
+    }
+
+    fn clear_accumulators(&mut self, n: usize) {
+        self.done_moved_sum = Tensor::zeros([n], &self.base_dev);
+        self.done_cmd_sum = Tensor::zeros([n], &self.base_dev);
+        self.done_ok_count = Tensor::zeros([n], &self.base_dev);
+        self.done_fall_count = Tensor::zeros([n], &self.base_dev);
+        self.has_pending = false;
+    }
+
+    pub(super) fn accumulate_cmd(&mut self, vel_cmd: &Tensor<2>, dt: f32) {
+        let xy = part(vel_cmd, 0, 2).without_autodiff();
+        let speed = xy.square().sum_dim(1).squeeze_dim::<1>(1).sqrt();
+        self.cmd_dist = self.cmd_dist.clone() + speed * dt;
+    }
+
+    pub(super) fn record_done(
+        &mut self,
+        done: &Tensor<1, Bool>,
+        fell: &Tensor<1, Bool>,
+        qpos: &Tensor<2>,
+    ) {
+        let done_raw = done.clone().without_autodiff();
+        let fell_raw = fell.clone().without_autodiff();
+        let cur_xy = part(qpos, 0, 2).without_autodiff();
+        let diff = cur_xy - self.spawn_xy.clone();
+        let moved = diff.square().sum_dim(1).squeeze_dim::<1>(1).sqrt();
+        let valid_cmd = self.cmd_dist.clone().greater_elem(TERRAIN_MIN_CMD_DIST);
+        let done_valid = done_raw.bool_and(valid_cmd);
+        let done_fell = done_valid.clone().bool_and(fell_raw.clone());
+        let done_ok = done_valid.bool_and(fell_raw.bool_not());
+
+        let ok_f = done_ok.float();
+        let fell_f = done_fell.float();
+        self.done_moved_sum = self.done_moved_sum.clone() + moved * ok_f.clone();
+        self.done_cmd_sum = self.done_cmd_sum.clone() + self.cmd_dist.clone() * ok_f.clone();
+        self.done_ok_count = self.done_ok_count.clone() + ok_f;
+        self.done_fall_count = self.done_fall_count.clone() + fell_f;
+        self.has_pending = true;
+    }
+
+    pub(super) fn splice_reset(&mut self, mask: &Tensor<1, Bool>, post_reset_qpos: &Tensor<2>) {
+        let m1 = mask.clone().without_autodiff();
+        let m2 = m1
+            .clone()
+            .unsqueeze_dim::<2>(1)
+            .expand(self.spawn_xy.dims());
+        let fresh_xy = part(post_reset_qpos, 0, 2).without_autodiff();
+        self.spawn_xy = self.spawn_xy.clone().mask_where(m2, fresh_xy);
+        self.cmd_dist = self.cmd_dist.clone().mask_fill(m1, 0.0);
+    }
+
+    pub(super) fn drain_completed(&mut self) -> Result<Vec<(usize, EpisodeTerrainStats)>> {
+        if !self.has_pending {
+            return Ok(Vec::new());
+        }
+        let n = self.cmd_dist.dims()[0];
+        let packed: Tensor<2> = Tensor::stack(
+            vec![
+                self.done_moved_sum.clone(),
+                self.done_cmd_sum.clone(),
+                self.done_ok_count.clone(),
+                self.done_fall_count.clone(),
+            ],
+            0,
+        );
+        let flat = packed.try_into_data()?.try_into_vec_as::<f32>()?;
+        self.clear_accumulators(n);
+
+        let (moved_s, rest) = flat.split_at(n);
+        let (cmd_s, rest) = rest.split_at(n);
+        let (ok_s, fall_s) = rest.split_at(n);
+        let mut completed = Vec::new();
+        for w in 0..n {
+            let ok_n = ok_s[w].round().max(0.0) as usize;
+            if ok_n > 0 {
+                let denom = ok_n as f32;
+                let stats = EpisodeTerrainStats {
+                    distance_traveled: moved_s[w] / denom,
+                    commanded_distance: cmd_s[w] / denom,
+                    fell: false,
+                };
+                for _ in 0..ok_n {
+                    completed.push((w, stats));
+                }
+            }
+            let fall_n = fall_s[w].round().max(0.0) as usize;
+            if fall_n > 0 {
+                let stats = EpisodeTerrainStats {
+                    distance_traveled: 0.0,
+                    commanded_distance: 1.0,
+                    fell: true,
+                };
+                for _ in 0..fall_n {
+                    completed.push((w, stats));
+                }
+            }
+        }
+        Ok(completed)
     }
 }
 
@@ -109,14 +231,26 @@ pub(super) struct ResetPool {
     reset_obs_key: Key,
     command_snap: BTreeMap<String, CommandSnapshot>,
     base_ctrl_snap: Option<CommandSnapshot>,
-    spawn_xy: Vec<[f32; 2]>,
 }
 
 impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
+    /// Flushes GPU-accumulated episode terrain progress into [`CurriculumManager::on_episode_end`].
+    pub(super) fn flush_terrain_progress(&mut self) -> Result<()> {
+        let Some(progress) = &mut self.terrain_progress else {
+            return Ok(());
+        };
+        let completed = progress.drain_completed()?;
+        if !completed.is_empty() {
+            self.curriculum.on_episode_end(&completed);
+        }
+        Ok(())
+    }
+
     /// Pre-samples one reset batch on the current curriculum tiles to reuse across `done` splices
     /// within the upcoming rollout window, eliminating redundant GPU resets whenever a world's
     /// curriculum tile has not changed mid-window.
     pub(super) fn prepare_reset_pool(&mut self, key: Key) -> Result<()> {
+        self.flush_terrain_progress()?;
         let spawn_tiles: Vec<usize> = (0..self.num_envs)
             .map(|w| self.curriculum.spawn_tile_index(w))
             .collect();
@@ -175,11 +309,6 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             )?
             .map(|d| PhysicsDrBatch { params: d.params });
         let command_snap = pool_commands.snapshot();
-        let spawn_xy = if self.terrain_progress.is_some() {
-            read_xy(&state.qpos)?
-        } else {
-            Vec::new()
-        };
 
         self.reset_pool = Some(ResetPool {
             state,
@@ -191,7 +320,6 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             reset_obs_key,
             command_snap,
             base_ctrl_snap,
-            spawn_xy,
         });
         Ok(())
     }
@@ -220,7 +348,6 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
     pub(super) fn can_use_gpu_reset_pool(&self) -> bool {
         self.reset_pool.is_some()
-            && self.terrain_progress.is_none()
             && !self.has_custom_reset_events()
             && self.supports_gpu_reset_pool_splice()
     }
@@ -348,7 +475,33 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let action_dim = self.actions.action_dim();
 
         let (base_qpos, base_qvel) = match pose_override {
-            Some(pose) => (pose.qpos, pose.qvel),
+            Some(pose) => {
+                let qpos = if self.commands.anchors_reset_pose_to_terrain()
+                    && let Some(terrain) = &self.generated_terrain
+                    && !terrain.spawns.is_empty()
+                {
+                    let nq = self.model.qpos();
+                    let n_spawns = terrain.spawns.len();
+                    let mut xy_rows = Vec::with_capacity(count * 2);
+                    let mut z_rows = Vec::with_capacity(count);
+                    for &tile in tile_indices.iter().take(count) {
+                        let sp = terrain.spawns[tile % n_spawns];
+                        xy_rows.push(sp[0] as f32);
+                        xy_rows.push(sp[1] as f32);
+                        z_rows.push(sp[2] as f32);
+                    }
+                    let spawn_xy = Tensor::from_data(TensorData::new(xy_rows, [count, 2]), d);
+                    let spawn_z = Tensor::from_data(TensorData::new(z_rows, [count, 1]), d);
+                    cat(vec![
+                        spawn_xy,
+                        part(&pose.qpos, 2, 1) + spawn_z,
+                        part(&pose.qpos, 3, nq - 3),
+                    ])
+                } else {
+                    pose.qpos
+                };
+                (qpos, pose.qvel)
+            }
             None => {
                 let qpos = if let Some(terrain) = &self.generated_terrain
                     && !terrain.spawns.is_empty()
@@ -378,8 +531,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             }
         };
 
+        let base_x = part(&base_qpos, 0, 1);
+        let base_y = part(&base_qpos, 1, 1);
         let keys = Keys::root(key, d).split(count)?;
-        let (qpos, qvel, friction, com, bias) = match self.mode {
+        let (qpos, qvel, friction, com, bias, xy_perturbed) = match self.mode {
             Mode::Train => {
                 let mut params = self.events.reset_params().scaled(dr_scale);
                 let startup = self.events.startup_params().scaled(dr_scale);
@@ -396,6 +551,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     // Preserve exact closed-chain joint closure on reset; root pose/vel/DR still randomize.
                     params.joints = 0.0;
                 }
+                let xy_perturbed = params.pos[0] > 0.0 || params.pos[1] > 0.0;
                 let r = Randomization::sample(
                     &keys,
                     base_qpos,
@@ -405,7 +561,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     self.model.height_scale as f32,
                     &params,
                 )?;
-                (r.qpos, r.qvel, r.friction, r.com, r.bias)
+                (r.qpos, r.qvel, r.friction, r.com, r.bias, xy_perturbed)
             }
             Mode::Eval => {
                 if let Some(eval_params) = self.events.eval_reset_params() {
@@ -413,6 +569,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     if self.model.has_closed_chain {
                         params.joints = 0.0;
                     }
+                    let xy_perturbed = params.pos[0] > 0.0 || params.pos[1] > 0.0;
                     let r = Randomization::sample(
                         &keys,
                         base_qpos,
@@ -422,7 +579,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                         self.model.height_scale as f32,
                         &params,
                     )?;
-                    (r.qpos, r.qvel, r.friction, r.com, r.bias)
+                    (r.qpos, r.qvel, r.friction, r.com, r.bias, xy_perturbed)
                 } else {
                     (
                         base_qpos,
@@ -430,9 +587,26 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                         Tensor::ones([count], d) * 0.75,
                         Tensor::zeros([count, 3], d),
                         Tensor::zeros([count, joints], d),
+                        false,
                     )
                 }
             }
+        };
+
+        // Re-sample terrain height on GPU after XY perturbation so robots never spawn clipped
+        // into slopes, curbs, or stairs.
+        let qpos = if xy_perturbed && let Some(terrain) = &self.terrain {
+            let h_spawn = terrain.sample_xy_raw(base_x, base_y);
+            let h_new = terrain.sample_xy_raw(part(&qpos, 0, 1), part(&qpos, 1, 1));
+            let delta_z = match_device(h_new - h_spawn, &qpos.device());
+            let nq = qpos.dims()[1];
+            cat(vec![
+                part(&qpos, 0, 2),
+                part(&qpos, 2, 1) + delta_z,
+                part(&qpos, 3, nq - 3),
+            ])
+        } else {
+            qpos
         };
 
         Ok(EnvState {
@@ -536,25 +710,18 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             self.mode,
             reset_key.child(rng_salts::RESET_SENSORS),
         )?;
-        let spawn_xy = if self.terrain_progress.is_some() {
-            Some(read_xy(&fresh.qpos)?)
-        } else {
-            None
-        };
-
         let obs_key = reset_key.child(rng_salts::RESET_OBS);
         let (raw_frames, reset_fk) =
             self.eval_static_obs(&fresh, &self.commands, &sensor_state.readings, obs_key)?;
         let histories = self.init_histories_from_frames(raw_frames)?;
 
+        if let Some(progress) = &mut self.terrain_progress {
+            progress.reset_all(&fresh.qpos);
+        }
         self.state = fresh;
         self.action_state = action_state;
         self.sensor_state = sensor_state;
         self.dr = dr;
-        if let (Some(progress), Some(xy)) = (&mut self.terrain_progress, spawn_xy) {
-            progress.spawn_xy = xy;
-            progress.cmd_dist.fill(0.0);
-        }
         self.histories = histories;
         self.provenance = StepProvenance {
             prev_sensor: None,
@@ -578,58 +745,11 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         &mut self,
         mask: &Tensor<1, Bool>,
         done_vec: &[bool],
-        fell_flags: Option<&[bool]>,
         reset_key: Key,
     ) -> Result<(ObsBatch, Option<Key>)> {
         if !done_vec.iter().any(|&d| d) {
             return Ok((self.obs_batch_from_buffers(), None));
         }
-
-        let completed_terrain = if let Some(progress) = &self.terrain_progress {
-            let cur_xy = read_xy(&self.state.qpos)?;
-            let fell_owned;
-            let fell_slice = match fell_flags {
-                Some(f) => f,
-                None => {
-                    let zero_act =
-                        Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
-                    let zero_ctrl =
-                        Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
-                    let view = self.make_view(
-                        &self.state,
-                        &self.state,
-                        &zero_act,
-                        &zero_ctrl,
-                        &self.commands,
-                        Some(&self.sensor_state.readings),
-                        reset_key,
-                        None,
-                        false,
-                    );
-                    let (term, _) = self.terminations.compute(&view)?;
-                    fell_owned = bool_vec(&term)?;
-                    &fell_owned
-                }
-            };
-            let mut completed = Vec::new();
-            for (w, &is_done) in done_vec.iter().enumerate() {
-                if is_done {
-                    let dx = cur_xy[w][0] - progress.spawn_xy[w][0];
-                    let dy = cur_xy[w][1] - progress.spawn_xy[w][1];
-                    completed.push((
-                        w,
-                        EpisodeTerrainStats {
-                            distance_traveled: (dx * dx + dy * dy).sqrt(),
-                            commanded_distance: progress.cmd_dist[w],
-                            fell: fell_slice.get(w).copied().unwrap_or(false),
-                        },
-                    ));
-                }
-            }
-            completed
-        } else {
-            Vec::new()
-        };
 
         let all_done = done_vec.iter().all(|&d| d);
         let can_splice_all = all_done || self.supports_gpu_reset_pool_splice();
@@ -642,25 +762,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let reset_obs_key = if use_reset_pool {
             let pool_obs_key = self.splice_from_reset_pool(mask, Some(done_vec), all_done)?;
             if let Some(progress) = &mut self.terrain_progress {
-                if let Some(pool) = &self.reset_pool
-                    && pool.spawn_xy.len() == self.num_envs
-                {
-                    for (w, &is_done) in done_vec.iter().enumerate() {
-                        if is_done {
-                            progress.spawn_xy[w] = pool.spawn_xy[w];
-                            progress.cmd_dist[w] = 0.0;
-                        }
-                    }
-                }
-                if !completed_terrain.is_empty() {
-                    self.curriculum.on_episode_end(&completed_terrain);
-                }
+                progress.splice_reset(mask, &self.state.qpos);
             }
             pool_obs_key
         } else {
-            if !completed_terrain.is_empty() {
-                self.curriculum.on_episode_end(&completed_terrain);
-            }
             let tile_indices: Vec<usize> = (0..self.num_envs)
                 .map(|w| self.curriculum.spawn_tile_index(w))
                 .collect();
@@ -759,13 +864,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             self.provenance.last_fk = reset_fk;
 
             if let Some(progress) = &mut self.terrain_progress {
-                let updated_xy = read_xy(&self.state.qpos)?;
-                for (w, &is_done) in done_vec.iter().enumerate() {
-                    if is_done {
-                        progress.spawn_xy[w] = updated_xy[w];
-                        progress.cmd_dist[w] = 0.0;
-                    }
-                }
+                progress.splice_reset(mask, &self.state.qpos);
             }
             reset_obs_key
         };

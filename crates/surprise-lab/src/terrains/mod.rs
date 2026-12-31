@@ -3,7 +3,9 @@
 pub mod terrain_generator_cfg;
 
 pub use terrain_generator_cfg::{
-    GeneratedTerrain, MeshDiscreteBoxesTerrainCfg, MeshInvertedPyramidStairsTerrainCfg,
-    MeshPyramidStairsTerrainCfg, MeshRandomGridTerrainCfg, MeshVariableStairsTerrainCfg,
-    SubTerrainCfg, SubTerrainEntry, TerrainBox, TerrainCfg, TerrainGeneratorCfg, TerrainGeometry,
+    BoxTerrainGeometry, GeneratedTerrain, HeightFieldGeometry, MeshBoxTerrainCfg,
+    MeshDiscreteBoxesTerrainCfg, MeshGapTerrainCfg, MeshInvertedPyramidStairsTerrainCfg,
+    MeshPitTerrainCfg, MeshPyramidStairsTerrainCfg, MeshRailsTerrainCfg, MeshRandomGridTerrainCfg,
+    MeshSteppingStonesTerrainCfg, MeshVariableStairsTerrainCfg, SubTerrainCfg, SubTerrainEntry,
+    TerrainBox, TerrainCfg, TerrainGeneratorCfg, TerrainGeometry,
 };

@@ -373,6 +373,63 @@ impl RayCasterCameraData {
     }
 }
 
+fn push_boxes_mesh_geom(
+    boxes: &[crate::terrains::TerrainBox],
+    meshes: &mut Vec<MeshData>,
+    geoms: &mut Vec<RayGeom>,
+) -> Result<()> {
+    if boxes.is_empty() {
+        return Ok(());
+    }
+    let mut vert = Vec::with_capacity(boxes.len() * 8);
+    let mut face = Vec::with_capacity(boxes.len() * 12);
+    for b in boxes {
+        let [x0, y0, z0, x1, y1, z1] = b.to_aabb();
+        let base = vert.len();
+        vert.extend_from_slice(&[
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ]);
+        face.extend_from_slice(&[
+            [base + 4, base + 5, base + 6],
+            [base + 4, base + 6, base + 7],
+            [base, base + 3, base + 2],
+            [base, base + 2, base + 1],
+            [base, base + 1, base + 5],
+            [base, base + 5, base + 4],
+            [base + 3, base + 7, base + 6],
+            [base + 3, base + 6, base + 2],
+            [base, base + 4, base + 7],
+            [base, base + 7, base + 3],
+            [base + 1, base + 2, base + 6],
+            [base + 1, base + 6, base + 5],
+        ]);
+    }
+    let mesh_id = i32::try_from(meshes.len())?;
+    meshes.push(MeshData {
+        name: "terrain_boxes".into(),
+        vert,
+        face,
+    });
+    geoms.push(RayGeom {
+        kind: GeomType::Mesh,
+        body: 0,
+        pos: [0.0; 3],
+        quat: [1.0, 0.0, 0.0, 0.0],
+        size: [1.0; 3],
+        rbound: 0.0,
+        group: 0,
+        dataid: mesh_id,
+    });
+    Ok(())
+}
+
 pub fn build_scene_render_context(
     terrain: Option<&GeneratedTerrain>,
     rigid_objects: &[RigidObjectCfg],
@@ -392,6 +449,7 @@ pub fn build_scene_render_context(
                 pos,
                 data,
             } => {
+                let hf_id = i32::try_from(hfields.len())?;
                 hfields.push(HFieldData {
                     name: "terrain".into(),
                     nrow: *nrow,
@@ -407,57 +465,11 @@ pub fn build_scene_render_context(
                     size: [size[0] as f32, size[1] as f32, size[2] as f32],
                     rbound: 0.0,
                     group: 0,
-                    dataid: 0,
+                    dataid: hf_id,
                 });
             }
             TerrainGeometry::Boxes { boxes, min_z, .. } => {
-                if !boxes.is_empty() {
-                    let mut vert = Vec::with_capacity(boxes.len() * 8);
-                    let mut face = Vec::with_capacity(boxes.len() * 12);
-                    for b in boxes {
-                        let [x0, y0, z0, x1, y1, z1] = b.to_aabb();
-                        let base = vert.len();
-                        vert.extend_from_slice(&[
-                            [x0, y0, z0],
-                            [x1, y0, z0],
-                            [x1, y1, z0],
-                            [x0, y1, z0],
-                            [x0, y0, z1],
-                            [x1, y0, z1],
-                            [x1, y1, z1],
-                            [x0, y1, z1],
-                        ]);
-                        face.extend_from_slice(&[
-                            [base + 4, base + 5, base + 6],
-                            [base + 4, base + 6, base + 7],
-                            [base, base + 3, base + 2],
-                            [base, base + 2, base + 1],
-                            [base, base + 1, base + 5],
-                            [base, base + 5, base + 4],
-                            [base + 3, base + 7, base + 6],
-                            [base + 3, base + 6, base + 2],
-                            [base, base + 4, base + 7],
-                            [base, base + 7, base + 3],
-                            [base + 1, base + 2, base + 6],
-                            [base + 1, base + 6, base + 5],
-                        ]);
-                    }
-                    meshes.push(MeshData {
-                        name: "terrain_boxes".into(),
-                        vert,
-                        face,
-                    });
-                    geoms.push(RayGeom {
-                        kind: GeomType::Mesh,
-                        body: 0,
-                        pos: [0.0; 3],
-                        quat: [1.0, 0.0, 0.0, 0.0],
-                        size: [1.0; 3],
-                        rbound: 0.0,
-                        group: 0,
-                        dataid: 0,
-                    });
-                }
+                push_boxes_mesh_geom(boxes, &mut meshes, &mut geoms)?;
                 geoms.push(RayGeom {
                     kind: GeomType::Plane,
                     body: 0,
@@ -468,6 +480,35 @@ pub fn build_scene_render_context(
                     group: 0,
                     dataid: -1,
                 });
+            }
+            TerrainGeometry::Hybrid { hfield, boxes } => {
+                let hf_id = i32::try_from(hfields.len())?;
+                hfields.push(HFieldData {
+                    name: "terrain".into(),
+                    nrow: hfield.nrow,
+                    ncol: hfield.ncol,
+                    size: hfield.size,
+                    data: hfield.data.iter().map(|&v| f64::from(v)).collect(),
+                });
+                geoms.push(RayGeom {
+                    kind: GeomType::Hfield,
+                    body: 0,
+                    pos: [
+                        hfield.pos[0] as f32,
+                        hfield.pos[1] as f32,
+                        hfield.pos[2] as f32,
+                    ],
+                    quat: [1.0, 0.0, 0.0, 0.0],
+                    size: [
+                        hfield.size[0] as f32,
+                        hfield.size[1] as f32,
+                        hfield.size[2] as f32,
+                    ],
+                    rbound: 0.0,
+                    group: 0,
+                    dataid: hf_id,
+                });
+                push_boxes_mesh_geom(&boxes.boxes, &mut meshes, &mut geoms)?;
             }
         },
         None => {
@@ -1076,6 +1117,109 @@ mod tests {
             (n_horiz[4 * 3] - 1.0).abs() < 1e-4 && n_horiz[4 * 3 + 2].abs() < 1e-4,
             "expected +X vertical riser normal, got {:?}",
             &n_horiz[4 * 3..4 * 3 + 3]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_terrain_raycast_hits_both_heightfield_and_box_tiles() -> Result<()> {
+        use crate::sensors::patterns::{GridOrdering, GridPatternCfg};
+        use crate::sensors::sensor_cfg::OffsetCfg;
+        use crate::terrains::{
+            MeshBoxTerrainCfg, SubTerrainCfg, SubTerrainEntry, TerrainCfg, TerrainGeneratorCfg,
+        };
+
+        let dev = Device::flex();
+        let cfg = TerrainCfg::Generator(TerrainGeneratorCfg {
+            seed: 9,
+            num_rows: 1,
+            num_cols: 2,
+            tile_size: [6.0, 6.0],
+            horizontal_scale: 0.1,
+            border_width: 1.0,
+            curriculum: false,
+            difficulty_range: [0.0, 1.0],
+            difficulty_jitter: false,
+            sampler_resolution: Some(0.05),
+            sub_terrains: vec![
+                SubTerrainEntry {
+                    name: "slope".into(),
+                    proportion: 0.5,
+                    cfg: SubTerrainCfg::PyramidSloped {
+                        slope_range: [0.2, 0.2],
+                        platform_width: 2.0,
+                        inverted: false,
+                        border_width: 0.2,
+                    },
+                },
+                SubTerrainEntry {
+                    name: "box_tile".into(),
+                    proportion: 0.5,
+                    cfg: SubTerrainCfg::MeshBox(MeshBoxTerrainCfg {
+                        box_height_range: [0.40, 0.40],
+                        platform_width: 2.0,
+                        double_box: false,
+                    }),
+                },
+            ],
+        });
+        let terrain = cfg.generate()?.expect("hybrid terrain");
+        let rc = Arc::new(build_scene_render_context(Some(&terrain), &[], &[], &dev)?);
+        let caster = RayCaster::new(
+            RayCasterCfg {
+                body_name: None,
+                camera_name: None,
+                offset: OffsetCfg::default(),
+                ray_alignment: RayAlignment::World,
+                pattern: RayPatternCfg::Grid(GridPatternCfg {
+                    resolution: 0.01,
+                    size: [0.02, 0.02],
+                    direction: [0.0, 0.0, -1.0],
+                    ordering: GridOrdering::Xy,
+                }),
+                max_distance: 10.0,
+                drift_range: [0.0; 2],
+                update_period: 0.0,
+                exclude_self_body: false,
+                compute_normals: false,
+                target: RayCasterTarget::TerrainAndStatic,
+            },
+            rc,
+            &dev,
+        )?;
+
+        let sp_hf = terrain.spawns[0];
+        let sp_box = terrain.spawns[1];
+        let pos = Tensor::from_data(
+            TensorData::new(
+                vec![
+                    sp_hf[0] as f32,
+                    sp_hf[1] as f32,
+                    3.0,
+                    sp_box[0] as f32,
+                    sp_box[1] as f32,
+                    3.0,
+                ],
+                [2, 3],
+            ),
+            &dev,
+        );
+        let quat = Tensor::from_data(
+            TensorData::new(vec![1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], [2, 4]),
+            &dev,
+        );
+        let hits = caster.cast(&pos, &quat, None, None, None)?;
+        let dists: Vec<f32> = hits.distances.into_data().try_to_vec::<f32>().unwrap();
+        let z_hit_hf = 3.0 - f64::from(dists[4]);
+        let z_hit_box = 3.0 - f64::from(dists[9 + 4]);
+        assert!(
+            (z_hit_hf - sp_hf[2]).abs() < 1e-2,
+            "HF raycast z={z_hit_hf} != expected {}",
+            sp_hf[2]
+        );
+        assert!(
+            (z_hit_box - 0.40).abs() < 1e-4,
+            "Box raycast z={z_hit_box} != expected 0.40"
         );
         Ok(())
     }

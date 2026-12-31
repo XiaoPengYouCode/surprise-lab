@@ -142,6 +142,38 @@ pub fn write_terrain_json(
                 "spawns": terrain.spawns,
             })
         }
+        TerrainGeometry::Hybrid { hfield, boxes } => {
+            let packed: Vec<[f64; 6]> = boxes
+                .boxes
+                .iter()
+                .map(|b| {
+                    [
+                        b.pos[0],
+                        b.pos[1],
+                        b.pos[2],
+                        b.half_extents[0],
+                        b.half_extents[1],
+                        b.half_extents[2],
+                    ]
+                })
+                .collect();
+            json!({
+                "kind": "hybrid",
+                "hfield": {
+                    "nrow": hfield.nrow,
+                    "ncol": hfield.ncol,
+                    "size": hfield.size,
+                    "pos": hfield.pos,
+                    "data": hfield.data,
+                },
+                "boxes": packed,
+                "half_extents_xy": boxes.half_extents_xy,
+                "base_z": boxes.min_z - 0.5,
+                "min_z": boxes.min_z,
+                "max_z": boxes.max_z,
+                "spawns": terrain.spawns,
+            })
+        }
     };
     Ok(put_json(&output_dir.join("terrain.json"), &terrain_json)?)
 }

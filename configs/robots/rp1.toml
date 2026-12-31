@@ -111,3 +111,15 @@ tracked_bodies = [
 ]
 
 [tracking.default_pose]
+left_hip_pitch_joint = -0.18
+right_hip_pitch_joint = 0.18
+left_knee_joint = -0.50
+right_knee_joint = 0.50
+left_ankle_pitch_joint = -0.32
+right_ankle_pitch_joint = -0.32
+left_shoulder_pitch_joint = 0.05
+right_shoulder_pitch_joint = -0.05
+left_shoulder_roll_joint = 0.20
+right_shoulder_roll_joint = -0.20
+left_elbow_joint = -0.88
+right_elbow_joint = 0.88

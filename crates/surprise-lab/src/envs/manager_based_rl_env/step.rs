@@ -7,7 +7,7 @@ use super::{
 use crate::envs::env_state::EnvState;
 use crate::envs::env_view::DetachedStepCache;
 use crate::envs::manager_based_rl_env_cfg::EventMode;
-use crate::envs::mdp::commands::{JumpCommand, UniformVelocityCommand};
+use crate::envs::mdp::commands::JumpCommand;
 use crate::envs::vec_env::{Mode, StepOutput};
 use crate::error::Result;
 use crate::managers::action_manager::ActionState;
@@ -253,21 +253,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let done = terminated.clone().bool_or(truncated.clone());
 
         if let Some(progress) = &mut self.terrain_progress
-            && let Some((_, vel_cmd)) = self.commands.first_of_type::<UniformVelocityCommand>()
+            && let Some(vel_cmd) = self.commands.terrain_progress_velocity()
         {
             let dt = self.env_cfg.sim.control_dt as f32;
-            let cmd_flat = part(vel_cmd.commands(), 0, 2)
-                .try_into_data()?
-                .try_into_vec_as::<f32>()?;
-            for (dist, pair) in progress
-                .cmd_dist
-                .iter_mut()
-                .zip(cmd_flat.as_chunks::<2>().0)
-            {
-                let vx = pair[0];
-                let vy = pair[1];
-                *dist += (vx * vx + vy * vy).sqrt() * dt;
-            }
+            progress.accumulate_cmd(&vel_cmd, dt);
         }
 
         self.record_step_metrics(&next_state, &next_sensor_state, actions, reward_terms);
@@ -384,18 +373,22 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
         let obs = match self.reset_policy {
             ResetPolicy::Auto => {
+                if let Some(progress) = &mut self.terrain_progress {
+                    progress.record_done(&done, &terminated, &self.state.qpos);
+                }
                 if self.can_use_gpu_reset_pool() {
                     let (obs, reset_obs_key) = self.apply_masked_reset_pool_gpu(&done)?;
+                    if let Some(progress) = &mut self.terrain_progress {
+                        progress.splice_reset(&done, &self.state.qpos);
+                    }
                     self.provenance.set_reset(done.clone(), reset_obs_key);
                     obs
                 } else {
                     let done_vec = bool_vec(&done)?;
                     if done_vec.iter().any(|&d| d) {
-                        let term_vec = bool_vec(&terminated)?;
                         let (obs, reset_obs_key) = self.apply_masked_reset(
                             &done,
                             &done_vec,
-                            Some(&term_vec),
                             step_key.child(rng_salts::STEP_AUTO_RESET),
                         )?;
                         if let Some(rk) = reset_obs_key {

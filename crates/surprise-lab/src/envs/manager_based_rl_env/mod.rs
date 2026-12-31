@@ -526,7 +526,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let terrain_progress = env_cfg
             .curriculum
             .has_terrain_levels()
-            .then(|| TerrainProgress::new(num_envs));
+            .then(|| TerrainProgress::new(num_envs, device));
 
         let mut env = Self {
             backend,
@@ -988,14 +988,38 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
                 if let Some(active) = self.active_mask.take() {
                     self.active_mask = Some(active.bool_or(mask.clone()));
                 }
+                if self.terrain_progress.is_some() {
+                    let zero_act =
+                        Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
+                    let zero_ctrl =
+                        Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+                    let view = self.make_view(
+                        &self.state,
+                        &self.state,
+                        &zero_act,
+                        &zero_ctrl,
+                        &self.commands,
+                        Some(&self.sensor_state.readings),
+                        reset_key,
+                        None,
+                        false,
+                    );
+                    let (term, _) = self.terminations.compute(&view)?;
+                    if let Some(progress) = &mut self.terrain_progress {
+                        progress.record_done(mask, &term, &self.state.qpos);
+                    }
+                }
                 if self.can_use_gpu_reset_pool() {
                     let (obs, reset_obs_key) = self.apply_masked_reset_pool_gpu(mask)?;
+                    if let Some(progress) = &mut self.terrain_progress {
+                        progress.splice_reset(mask, &self.state.qpos);
+                    }
                     self.provenance.merge_reset(mask, reset_obs_key);
                     Ok(obs)
                 } else {
                     let done_vec = bool_vec(mask)?;
                     let (obs, reset_obs_key) =
-                        self.apply_masked_reset(mask, &done_vec, None, reset_key)?;
+                        self.apply_masked_reset(mask, &done_vec, reset_key)?;
                     if let Some(rk) = reset_obs_key {
                         self.provenance.merge_reset(mask, rk);
                     }
@@ -1037,6 +1061,7 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
         update_idx: u64,
         metrics: &BTreeMap<String, f64>,
     ) -> CurriculumSnapshot {
+        let _ = self.flush_terrain_progress();
         self.curriculum.on_update(update_idx, metrics)
     }
 
@@ -1053,6 +1078,7 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
     }
 
     fn drain_metrics(&mut self) -> BTreeMap<String, f64> {
+        let _ = self.flush_terrain_progress();
         let _ = self.deferred_metrics.flush_into(&mut self.metrics);
         self.metrics.drain()
     }

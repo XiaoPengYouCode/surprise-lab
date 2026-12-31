@@ -38,6 +38,7 @@ pub struct CurriculumManager {
     reward_multipliers: BTreeMap<String, f64>,
     last_metrics: BTreeMap<String, f64>,
     last_update: u64,
+    wrap_counter: u64,
 }
 
 impl CurriculumManager {
@@ -57,6 +58,8 @@ impl CurriculumManager {
         let mut command_vel_scale = 1.0_f32;
         let mut dr_scale = 1.0_f32;
         let mut reward_multipliers = BTreeMap::new();
+        let mut init_max_level: Option<usize> = None;
+        let mut cfg_max_level: Option<usize> = None;
 
         for entry in &cfg.terms {
             match &entry.term {
@@ -72,13 +75,33 @@ impl CurriculumManager {
                 } => {
                     reward_multipliers.insert(reward_name.clone(), eval_reward_schedule(stages, 0));
                 }
-                CurriculumTerm::TerrainLevels { .. } => {}
+                CurriculumTerm::TerrainLevels {
+                    max_level,
+                    max_init_level,
+                    ..
+                } => {
+                    cfg_max_level = *max_level;
+                    init_max_level = *max_init_level;
+                }
             }
         }
 
+        let grid_max = rows.saturating_sub(1);
+        let eff_max_row = cfg_max_level.map_or(grid_max, |m| m.min(grid_max));
+        let terrain_levels = match init_max_level {
+            Some(k) => {
+                let cap = k.min(eff_max_row);
+                let span = cap + 1;
+                (0..num_worlds)
+                    .map(|w| ((w / cols) + (w % cols)) % span)
+                    .collect()
+            }
+            None => vec![0; num_worlds],
+        };
+
         Ok(Self {
             cfg: cfg.clone(),
-            terrain_levels: vec![0; num_worlds],
+            terrain_levels,
             terrain_cols,
             num_rows: rows,
             num_cols: cols,
@@ -87,6 +110,7 @@ impl CurriculumManager {
             reward_multipliers,
             last_metrics: BTreeMap::new(),
             last_update: 0,
+            wrap_counter: 0,
         })
     }
 
@@ -266,13 +290,14 @@ impl CurriculumManager {
 
     /// Promotes or demotes terrain difficulty rows for environments that just ended an episode.
     pub fn on_episode_end(&mut self, completed: &[(usize, EpisodeTerrainStats)]) {
-        let Some((promote_frac, demote_frac)) =
+        let Some((promote_frac, demote_frac, wrap_on_max)) =
             self.cfg.terms.iter().find_map(|entry| match &entry.term {
                 CurriculumTerm::TerrainLevels {
                     promote_frac,
                     demote_frac,
+                    wrap_on_max,
                     ..
-                } => Some((*promote_frac, *demote_frac)),
+                } => Some((*promote_frac, *demote_frac, *wrap_on_max)),
                 _ => None,
             })
         else {
@@ -295,7 +320,18 @@ impl CurriculumManager {
             } else {
                 let ratio = stats.distance_traveled / stats.commanded_distance;
                 if ratio >= promote_frac {
-                    *level = level.saturating_add(1).min(max_row);
+                    if *level >= max_row && wrap_on_max {
+                        self.wrap_counter = self.wrap_counter.wrapping_add(1);
+                        let mut z = (world_idx as u64)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            .wrapping_add(self.wrap_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        z ^= z >> 31;
+                        *level = (z as usize) % (max_row + 1);
+                    } else {
+                        *level = level.saturating_add(1).min(max_row);
+                    }
                 } else if ratio < demote_frac {
                     *level = level.saturating_sub(1);
                 }
@@ -420,6 +456,8 @@ mod tests {
                     promote_frac: 0.7,
                     demote_frac: 0.3,
                     max_level,
+                    max_init_level: None,
+                    wrap_on_max: false,
                 },
             }],
         }
@@ -782,6 +820,8 @@ mod tests {
                 promote_frac: 0.65,
                 demote_frac: 0.35,
                 max_level: Some(1),
+                max_init_level: None,
+                wrap_on_max: false,
             },
         });
         let mut capped = CurriculumManager::new(&capped_cfg, 3, 5, 2).unwrap();
@@ -811,5 +851,42 @@ mod tests {
         bad.dr_scale = 1.5;
         assert!(resized.load_state_dict(&bad).is_err());
         assert!((resized.dr_scale() - saved.dr_scale).abs() < 1e-6);
+    }
+
+    #[test]
+    fn max_init_level_and_wrap_on_max_behave_deterministically() {
+        let cfg = CurriculumManagerCfg::g1_bfm_rough();
+        cfg.validate().unwrap();
+        let mut mgr = CurriculumManager::new(&cfg, 100, 10, 20).unwrap();
+        let levels = mgr.terrain_levels();
+        assert_eq!(levels.len(), 100);
+        // Every level in 0..=4 must appear uniformly (20 worlds each) and no level > 4.
+        let mut counts = [0usize; 10];
+        for &lvl in levels {
+            assert!(lvl <= 4, "expected initial level <= 4, got {lvl}");
+            counts[lvl] += 1;
+        }
+        assert_eq!(&counts[0..5], &[20, 20, 20, 20, 20]);
+        assert_eq!(&counts[5..10], &[0, 0, 0, 0, 0]);
+
+        // Promoting past max_row (9) with wrap_on_max=true wraps into 0..=9 (not stuck at 9).
+        mgr.set_terrain_level_all(9);
+        let mut wrapped_levels = std::collections::BTreeSet::new();
+        for w in 0..100 {
+            mgr.on_episode_end(&[(
+                w,
+                EpisodeTerrainStats {
+                    distance_traveled: 8.0,
+                    commanded_distance: 10.0,
+                    fell: false,
+                },
+            )]);
+            wrapped_levels.insert(mgr.terrain_levels()[w]);
+        }
+        assert!(
+            wrapped_levels.len() > 4 && wrapped_levels.iter().all(|&l| l <= 9),
+            "expected wrap_on_max to spread promoted worlds across 0..=9, got {wrapped_levels:?}"
+        );
+        assert!(wrapped_levels.contains(&0) || wrapped_levels.iter().any(|&l| l < 9));
     }
 }

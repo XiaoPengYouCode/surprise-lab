@@ -421,7 +421,10 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             .base_controller
             .as_ref()
             .and_then(|bc| bc.current_base_ctrl().map(|t| t.clone().inner()));
-        let prev_provenance = self.provenance.clone();
+        let mut prev_provenance = self.provenance.clone();
+        if self.obs.has_fused_evaluator() {
+            prev_provenance.last_fk = None;
+        }
         let dr = to_engine_dr(self.dr.as_ref());
         let domain = Domain {
             friction: prev_state.friction.clone(),

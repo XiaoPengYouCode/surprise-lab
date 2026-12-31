@@ -291,8 +291,12 @@ impl ForestEngine {
         } else {
             self.allocate([n, d.nu])?
         };
-        let work =
-            self.cached_scratch_elems(&self.work_cache, n, d.work_vjp_stride, "work_cache")?;
+        let work = self.cached_scratch_elems(
+            &self.work_cache,
+            n,
+            d.work_fwd_stride.max(d.work_vjp_stride),
+            "work_cache",
+        )?;
         let mat_fb = self.mat_fb_handle(n)?;
 
         launch_vjp(
@@ -381,11 +385,15 @@ impl ForestEngine {
         } else {
             self.dummy_handle.clone()
         };
-        let work =
-            self.cached_scratch_elems(&self.work_cache, n, d.work_fwd_stride, "work_cache")?;
+        let record = tape.is_some();
+        let work_stride = if record {
+            d.work_fwd_stride.max(d.work_vjp_stride)
+        } else {
+            d.work_fwd_stride
+        };
+        let work = self.cached_scratch_elems(&self.work_cache, n, work_stride, "work_cache")?;
         let mat_fb = self.mat_fb_handle(n)?;
         let tape_handle = tape.map_or(&self.dummy_handle, |t| &t.data);
-        let record = tape.is_some();
 
         launch_step(
             &self.client,
@@ -744,6 +752,248 @@ mod tests {
                 "expected positive normal force on foot body {idx}, got {}",
                 last_cf[idx]
             );
+        }
+    }
+
+    #[test]
+    fn work_cache_presizes_for_vjp_on_recorded_step() {
+        let (device, _model, engine) = g1_engine();
+        let n = 1usize;
+        let domain = Domain {
+            friction: Tensor::from_data(TensorData::new(vec![0.8f32], [n]), &device),
+            com: Tensor::zeros([n, 3], &device),
+        };
+        let state = standing_state(&engine, &device, 0.755);
+        let ctrl = Tensor::zeros([n, engine.nu()], &device);
+        let d = engine.packed.dims;
+        let vjp_max = d.work_fwd_stride.max(d.work_vjp_stride);
+        assert!(d.work_vjp_stride > d.work_fwd_stride);
+
+        // Non-recorded forward only allocates forward stride.
+        engine.drop_work_scratch();
+        let _ = engine.forward(&state, &ctrl, &domain).unwrap();
+        let fwd_cached = engine.work_cache.lock().unwrap().as_ref().unwrap().0;
+        assert_eq!(fwd_cached, n * d.work_fwd_stride);
+
+        // Recorded step pre-sizes work_cache to max(work_fwd_stride, work_vjp_stride)
+        // so the subsequent vjp reuses the exact same slab without reallocating.
+        engine.drop_work_scratch();
+        let (_next, tape) = engine.step(&state, &ctrl, &domain).unwrap();
+        let after_step = engine.work_cache.lock().unwrap().as_ref().unwrap().0;
+        assert_eq!(after_step, n * vjp_max);
+
+        let cot_q = Tensor::zeros([n, engine.nq()], &device);
+        let cot_v = Tensor::zeros([n, engine.nv()], &device);
+        let _ = engine.vjp(&tape, &domain, &cot_q, &cot_v).unwrap();
+        let after_vjp = engine.work_cache.lock().unwrap().as_ref().unwrap().0;
+        assert_eq!(after_vjp, after_step);
+    }
+
+    #[test]
+    fn large_xy_translation_invariance_forward_and_vjp() {
+        let (device, _model, engine) = g1_engine();
+        let n = 1usize;
+        let domain = Domain {
+            friction: Tensor::from_data(TensorData::new(vec![0.8f32], [n]), &device),
+            com: Tensor::zeros([n, 3], &device),
+        };
+        let to_vec = |t: Tensor<2>| t.into_data().try_to_vec::<f32>().unwrap();
+
+        for &(case_name, root_z) in &[("in_air", 2.0_f32), ("grounded", 0.72_f32)] {
+            let base = standing_state(&engine, &device, root_z);
+            let mut q_origin = to_vec(base.qpos.clone());
+            q_origin[3] = 0.9994;
+            q_origin[4] = 0.004;
+            q_origin[5] = 0.026;
+            q_origin[6] = -0.022;
+            let v_init: Vec<f32> = (0..engine.nv())
+                .map(|i| 0.25 * ((i as f32) * 0.7).sin())
+                .collect();
+            let ctrl_v: Vec<f32> = (0..engine.nu())
+                .map(|i| 0.15 * ((i as f32) * 0.4).cos())
+                .collect();
+
+            let shift_x = 120.0_f32;
+            let shift_y = -85.0_f32;
+            let mut q_far = q_origin.clone();
+            q_far[0] += shift_x;
+            q_far[1] += shift_y;
+
+            let make_state = |q: Vec<f32>| State {
+                qpos: Tensor::from_data(TensorData::new(q, [n, engine.nq()]), &device),
+                qvel: Tensor::from_data(TensorData::new(v_init.clone(), [n, engine.nv()]), &device),
+                warm: Tensor::zeros([n, engine.nv()], &device),
+            };
+            let ctrl = Tensor::from_data(TensorData::new(ctrl_v, [n, engine.nu()]), &device);
+
+            let (next0, tape0) = engine.step(&make_state(q_origin), &ctrl, &domain).unwrap();
+            let (next1, tape1) = engine.step(&make_state(q_far), &ctrl, &domain).unwrap();
+
+            let q0 = to_vec(next0.qpos);
+            let mut q1 = to_vec(next1.qpos);
+            q1[0] -= shift_x;
+            q1[1] -= shift_y;
+            let v0 = to_vec(next0.qvel);
+            let v1 = to_vec(next1.qvel);
+
+            let max_dq = q0
+                .iter()
+                .zip(q1.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let max_dv = v0
+                .iter()
+                .zip(v1.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_dq < 1e-4 && max_dv < 2e-3,
+                "[{case_name}] forward step must be translation-invariant at (120, -85): max_dq={max_dq}, max_dv={max_dv}"
+            );
+
+            let cot_q_v: Vec<f32> = (0..engine.nq())
+                .map(|i| ((i as f32) * 0.31).sin() * 0.1)
+                .collect();
+            let cot_v_v: Vec<f32> = (0..engine.nv())
+                .map(|i| ((i as f32) * 0.47).cos() * 0.1)
+                .collect();
+            let cot_q = Tensor::from_data(TensorData::new(cot_q_v, [n, engine.nq()]), &device);
+            let cot_v = Tensor::from_data(TensorData::new(cot_v_v, [n, engine.nv()]), &device);
+
+            let (dq0, dv0, du0) = engine.vjp(&tape0, &domain, &cot_q, &cot_v).unwrap();
+            let (dq1, dv1, du1) = engine.vjp(&tape1, &domain, &cot_q, &cot_v).unwrap();
+            for (name, a, b) in [
+                ("d_qpos", to_vec(dq0.clone()), to_vec(dq1.clone())),
+                ("d_qvel", to_vec(dv0.clone()), to_vec(dv1.clone())),
+                ("d_ctrl", to_vec(du0.clone()), to_vec(du1.clone())),
+            ] {
+                let max_diff = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f32, f32::max);
+                let scale = a.iter().map(|x| x.abs()).fold(1.0_f32, f32::max);
+                assert!(
+                    max_diff / scale < 1e-3,
+                    "[{case_name}] VJP {name} must be translation-invariant at (120, -85): max_diff={max_diff}, scale={scale}"
+                );
+            }
+
+            // Also verify VJP (d_qpos, d_qvel, d_ctrl) against central finite differences at (120, -85)!
+            let dq1_v = to_vec(dq1);
+            let dv1_v = to_vec(dv1);
+            let du1_v = to_vec(du1);
+            let eps = 1e-3_f32;
+            let eval_loss = |q: Vec<f32>, v: Vec<f32>, u: Vec<f32>| -> f32 {
+                let st = State {
+                    qpos: Tensor::from_data(TensorData::new(q, [n, engine.nq()]), &device),
+                    qvel: Tensor::from_data(TensorData::new(v, [n, engine.nv()]), &device),
+                    warm: Tensor::zeros([n, engine.nv()], &device),
+                };
+                let ct = Tensor::from_data(TensorData::new(u, [n, engine.nu()]), &device);
+                let out = engine.forward(&st, &ct, &domain).unwrap();
+                let oq = to_vec(out.qpos);
+                let ov = to_vec(out.qvel);
+                let cq = to_vec(cot_q.clone());
+                let cv = to_vec(cot_v.clone());
+                cq.iter().zip(oq.iter()).map(|(a, b)| a * b).sum::<f32>()
+                    + cv.iter().zip(ov.iter()).map(|(a, b)| a * b).sum::<f32>()
+            };
+            let dir_q: Vec<f32> = (0..engine.nq())
+                .map(|i| {
+                    if (3..7).contains(&i) {
+                        0.0
+                    } else {
+                        ((i as f32) * 0.53 + 0.2).cos()
+                    }
+                })
+                .collect();
+            let dir_v: Vec<f32> = (0..engine.nv())
+                .map(|i| ((i as f32) * 0.71 - 0.1).sin())
+                .collect();
+            let dir_u: Vec<f32> = (0..engine.nu())
+                .map(|i| ((i as f32) * 0.37 + 0.3).cos())
+                .collect();
+            let u_base = to_vec(ctrl.clone());
+            let q_far_base = {
+                let mut qf = to_vec(base.qpos.clone());
+                qf[3] = 0.9994;
+                qf[4] = 0.004;
+                qf[5] = 0.026;
+                qf[6] = -0.022;
+                qf[0] += shift_x;
+                qf[1] += shift_y;
+                qf
+            };
+            let fd_q = (eval_loss(
+                q_far_base
+                    .iter()
+                    .zip(&dir_q)
+                    .map(|(a, d)| a + eps * d)
+                    .collect(),
+                v_init.clone(),
+                u_base.clone(),
+            ) - eval_loss(
+                q_far_base
+                    .iter()
+                    .zip(&dir_q)
+                    .map(|(a, d)| a - eps * d)
+                    .collect(),
+                v_init.clone(),
+                u_base.clone(),
+            )) / (2.0 * eps);
+            let adj_q: f32 = dq1_v.iter().zip(&dir_q).map(|(g, d)| g * d).sum();
+
+            let fd_v = (eval_loss(
+                q_far_base.clone(),
+                v_init
+                    .iter()
+                    .zip(&dir_v)
+                    .map(|(a, d)| a + eps * d)
+                    .collect(),
+                u_base.clone(),
+            ) - eval_loss(
+                q_far_base.clone(),
+                v_init
+                    .iter()
+                    .zip(&dir_v)
+                    .map(|(a, d)| a - eps * d)
+                    .collect(),
+                u_base.clone(),
+            )) / (2.0 * eps);
+            let adj_v: f32 = dv1_v.iter().zip(&dir_v).map(|(g, d)| g * d).sum();
+
+            let fd_u = (eval_loss(
+                q_far_base.clone(),
+                v_init.clone(),
+                u_base
+                    .iter()
+                    .zip(&dir_u)
+                    .map(|(a, d)| a + eps * d)
+                    .collect(),
+            ) - eval_loss(
+                q_far_base.clone(),
+                v_init.clone(),
+                u_base
+                    .iter()
+                    .zip(&dir_u)
+                    .map(|(a, d)| a - eps * d)
+                    .collect(),
+            )) / (2.0 * eps);
+            let adj_u: f32 = du1_v.iter().zip(&dir_u).map(|(g, d)| g * d).sum();
+
+            for (gname, adj, fd) in [
+                ("d_qpos", adj_q, fd_q),
+                ("d_qvel", adj_v, fd_v),
+                ("d_ctrl", adj_u, fd_u),
+            ] {
+                let rel = (adj - fd).abs() / fd.abs().max(1.0);
+                eprintln!("  [{case_name}] FD check {gname}: adj={adj:.6} fd={fd:.6} rel={rel:.6}");
+                assert!(
+                    rel < 0.05,
+                    "[{case_name}] VJP {gname} mismatch vs central FD at (120,-85): adj={adj} fd={fd} rel={rel}"
+                );
+            }
         }
     }
 }
