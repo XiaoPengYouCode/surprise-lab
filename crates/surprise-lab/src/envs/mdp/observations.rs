@@ -53,6 +53,14 @@ pub const FUNC_IMU_ANG_VEL: &str = "lab::imu_ang_vel";
 pub const FUNC_IMU_PROJECTED_GRAVITY: &str = "lab::imu_projected_gravity";
 pub const FUNC_RAY_CASTER_DISTANCES: &str = "lab::ray_caster_distances";
 pub const FUNC_RAY_CASTER_CAMERA_DEPTH: &str = "lab::ray_caster_camera_depth";
+/// Registry function ID for batched RGB image observation (`[N, H*W*3]`, shape `[H, W, 3]`).
+pub const FUNC_TILED_CAMERA_RGB: &str = "lab::tiled_camera_rgb";
+/// Registry function ID for batched depth image observation (`[N, H*W]`, shape `[H, W]`).
+pub const FUNC_TILED_CAMERA_DEPTH: &str = "lab::tiled_camera_depth";
+/// Registry function ID for batched semantic segmentation IDs (`[N, H*W]`, shape `[H, W, 1]`).
+pub const FUNC_TILED_CAMERA_SEMANTIC: &str = "lab::tiled_camera_semantic";
+/// Registry function ID for batched instance segmentation IDs (`[N, H*W]`, shape `[H, W, 1]`).
+pub const FUNC_TILED_CAMERA_INSTANCE: &str = "lab::tiled_camera_instance";
 /// Registry function ID for target frame positions relative to source (`[N, M * 3]`).
 pub const FUNC_FRAME_POS_SOURCE: &str = "lab::frame_pos_source";
 /// Registry function ID for target frame quaternions relative to source (`[N, M * 4]`).
@@ -461,6 +469,53 @@ pub fn rigid_object_ang_vel_b(name: impl Into<String>, object: impl Into<String>
         name,
         FUNC_RIGID_OBJECT_ANG_VEL_B,
         serde_json::json!({ "object": object.into() }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::tiled_camera_rgb"` (`[N, H*W*3]`, shape `[H, W, 3]`).
+#[must_use]
+pub fn tiled_camera_rgb(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_TILED_CAMERA_RGB,
+        serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::tiled_camera_depth"` (`[N, H*W]`, shape `[H, W]`).
+#[must_use]
+pub fn tiled_camera_depth(
+    name: impl Into<String>,
+    sensor: Option<String>,
+    use_distance_to_camera: bool,
+) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_TILED_CAMERA_DEPTH,
+        serde_json::json!({
+            "sensor": sensor,
+            "use_distance_to_camera": use_distance_to_camera,
+        }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::tiled_camera_semantic"` (`[N, H*W]`, shape `[H, W, 1]`).
+#[must_use]
+pub fn tiled_camera_semantic(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_TILED_CAMERA_SEMANTIC,
+        serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::tiled_camera_instance"` (`[N, H*W]`, shape `[H, W, 1]`).
+#[must_use]
+pub fn tiled_camera_instance(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_TILED_CAMERA_INSTANCE,
+        serde_json::json!({ "sensor": sensor }),
     )
 }
 
@@ -1098,6 +1153,246 @@ pub(crate) fn register_terms() {
                     name: p.sensor.unwrap_or_else(|| "ray_caster_camera".into()),
                 })?;
             Ok((vec![h, w], crate::envs::vec_env::ObsModality::DepthImage))
+        }),
+    );
+
+    crate::managers::term_registry::register_obs_term_with_shape(
+        FUNC_TILED_CAMERA_RGB,
+        ObsFactory {
+            validate: |raw| {
+                let p: SensorRefParams = parse_params(FUNC_TILED_CAMERA_RGB, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_TILED_CAMERA_RGB,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: SensorRefParams = parse_params(FUNC_TILED_CAMERA_RGB, raw)?;
+                let (sensor, meta) = ctx.require_tiled_camera(p.sensor.as_deref())?;
+                if !meta.has_rgb {
+                    return Err(Error::Invalid(format!(
+                        "tiled_camera `{sensor}` does not enable `rgb` required by `{FUNC_TILED_CAMERA_RGB}`"
+                    )));
+                }
+                let [h, w] = meta.image_shape;
+                let dim = h * w * 3;
+                Ok((
+                    Arc::new(move |view| {
+                        let cam = view.tiled_camera(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_TILED_CAMERA_RGB,
+                            }
+                        })?;
+                        let rgb = cam
+                            .rgb
+                            .as_ref()
+                            .ok_or_else(|| Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_TILED_CAMERA_RGB,
+                            })?;
+                        let [n, h, w, c] = rgb.dims();
+                        Ok(rgb.clone().reshape([n, h * w * c]))
+                    }),
+                    dim,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+        Arc::new(|ctx, raw| {
+            let p: SensorRefParams = parse_params(FUNC_TILED_CAMERA_RGB, raw)?;
+            let [h, w] = ctx
+                .scene
+                .tiled_camera_shape(p.sensor.as_deref())
+                .ok_or_else(|| Error::UnknownSensor {
+                    kind: "tiled_camera sensor",
+                    name: p.sensor.unwrap_or_else(|| "tiled_camera".into()),
+                })?;
+            Ok((vec![h, w, 3], crate::envs::vec_env::ObsModality::RgbImage))
+        }),
+    );
+
+    crate::managers::term_registry::register_obs_term_with_shape(
+        FUNC_TILED_CAMERA_DEPTH,
+        ObsFactory {
+            validate: |raw| {
+                let p: RayCasterCameraDepthParams = parse_params(FUNC_TILED_CAMERA_DEPTH, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_TILED_CAMERA_DEPTH,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: RayCasterCameraDepthParams = parse_params(FUNC_TILED_CAMERA_DEPTH, raw)?;
+                let (sensor, meta) = ctx.require_tiled_camera(p.sensor.as_deref())?;
+                if !meta.has_depth(p.use_distance_to_camera) {
+                    let modality = if p.use_distance_to_camera {
+                        "distance_to_camera"
+                    } else {
+                        "distance_to_image_plane or distance_to_camera"
+                    };
+                    return Err(Error::Invalid(format!(
+                        "tiled_camera `{sensor}` does not enable {modality} required by `{FUNC_TILED_CAMERA_DEPTH}`"
+                    )));
+                }
+                let [h, w] = meta.image_shape;
+                let dim = h * w;
+                let use_dist_to_cam = p.use_distance_to_camera;
+                Ok((
+                    Arc::new(move |view| {
+                        let cam = view.tiled_camera(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_TILED_CAMERA_DEPTH,
+                            }
+                        })?;
+                        let depth = if use_dist_to_cam {
+                            cam.distance_to_camera.as_ref()
+                        } else {
+                            cam.depth()
+                        }
+                        .ok_or_else(|| Error::MissingSensorReading {
+                            sensor: sensor.clone(),
+                            consumer: FUNC_TILED_CAMERA_DEPTH,
+                        })?;
+                        let [n, h, w, _] = depth.dims();
+                        Ok(depth.clone().reshape([n, h * w]))
+                    }),
+                    dim,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+        Arc::new(|ctx, raw| {
+            let p: RayCasterCameraDepthParams = parse_params(FUNC_TILED_CAMERA_DEPTH, raw)?;
+            let [h, w] = ctx
+                .scene
+                .tiled_camera_shape(p.sensor.as_deref())
+                .ok_or_else(|| Error::UnknownSensor {
+                    kind: "tiled_camera sensor",
+                    name: p.sensor.unwrap_or_else(|| "tiled_camera".into()),
+                })?;
+            Ok((vec![h, w], crate::envs::vec_env::ObsModality::DepthImage))
+        }),
+    );
+
+    crate::managers::term_registry::register_obs_term_with_shape(
+        FUNC_TILED_CAMERA_SEMANTIC,
+        ObsFactory {
+            validate: |raw| {
+                let p: SensorRefParams = parse_params(FUNC_TILED_CAMERA_SEMANTIC, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_TILED_CAMERA_SEMANTIC,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: SensorRefParams = parse_params(FUNC_TILED_CAMERA_SEMANTIC, raw)?;
+                let (sensor, meta) = ctx.require_tiled_camera(p.sensor.as_deref())?;
+                if !meta.has_semantic {
+                    return Err(Error::Invalid(format!(
+                        "tiled_camera `{sensor}` does not enable `semantic_segmentation` required by `{FUNC_TILED_CAMERA_SEMANTIC}`"
+                    )));
+                }
+                let [h, w] = meta.image_shape;
+                let dim = h * w;
+                Ok((
+                    Arc::new(move |view| {
+                        let cam = view.tiled_camera(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_TILED_CAMERA_SEMANTIC,
+                            }
+                        })?;
+                        let sem = cam.semantic_segmentation.as_ref().ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_TILED_CAMERA_SEMANTIC,
+                            }
+                        })?;
+                        let [n, h, w, _] = sem.dims();
+                        Ok(sem.clone().float().reshape([n, h * w]))
+                    }),
+                    dim,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+        Arc::new(|ctx, raw| {
+            let p: SensorRefParams = parse_params(FUNC_TILED_CAMERA_SEMANTIC, raw)?;
+            let [h, w] = ctx
+                .scene
+                .tiled_camera_shape(p.sensor.as_deref())
+                .ok_or_else(|| Error::UnknownSensor {
+                    kind: "tiled_camera sensor",
+                    name: p.sensor.unwrap_or_else(|| "tiled_camera".into()),
+                })?;
+            Ok((
+                vec![h, w, 1],
+                crate::envs::vec_env::ObsModality::SemanticSegmentation,
+            ))
+        }),
+    );
+
+    crate::managers::term_registry::register_obs_term_with_shape(
+        FUNC_TILED_CAMERA_INSTANCE,
+        ObsFactory {
+            validate: |raw| {
+                let p: SensorRefParams = parse_params(FUNC_TILED_CAMERA_INSTANCE, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_TILED_CAMERA_INSTANCE,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: SensorRefParams = parse_params(FUNC_TILED_CAMERA_INSTANCE, raw)?;
+                let (sensor, meta) = ctx.require_tiled_camera(p.sensor.as_deref())?;
+                if !meta.has_instance {
+                    return Err(Error::Invalid(format!(
+                        "tiled_camera `{sensor}` does not enable `instance_segmentation` required by `{FUNC_TILED_CAMERA_INSTANCE}`"
+                    )));
+                }
+                let [h, w] = meta.image_shape;
+                let dim = h * w;
+                Ok((
+                    Arc::new(move |view| {
+                        let cam = view.tiled_camera(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_TILED_CAMERA_INSTANCE,
+                            }
+                        })?;
+                        let inst = cam.instance_segmentation.as_ref().ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_TILED_CAMERA_INSTANCE,
+                            }
+                        })?;
+                        let [n, h, w, _] = inst.dims();
+                        Ok(inst.clone().float().reshape([n, h * w]))
+                    }),
+                    dim,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+        Arc::new(|ctx, raw| {
+            let p: SensorRefParams = parse_params(FUNC_TILED_CAMERA_INSTANCE, raw)?;
+            let [h, w] = ctx
+                .scene
+                .tiled_camera_shape(p.sensor.as_deref())
+                .ok_or_else(|| Error::UnknownSensor {
+                    kind: "tiled_camera sensor",
+                    name: p.sensor.unwrap_or_else(|| "tiled_camera".into()),
+                })?;
+            Ok((
+                vec![h, w, 1],
+                crate::envs::vec_env::ObsModality::InstanceSegmentation,
+            ))
         }),
     );
 

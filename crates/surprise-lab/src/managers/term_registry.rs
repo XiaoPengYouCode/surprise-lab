@@ -16,7 +16,7 @@ use crate::managers::observation_manager::FusedObsEvaluator;
 use crate::managers::reward_manager::{FusedRewardEvaluator, RewardFn};
 use crate::managers::termination_manager::TerminationFn;
 use crate::scene::InteractiveScene;
-use crate::sensors::{ContactSensorMeta, ImuSensorMeta, RayCasterCameraMeta};
+use crate::sensors::{ContactSensorMeta, ImuSensorMeta, RayCasterCameraMeta, TiledCameraMeta};
 use crate::terrains::TerrainSampler;
 use burn::tensor::{Device, Tensor};
 use serde::de::DeserializeOwned;
@@ -247,6 +247,19 @@ impl<'a> CompileContext<'a> {
                 kind: "ray_caster_camera sensor",
                 name: sensor.unwrap_or("ray_caster_camera").to_owned(),
             })?;
+        self.record_sensor(name);
+        Ok((name.to_owned(), meta))
+    }
+
+    /// Resolves and records a required tiled camera sensor.
+    pub fn require_tiled_camera(&self, sensor: Option<&str>) -> Result<(String, TiledCameraMeta)> {
+        let (name, meta) =
+            self.scene
+                .resolve_tiled_camera(sensor)
+                .ok_or_else(|| Error::UnknownSensor {
+                    kind: "tiled_camera sensor",
+                    name: sensor.unwrap_or("tiled_camera").to_owned(),
+                })?;
         self.record_sensor(name);
         Ok((name.to_owned(), meta))
     }

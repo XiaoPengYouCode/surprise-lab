@@ -11,7 +11,7 @@
 use crate::assets::Model;
 use crate::sensors::{
     ContactBodyFilter, ContactSensorCfg, FrameTransformerCfg, ImuCfg, RayCasterCameraCfg,
-    RayCasterCfg, SensorCfg, SensorEntryCfg,
+    RayCasterCfg, SensorCfg, SensorEntryCfg, TiledCameraCfg,
 };
 use crate::terrains::TerrainCfg;
 use crate::{Error, Result};
@@ -530,6 +530,16 @@ impl InteractiveSceneCfg {
         self.upsert_sensor(SensorEntryCfg {
             name: name.into(),
             cfg: SensorCfg::FrameTransformer(cfg),
+        });
+        self
+    }
+
+    /// Upserts a named batched Metal/Burn [`crate::sensors::TiledCamera`].
+    #[must_use]
+    pub fn with_tiled_camera(mut self, name: impl Into<String>, cfg: TiledCameraCfg) -> Self {
+        self.upsert_sensor(SensorEntryCfg {
+            name: name.into(),
+            cfg: SensorCfg::TiledCamera(cfg),
         });
         self
     }

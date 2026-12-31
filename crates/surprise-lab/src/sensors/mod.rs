@@ -1,16 +1,23 @@
 //! Physics and ray-based sensor primitives and the unified [`Sensor`] trait.
 //!
+//! - [`camera`]: Batched Metal/Burn multi-modal [`TiledCamera`] (RGB, depth, normals, segmentation).
 //! - [`contact_sensor`]: Normal contact force, binary mask, and ground/air timers.
 //! - [`frame_transformer`]: Differentiable SE(3) relative frame transforms between bodies.
 //! - [`imu`]: Differentiable virtual IMU with bias, noise, and step delay.
 //! - [`ray_caster`]: 3D [`RayCaster`], [`RayCasterCamera`], and ray patterns.
 
+pub mod camera;
 mod common;
 pub mod contact_sensor;
 pub mod frame_transformer;
 pub mod imu;
 pub mod ray_caster;
 
+pub use camera::{
+    SEMANTIC_BACKGROUND, SEMANTIC_DYNAMIC_OBJECT, SEMANTIC_ROBOT, SEMANTIC_STATIC_OBJECT,
+    SEMANTIC_TERRAIN, TiledCamera, TiledCameraCfg, TiledCameraData, TiledCameraModality,
+    TiledCameraShadingCfg, TiledCameraState,
+};
 pub use common::{CameraOffsetCfg, OffsetCfg};
 pub use contact_sensor::{ContactBodyFilter, ContactSensor, ContactSensorCfg, ContactSensorData};
 pub use frame_transformer::{
@@ -42,6 +49,7 @@ pub enum SensorCfg {
     Imu(ImuCfg),
     RayCaster(RayCasterCfg),
     RayCasterCamera(RayCasterCameraCfg),
+    TiledCamera(TiledCameraCfg),
 }
 
 impl SensorCfg {
@@ -52,6 +60,7 @@ impl SensorCfg {
             Self::Imu(cfg) => cfg.validate(),
             Self::RayCaster(cfg) => cfg.validate(),
             Self::RayCasterCamera(cfg) => cfg.validate(),
+            Self::TiledCamera(cfg) => cfg.validate(),
         }
     }
 
@@ -63,6 +72,7 @@ impl SensorCfg {
             Self::Imu(_) => "imu",
             Self::RayCaster(_) => "ray_caster",
             Self::RayCasterCamera(_) => "ray_caster_camera",
+            Self::TiledCamera(_) => "tiled_camera",
         }
     }
 }
@@ -83,6 +93,7 @@ pub enum SensorData {
     Imu(Box<ImuData>),
     RayCaster(Box<RayCasterData>),
     RayCasterCamera(Box<RayCasterCameraData>),
+    TiledCamera(Box<TiledCameraData>),
 }
 
 impl SensorData {
@@ -112,6 +123,11 @@ impl SensorData {
     }
 
     #[must_use]
+    pub fn tiled_camera(data: TiledCameraData) -> Self {
+        Self::TiledCamera(Box::new(data))
+    }
+
+    #[must_use]
     pub fn detached(&self) -> Self {
         match self {
             Self::Contact(d) => Self::Contact(Box::new(d.detached())),
@@ -119,6 +135,7 @@ impl SensorData {
             Self::Imu(d) => Self::Imu(Box::new(d.detached())),
             Self::RayCaster(d) => Self::RayCaster(Box::new(d.detached())),
             Self::RayCasterCamera(d) => Self::RayCasterCamera(Box::new(d.detached())),
+            Self::TiledCamera(d) => Self::TiledCamera(Box::new(d.detached())),
         }
     }
 
@@ -135,6 +152,9 @@ impl SensorData {
             }
             (Self::RayCasterCamera(c), Self::RayCasterCamera(r)) => {
                 Self::RayCasterCamera(Box::new(c.splice(mask, r)))
+            }
+            (Self::TiledCamera(c), Self::TiledCamera(r)) => {
+                Self::TiledCamera(Box::new(c.splice(mask, mask_2d, r)))
             }
             (other, _) => other,
         }
@@ -155,6 +175,9 @@ impl SensorData {
             }
             (Self::RayCasterCamera(c), Self::RayCasterCamera(r)) => {
                 Self::RayCasterCamera(Box::new(c.merge_subset(r, gather_idx)))
+            }
+            (Self::TiledCamera(c), Self::TiledCamera(r)) => {
+                Self::TiledCamera(Box::new(c.merge_subset(r, gather_idx)))
             }
             (other, _) => other,
         }
@@ -199,6 +222,14 @@ impl SensorData {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub fn as_tiled_camera(&self) -> Option<&TiledCameraData> {
+        match self {
+            Self::TiledCamera(d) => Some(d),
+            _ => None,
+        }
+    }
 }
 
 /// Typed per-world internal state owned by a [`Sensor`].
@@ -209,6 +240,7 @@ pub enum SensorState {
     Imu(Box<ImuState>),
     RayCaster(Box<RayCasterState>),
     RayCasterCamera(Box<RayCasterCameraState>),
+    TiledCamera(TiledCameraState),
 }
 
 impl SensorState {
@@ -228,12 +260,18 @@ impl SensorState {
     }
 
     #[must_use]
+    pub fn tiled_camera(state: TiledCameraState) -> Self {
+        Self::TiledCamera(state)
+    }
+
+    #[must_use]
     pub fn detached(&self) -> Self {
         match self {
             Self::None => Self::None,
             Self::Imu(s) => Self::Imu(Box::new(s.detached())),
             Self::RayCaster(s) => Self::RayCaster(Box::new(s.detached())),
             Self::RayCasterCamera(s) => Self::RayCasterCamera(Box::new(s.detached())),
+            Self::TiledCamera(s) => Self::TiledCamera(*s),
         }
     }
 
@@ -304,6 +342,14 @@ impl SensorState {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub fn as_tiled_camera(&self) -> Option<&TiledCameraState> {
+        match self {
+            Self::TiledCamera(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 /// Static metadata exposed by a compiled [`ContactSensor`].
@@ -338,6 +384,29 @@ impl RayCasterCameraMeta {
     }
 }
 
+/// Static metadata exposed by a compiled [`TiledCamera`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TiledCameraMeta {
+    pub image_shape: [usize; 2],
+    pub has_rgb: bool,
+    pub has_image_plane_depth: bool,
+    pub has_camera_depth: bool,
+    pub has_normals: bool,
+    pub has_semantic: bool,
+    pub has_instance: bool,
+}
+
+impl TiledCameraMeta {
+    #[must_use]
+    pub fn has_depth(&self, use_distance_to_camera: bool) -> bool {
+        if use_distance_to_camera {
+            self.has_camera_depth
+        } else {
+            self.has_image_plane_depth || self.has_camera_depth
+        }
+    }
+}
+
 /// Unified static metadata enum exposed by every compiled [`Sensor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -347,6 +416,7 @@ pub enum SensorMeta {
     Imu(ImuSensorMeta),
     RayCaster { num_rays: usize },
     RayCasterCamera(RayCasterCameraMeta),
+    TiledCamera(TiledCameraMeta),
 }
 
 impl SensorMeta {
@@ -386,6 +456,14 @@ impl SensorMeta {
     pub fn as_ray_caster_camera(self) -> Option<RayCasterCameraMeta> {
         match self {
             Self::RayCasterCamera(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_tiled_camera(self) -> Option<TiledCameraMeta> {
+        match self {
+            Self::TiledCamera(m) => Some(m),
             _ => None,
         }
     }

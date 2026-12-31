@@ -14,7 +14,7 @@ use crate::managers::curriculum_cfg::{CurriculumManagerCfg, CurriculumTerm};
 use crate::managers::metrics_cfg::MetricsManagerCfg;
 use crate::managers::term_registry;
 use crate::scene::{InteractiveSceneCfg, SceneEntityCfg};
-use crate::sensors::{CameraDataType, ContactBodyFilter, SensorCfg};
+use crate::sensors::{CameraDataType, ContactBodyFilter, SensorCfg, TiledCameraModality};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -1596,6 +1596,7 @@ impl ManagerBasedRlEnvCfg {
                 ExpectedSensorKind::Imu => "imu sensor",
                 ExpectedSensorKind::RayCaster => "ray_caster sensor",
                 ExpectedSensorKind::RayCasterCamera { .. } => "ray_caster_camera sensor",
+                ExpectedSensorKind::TiledCamera { .. } => "tiled_camera sensor",
             };
             return Err(Error::UnknownSensor {
                 kind,
@@ -1644,6 +1645,25 @@ impl ManagerBasedRlEnvCfg {
                 }
                 Ok(())
             }
+            (ExpectedSensorKind::TiledCamera { required }, SensorCfg::TiledCamera(cam_cfg)) => {
+                let ok = match required {
+                    TiledCameraModality::DistanceToImagePlane => {
+                        cam_cfg
+                            .data_types
+                            .contains(&TiledCameraModality::DistanceToImagePlane)
+                            || cam_cfg
+                                .data_types
+                                .contains(&TiledCameraModality::DistanceToCamera)
+                    }
+                    other => cam_cfg.data_types.contains(&other),
+                };
+                if !ok {
+                    return Err(Error::Invalid(format!(
+                        "{consumer_label} requires tiled_camera `{sensor_name}` to enable modality `{required:?}`"
+                    )));
+                }
+                Ok(())
+            }
             (ExpectedSensorKind::FrameTransformer, SensorCfg::FrameTransformer(_))
             | (ExpectedSensorKind::Imu, SensorCfg::Imu(_))
             | (ExpectedSensorKind::RayCaster, SensorCfg::RayCaster(_)) => Ok(()),
@@ -1654,6 +1674,7 @@ impl ManagerBasedRlEnvCfg {
                     ExpectedSensorKind::Imu => "imu",
                     ExpectedSensorKind::RayCaster => "ray_caster",
                     ExpectedSensorKind::RayCasterCamera { .. } => "ray_caster_camera",
+                    ExpectedSensorKind::TiledCamera { .. } => "tiled_camera",
                 };
                 let actual_label = actual.kind_label();
                 Err(Error::InvalidConfig {
@@ -1707,6 +1728,35 @@ impl ManagerBasedRlEnvCfg {
                             .unwrap_or(false);
                         Some(ExpectedSensorKind::RayCasterCamera {
                             require_distance_to_camera,
+                        })
+                    }
+                    mdp::observations::FUNC_TILED_CAMERA_RGB => {
+                        Some(ExpectedSensorKind::TiledCamera {
+                            required: TiledCameraModality::Rgb,
+                        })
+                    }
+                    mdp::observations::FUNC_TILED_CAMERA_DEPTH => {
+                        let use_dist_to_cam = term
+                            .params
+                            .get("use_distance_to_camera")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        Some(ExpectedSensorKind::TiledCamera {
+                            required: if use_dist_to_cam {
+                                TiledCameraModality::DistanceToCamera
+                            } else {
+                                TiledCameraModality::DistanceToImagePlane
+                            },
+                        })
+                    }
+                    mdp::observations::FUNC_TILED_CAMERA_SEMANTIC => {
+                        Some(ExpectedSensorKind::TiledCamera {
+                            required: TiledCameraModality::SemanticSegmentation,
+                        })
+                    }
+                    mdp::observations::FUNC_TILED_CAMERA_INSTANCE => {
+                        Some(ExpectedSensorKind::TiledCamera {
+                            required: TiledCameraModality::InstanceSegmentation,
                         })
                     }
                     _ => None,
@@ -1781,4 +1831,5 @@ enum ExpectedSensorKind {
     Imu,
     RayCaster,
     RayCasterCamera { require_distance_to_camera: bool },
+    TiledCamera { required: TiledCameraModality },
 }

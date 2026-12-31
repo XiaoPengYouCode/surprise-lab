@@ -16,7 +16,7 @@ use crate::sensors::{
     ContactSensor, ContactSensorData, ContactSensorMeta, FrameRigidBinding, FrameTransformer,
     FrameTransformerData, Imu, ImuData, ImuSensorMeta, RayCaster, RayCasterCamera,
     RayCasterCameraData, RayCasterCameraMeta, RayCasterData, Sensor, SensorCfg, SensorData,
-    SensorMeta, SensorState, SensorStepCtx,
+    SensorMeta, SensorState, SensorStepCtx, TiledCamera, TiledCameraData, TiledCameraMeta,
 };
 use crate::terrains::{GeneratedTerrain, TerrainSampler};
 use crate::utils::BodyPoseKinematics;
@@ -127,6 +127,17 @@ impl SceneData {
             name,
             "ray_caster_camera",
             SensorData::as_ray_caster_camera,
+        )
+    }
+
+    /// Looks up a named tiled camera data payload, or falls back to `"tiled_camera"` / first.
+    #[must_use]
+    pub fn tiled_camera(&self, name: Option<&str>) -> Option<&TiledCameraData> {
+        lookup_typed(
+            &self.sensors,
+            name,
+            "tiled_camera",
+            SensorData::as_tiled_camera,
         )
     }
 }
@@ -277,12 +288,13 @@ impl InteractiveScene {
         let needs_rc = cfg.sensors.iter().any(|s| {
             matches!(
                 s.cfg,
-                SensorCfg::RayCaster(_) | SensorCfg::RayCasterCamera(_)
+                SensorCfg::RayCaster(_) | SensorCfg::RayCasterCamera(_) | SensorCfg::TiledCamera(_)
             )
         });
         let any_sensor_needs_dynamic = cfg.sensors.iter().any(|s| match &s.cfg {
             SensorCfg::RayCaster(c) => c.target.includes_robot(),
             SensorCfg::RayCasterCamera(c) => c.target.includes_robot(),
+            SensorCfg::TiledCamera(c) => c.target.includes_robot(),
             _ => false,
         });
         let has_dynamic_geoms =
@@ -368,6 +380,19 @@ impl InteractiveScene {
                         Error::Invalid("missing scene render context for ray_caster_camera".into())
                     })?;
                     Box::new(RayCasterCamera::compile(
+                        &entry.name,
+                        cam_cfg,
+                        model,
+                        Arc::clone(rc),
+                        control_dt,
+                        device,
+                    )?)
+                }
+                SensorCfg::TiledCamera(cam_cfg) => {
+                    let rc = render_context.as_ref().ok_or_else(|| {
+                        Error::Invalid("missing scene render context for tiled_camera".into())
+                    })?;
+                    Box::new(TiledCamera::compile(
                         &entry.name,
                         cam_cfg,
                         model,
@@ -845,6 +870,12 @@ impl InteractiveScene {
         self.resolve_sensor_entry(name, "ray_caster_camera", SensorMeta::as_ray_caster_camera)
     }
 
+    /// Resolves a tiled camera by explicit name or default (`"tiled_camera"` / first).
+    #[must_use]
+    pub fn resolve_tiled_camera(&self, name: Option<&str>) -> Option<(&str, TiledCameraMeta)> {
+        self.resolve_sensor_entry(name, "tiled_camera", SensorMeta::as_tiled_camera)
+    }
+
     /// Retains only sensors whose canonical names are present in `active`, pruning dead sensors
     /// and releasing GPU resources (`render_context`, `body_kinematics`) that are no longer
     /// referenced by any surviving sensor.
@@ -856,7 +887,9 @@ impl InteractiveScene {
         let has_ray_sensor = self.sensors.values().any(|s| {
             matches!(
                 s.meta(),
-                SensorMeta::RayCaster { .. } | SensorMeta::RayCasterCamera(_)
+                SensorMeta::RayCaster { .. }
+                    | SensorMeta::RayCasterCamera(_)
+                    | SensorMeta::TiledCamera(_)
             )
         });
         if !has_ray_sensor {
@@ -954,6 +987,18 @@ impl InteractiveScene {
     ) -> bool {
         self.lookup_sensor(name, "ray_caster_camera", SensorMeta::as_ray_caster_camera)
             .is_some_and(|m| m.has_depth(use_distance_to_camera))
+    }
+
+    #[must_use]
+    pub fn has_tiled_camera(&self, name: Option<&str>) -> bool {
+        self.lookup_sensor(name, "tiled_camera", SensorMeta::as_tiled_camera)
+            .is_some()
+    }
+
+    #[must_use]
+    pub fn tiled_camera_shape(&self, name: Option<&str>) -> Option<[usize; 2]> {
+        self.lookup_sensor(name, "tiled_camera", SensorMeta::as_tiled_camera)
+            .map(|m| m.image_shape)
     }
 
     /// True when at least one differentiable kinematic sensor is compiled in the scene.
@@ -2445,6 +2490,257 @@ mod tests {
         );
         let pat_scene = InteractiveScene::compile(&pat_cfg, &model, None, None, 0.02, &device)?;
         assert_eq!(pat_scene.frame_transformer_num_targets(Some("ankles")), 2);
+        Ok(())
+    }
+
+    fn run_tiled_camera_multimodal_check(device: &Device) -> TestResult {
+        use crate::envs::mdp::observations::{
+            FUNC_TILED_CAMERA_DEPTH, FUNC_TILED_CAMERA_INSTANCE, FUNC_TILED_CAMERA_RGB,
+            FUNC_TILED_CAMERA_SEMANTIC,
+        };
+        use crate::envs::vec_env::ObsModality;
+        use crate::managers::action_cfg::ActionManagerCfg;
+        use crate::managers::action_manager::ActionManager;
+        use crate::managers::command_manager::CommandManager;
+        use crate::managers::term_registry::{CompileContext, SensorUsage, compile_obs_term_full};
+        use crate::scene::RigidObjectCfg;
+        use crate::sensors::{
+            CameraConvention, CameraOffsetCfg, PinholeCameraPatternCfg, RayCasterTarget,
+            SEMANTIC_BACKGROUND, SEMANTIC_DYNAMIC_OBJECT, SEMANTIC_STATIC_OBJECT, SEMANTIC_TERRAIN,
+            TiledCameraCfg, TiledCameraData, TiledCameraModality,
+        };
+
+        let model = Model::new()?;
+        // Forward-looking pinhole camera mounted on root looking along +X (World convention).
+        let mut cam_cfg = TiledCameraCfg {
+            pattern: PinholeCameraPatternCfg {
+                width: 9,
+                height: 7,
+                focal_length: 24.0,
+                horizontal_aperture: 24.0,
+                vertical_aperture: None,
+                horizontal_aperture_offset: 0.0,
+                vertical_aperture_offset: 0.0,
+            },
+            offset: CameraOffsetCfg {
+                pos: [0.3, 0.0, 0.2],
+                rot: [1.0, 0.0, 0.0, 0.0],
+                convention: CameraConvention::World,
+            },
+            max_distance: 20.0,
+            target: RayCasterTarget::All,
+            data_types: vec![
+                TiledCameraModality::Rgb,
+                TiledCameraModality::DistanceToImagePlane,
+                TiledCameraModality::DistanceToCamera,
+                TiledCameraModality::Normals,
+                TiledCameraModality::SemanticSegmentation,
+                TiledCameraModality::InstanceSegmentation,
+            ],
+            ..TiledCameraCfg::default()
+        };
+        cam_cfg.exclude_self_body = true;
+
+        let mut cfg = InteractiveSceneCfg::single_robot().with_tiled_camera("head_cam", cam_cfg);
+        // Static wall at x = 6.0 (half-thickness 0.2 -> front face at x = 5.8).
+        cfg.upsert_rigid_object(RigidObjectCfg {
+            name: "wall".into(),
+            shape: RigidObjectShape::Box {
+                half_extents: [0.2, 4.0, 2.0],
+            },
+            init_pos: [6.0, 0.0, 2.0],
+            init_quat: [1.0, 0.0, 0.0, 0.0],
+            is_static: true,
+            mass: 0.0,
+        });
+        // Dynamic cube (world 0 places it right in front of the camera at x = 2.5,
+        // world 1 moves it off to the side at y = 10.0 so world 1 sees the static wall).
+        cfg.upsert_rigid_object(RigidObjectCfg {
+            name: "cube".into(),
+            shape: RigidObjectShape::Box {
+                half_extents: [0.5, 0.5, 0.5],
+            },
+            init_pos: [2.5, 0.0, 1.0],
+            init_quat: [1.0, 0.0, 0.0, 0.0],
+            is_static: false,
+            mass: 1.0,
+        });
+
+        let mut scene = InteractiveScene::compile(&cfg, &model, None, None, 0.02, device)?;
+        assert!(scene.has_tiled_camera(Some("head_cam")));
+        assert_eq!(scene.tiled_camera_shape(Some("head_cam")), Some([7, 9]));
+        assert!(scene.needs_dynamic_ray_pose());
+
+        let robot_q = floats(standing_qpos(&model, 1, 0.0, device))?;
+        let z_stand = robot_q[2];
+        let cam_z = z_stand + 0.2;
+        let mut batch_q = Vec::with_capacity(2 * scene.total_qpos());
+        // World 0: cube directly ahead at x = 2.5 (front face at x = 2.0; camera at x = 0.3 => d = 1.7m).
+        batch_q.extend_from_slice(&robot_q);
+        batch_q.extend_from_slice(&[2.5, 0.0, cam_z, 1.0, 0.0, 0.0, 0.0]);
+        // World 1: cube far to the side -> center pixel hits static wall at x = 5.8 (d = 5.5m).
+        batch_q.extend_from_slice(&robot_q);
+        batch_q.extend_from_slice(&[2.5, 10.0, cam_z, 1.0, 0.0, 0.0, 0.0]);
+
+        let qpos = Tensor::from_data(TensorData::new(batch_q, [2, scene.total_qpos()]), device);
+        let qvel = Tensor::zeros([2, scene.total_qvel()], device);
+
+        let st = scene.reset(&qpos, &qvel, false, Key::seed(7))?;
+        let cam = st
+            .data
+            .tiled_camera(Some("head_cam"))
+            .ok_or("missing head_cam reading")?;
+
+        let rgb = cam.rgb.as_ref().ok_or("missing rgb")?;
+        let depth_plane = cam
+            .distance_to_image_plane
+            .as_ref()
+            .ok_or("missing distance_to_image_plane")?;
+        let depth_cam = cam
+            .distance_to_camera
+            .as_ref()
+            .ok_or("missing distance_to_camera")?;
+        let normals = cam.normals_w.as_ref().ok_or("missing normals_w")?;
+        let sem = cam
+            .semantic_segmentation
+            .as_ref()
+            .ok_or("missing semantic_segmentation")?;
+        let inst = cam
+            .instance_segmentation
+            .as_ref()
+            .ok_or("missing instance_segmentation")?;
+
+        assert_eq!(rgb.dims(), [2, 7, 9, 3]);
+        assert_eq!(depth_plane.dims(), [2, 7, 9, 1]);
+        assert_eq!(depth_cam.dims(), [2, 7, 9, 1]);
+        assert_eq!(normals.dims(), [2, 7, 9, 3]);
+        assert_eq!(sem.dims(), [2, 7, 9, 1]);
+        assert_eq!(inst.dims(), [2, 7, 9, 1]);
+
+        let h = 7;
+        let w = 9;
+        let center_px = (h / 2) * w + (w / 2);
+        let d_plane = floats(depth_plane.clone().reshape([2, h * w]))?;
+        let sem_vals: Vec<i32> = sem
+            .clone()
+            .reshape([2 * h * w])
+            .try_into_data()?
+            .try_into_vec_as::<i32>()?;
+        let inst_vals: Vec<i32> = inst
+            .clone()
+            .reshape([2 * h * w])
+            .try_into_data()?
+            .try_into_vec_as::<i32>()?;
+        let rgb_vals = floats(rgb.clone().reshape([2, h * w * 3]))?;
+
+        // World 0 center pixel hits dynamic cube front face (x = 2.0, camera x = 0.3 => d = 1.7m).
+        let d0 = d_plane[center_px];
+        assert!((d0 - 1.7).abs() < 0.05, "world 0 center depth={d0}");
+        assert_eq!(sem_vals[center_px], SEMANTIC_DYNAMIC_OBJECT);
+        assert!(
+            inst_vals[center_px] >= 2000,
+            "inst0={}",
+            inst_vals[center_px]
+        );
+
+        // World 1 center pixel hits static wall front face (x = 5.8, camera x = 0.3 => d = 5.5m).
+        let w1_center = h * w + center_px;
+        let d1 = d_plane[w1_center];
+        assert!((d1 - 5.5).abs() < 0.05, "world 1 center depth={d1}");
+        assert_eq!(sem_vals[w1_center], SEMANTIC_STATIC_OBJECT);
+        assert_ne!(inst_vals[center_px], inst_vals[w1_center]);
+
+        // Every RGB channel is finite and clamped in [0, 1].
+        for &c in &rgb_vals {
+            assert!(c.is_finite() && (0.0..=1.0).contains(&c), "bad rgb={c}");
+        }
+        // Known semantic IDs are valid.
+        for &id in &sem_vals {
+            assert!(
+                matches!(
+                    id,
+                    SEMANTIC_BACKGROUND
+                        | SEMANTIC_TERRAIN
+                        | SEMANTIC_STATIC_OBJECT
+                        | SEMANTIC_DYNAMIC_OBJECT
+                ) || id == crate::sensors::SEMANTIC_ROBOT,
+                "unexpected semantic id {id}"
+            );
+        }
+
+        // Tiled mosaic packs [2, 7, 9, 3] into [7, 18, 3] (2 cols) and [14, 9, 3] (1 col).
+        assert_eq!(TiledCameraData::tile_mosaic(rgb, 2).dims(), [7, 18, 3]);
+        assert_eq!(TiledCameraData::tile_mosaic(rgb, 1).dims(), [14, 9, 3]);
+
+        // Verify built-in observation terms compile with structured ObsModality & track sensor usage.
+        let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, device)?;
+        let commands = CommandManager::new();
+        let extras = BTreeMap::new();
+        let usage = SensorUsage::new();
+        let ctx = CompileContext {
+            model: &model,
+            device,
+            active_entity_name: "robot",
+            actions: &actions,
+            scene: &scene,
+            terrain: None,
+            commands: &commands,
+            dt: 0.02,
+            extras: &extras,
+            sensor_usage: Some(&usage),
+        };
+        let m_rgb = compile_obs_term_full(
+            &ctx,
+            FUNC_TILED_CAMERA_RGB,
+            &serde_json::json!({ "sensor": "head_cam" }),
+        )?;
+        assert_eq!(m_rgb.modality, ObsModality::RgbImage);
+        assert_eq!(m_rgb.shape, vec![7, 9, 3]);
+        assert_eq!(m_rgb.dim, 7 * 9 * 3);
+
+        let m_depth = compile_obs_term_full(
+            &ctx,
+            FUNC_TILED_CAMERA_DEPTH,
+            &serde_json::json!({ "sensor": "head_cam" }),
+        )?;
+        assert_eq!(m_depth.modality, ObsModality::DepthImage);
+        assert_eq!(m_depth.shape, vec![7, 9]);
+
+        let m_sem = compile_obs_term_full(
+            &ctx,
+            FUNC_TILED_CAMERA_SEMANTIC,
+            &serde_json::json!({ "sensor": "head_cam" }),
+        )?;
+        assert_eq!(m_sem.modality, ObsModality::SemanticSegmentation);
+        assert_eq!(m_sem.shape, vec![7, 9, 1]);
+
+        let m_inst = compile_obs_term_full(
+            &ctx,
+            FUNC_TILED_CAMERA_INSTANCE,
+            &serde_json::json!({ "sensor": "head_cam" }),
+        )?;
+        assert_eq!(m_inst.modality, ObsModality::InstanceSegmentation);
+        assert_eq!(m_inst.shape, vec![7, 9, 1]);
+
+        assert!(usage.into_inner().contains("head_cam"));
+
+        // Pruning head_cam releases RenderContext and BodyPoseKinematics.
+        let pruned = scene.retain_sensors(&std::collections::BTreeSet::new());
+        assert_eq!(pruned, 1);
+        assert!(scene.render_context().is_none());
+        assert!(!scene.needs_dynamic_ray_pose());
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_camera_renders_multimodal_batched_scene_cpu_and_metal() -> TestResult {
+        // Always verify on Flex CPU backend.
+        run_tiled_camera_multimodal_check(&Device::flex())?;
+        // Also verify on Apple Metal GPU backend when available.
+        let gpu = Device::default();
+        if gpu != Device::flex() {
+            run_tiled_camera_multimodal_check(&gpu)?;
+        }
         Ok(())
     }
 }

@@ -26,6 +26,12 @@ pub enum ObsModality {
     Vector,
     /// 2D single-channel spatial depth image with shape `[height, width]`.
     DepthImage,
+    /// 3-channel RGB image with shape `[height, width, 3]` in `[0, 1]`.
+    RgbImage,
+    /// Single-channel semantic segmentation map with shape `[height, width, 1]`.
+    SemanticSegmentation,
+    /// Single-channel instance segmentation map with shape `[height, width, 1]`.
+    InstanceSegmentation,
     /// Pre-encoded compact latent vector (e.g., visual or history embedding).
     Latent,
 }

@@ -3,7 +3,7 @@
 
 mod camera;
 mod camera_cfg;
-mod cfg;
+pub(crate) mod cfg;
 mod data;
 pub mod patterns;
 
@@ -29,7 +29,7 @@ use burn::tensor::{Device, Int, Tensor, TensorData};
 use std::sync::Arc;
 use surprise_engine::{RayFilter, RayPose, RenderContext, rays, transform_rays};
 
-pub(super) fn target_to_filter(
+pub(crate) fn target_to_filter(
     target: RayCasterTarget,
     max_dist: f32,
     compute_normal: bool,
@@ -48,7 +48,7 @@ pub(super) fn target_to_filter(
     }
 }
 
-pub(super) fn validate_pose_inputs(
+pub(crate) fn validate_pose_inputs(
     body_pos_w: &Tensor<2>,
     body_quat_w: &Tensor<2>,
     drift_w: Option<&Tensor<2>>,
@@ -85,7 +85,7 @@ pub(super) fn validate_pose_inputs(
     Ok(np)
 }
 
-pub(super) fn make_bodyexclude(
+pub(crate) fn make_bodyexclude(
     exclude_self_body: bool,
     exclude_body: Option<i32>,
     device: &Device,
@@ -104,7 +104,7 @@ pub(super) fn make_bodyexclude(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compute_world_rays(
+pub(crate) fn compute_world_rays(
     body_pos_w: &Tensor<2>,
     body_quat_w: &Tensor<2>,
     drift_w: Option<&Tensor<2>>,

@@ -13,6 +13,7 @@ use crate::managers::command_manager::{CommandManager, CommandTerm};
 use crate::scene::SceneData;
 use crate::sensors::{
     ContactSensorData, FrameTransformerData, ImuData, RayCasterCameraData, RayCasterData,
+    TiledCameraData,
 };
 use crate::terrains::TerrainSampler;
 use crate::utils::geometry::{ChainStep, Kinematics, cat, conjugate, cross, gravity, part, rotate};
@@ -479,5 +480,10 @@ impl<'a> EnvView<'a> {
     #[must_use]
     pub fn ray_caster_camera(&self, name: Option<&str>) -> Option<&RayCasterCameraData> {
         self.scene.and_then(|s| s.ray_caster_camera(name))
+    }
+
+    #[must_use]
+    pub fn tiled_camera(&self, name: Option<&str>) -> Option<&TiledCameraData> {
+        self.scene.and_then(|s| s.tiled_camera(name))
     }
 }

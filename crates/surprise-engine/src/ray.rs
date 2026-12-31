@@ -738,6 +738,10 @@ impl RenderContext {
         &self.device
     }
 
+    pub fn geoms(&self) -> &[RayGeom] {
+        &self.geoms
+    }
+
     pub fn refit_bvh(&mut self, pose: Option<&RayPose>) -> Result<()> {
         match pose {
             Some(p) => {
