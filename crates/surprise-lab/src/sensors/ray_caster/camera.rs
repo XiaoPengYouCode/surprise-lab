@@ -11,7 +11,6 @@ use crate::sensors::ray_caster::camera_cfg::{
     CameraDataType, DepthClippingBehavior, RayCasterCameraCfg,
 };
 use crate::sensors::ray_caster::cfg::RayAlignment;
-use crate::sensors::ray_caster::cfg::RayCasterTarget;
 use crate::sensors::ray_caster::data::{RayCasterCameraData, RayCasterCameraState};
 use crate::sensors::ray_caster::patterns::{
     CameraConvention, CompiledRayPattern, PinholeCameraPatternCfg, RayPatternCfg, compile_pattern,
