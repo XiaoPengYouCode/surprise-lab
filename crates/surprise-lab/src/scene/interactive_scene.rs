@@ -454,6 +454,9 @@ impl InteractiveScene {
     /// Applies a [`SceneEntitiesState`] snapshot onto `(qpos, qvel)` for all environments
     /// (`env_ids == None`) or a subset (`env_ids == Some(ids)`), matching Isaac Lab's
     /// `InteractiveScene.reset_to(state, env_ids, is_relative)`.
+    ///
+    /// When `env_ids` is `Some(ids)`, tensors inside `state` may have either `N` rows (full batch,
+    /// masked by `ids`) or `ids.len()` rows (subset batch, gathered into `ids`).
     pub fn apply_state(
         &self,
         state: &SceneEntitiesState,
@@ -465,16 +468,71 @@ impl InteractiveScene {
     ) -> Result<(Tensor<2>, Tensor<2>)> {
         let [n, nq] = qpos.dims();
         let [nv_n, nv] = qvel.dims();
-        if n != nv_n || nq < self.total_qpos || nv < self.total_qvel {
+        if n != nv_n || nq != self.total_qpos || nv != self.total_qvel {
             return Err(Error::ShapeMismatch {
                 context: "InteractiveScene::apply_state",
                 expected: format!(
-                    "qpos [N, >={}], qvel [N, >={}]",
+                    "qpos [N, {}], qvel [N, {}]",
                     self.total_qpos, self.total_qvel
                 ),
                 actual: format!("qpos [{n}, {nq}], qvel [{nv_n}, {nv}]"),
             });
         }
+        let dev = qpos.device();
+
+        // Validate `env_ids` up front and detect whether `state` carries K = ids.len() subset rows
+        // or full N batch rows.
+        let subset_k = match env_ids {
+            Some(ids) => {
+                for &id in ids {
+                    if id >= n {
+                        return Err(Error::IndexOutOfRange {
+                            context: "InteractiveScene::apply_state env_ids",
+                            index: id,
+                            len: n,
+                        });
+                    }
+                }
+                if ids.is_empty() {
+                    return Ok((qpos, qvel));
+                }
+                let first_rows = state
+                    .articulations
+                    .values()
+                    .next()
+                    .map(|s| s.root_pose.dims()[0])
+                    .or_else(|| {
+                        state
+                            .rigid_objects
+                            .values()
+                            .next()
+                            .map(|s| s.root_pose.dims()[0])
+                    });
+                match first_rows {
+                    Some(k) if k == ids.len() && k != n => Some(k),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let target_rows = subset_k.unwrap_or(n);
+
+        // Select base `(q_base, v_base)` and `origins_eff` matching `target_rows`.
+        let (q_base, v_base, origins_eff) = if let Some(ids) = env_ids
+            && let Some(k) = subset_k
+        {
+            let idx_vec: Vec<i32> = ids
+                .iter()
+                .map(|&id| i32::try_from(id).map_err(Error::from))
+                .collect::<Result<_>>()?;
+            let idx_t = Tensor::<1, Int>::from_data(TensorData::new(idx_vec, [k]), &dev);
+            let qb = qpos.clone().select(0, idx_t.clone());
+            let vb = qvel.clone().select(0, idx_t.clone());
+            let oe = env_origins.map(|o| o.clone().select(0, idx_t));
+            (qb, vb, oe)
+        } else {
+            (qpos.clone(), qvel.clone(), env_origins.cloned())
+        };
 
         let mut q_blocks: Vec<(usize, Tensor<2>)> = Vec::new();
         let mut v_blocks: Vec<(usize, Tensor<2>)> = Vec::new();
@@ -482,8 +540,28 @@ impl InteractiveScene {
         for (name, art) in &self.articulations {
             let s = art.slice();
             let (q_seg, v_seg) = if let Some(st) = state.articulations.get(name) {
+                let nj = art.num_joints();
+                if st.root_pose.dims() != [target_rows, 7]
+                    || st.root_velocity.dims() != [target_rows, 6]
+                    || st.joint_position.dims() != [target_rows, nj]
+                    || st.joint_velocity.dims() != [target_rows, nj]
+                {
+                    return Err(Error::ShapeMismatch {
+                        context: "InteractiveScene::apply_state articulation",
+                        expected: format!(
+                            "root_pose [{target_rows}, 7], root_velocity [{target_rows}, 6], joint_* [{target_rows}, {nj}]"
+                        ),
+                        actual: format!(
+                            "root_pose {:?}, root_velocity {:?}, joint_position {:?}, joint_velocity {:?}",
+                            st.root_pose.dims(),
+                            st.root_velocity.dims(),
+                            st.joint_position.dims(),
+                            st.joint_velocity.dims()
+                        ),
+                    });
+                }
                 let mut root_pos = st.root_pose.clone().slice_dim(1, 0..3);
-                if is_relative && let Some(origins) = env_origins {
+                if is_relative && let Some(origins) = &origins_eff {
                     root_pos = root_pos + origins.clone();
                 }
                 let root_quat = st.root_pose.clone().slice_dim(1, 3..7);
@@ -493,8 +571,8 @@ impl InteractiveScene {
                 )
             } else {
                 (
-                    qpos.clone().slice_dim(1, s.qpos_range.clone()),
-                    qvel.clone().slice_dim(1, s.qvel_range.clone()),
+                    q_base.clone().slice_dim(1, s.qpos_range.clone()),
+                    v_base.clone().slice_dim(1, s.qvel_range.clone()),
                 )
             };
             q_blocks.push((s.qpos_range.start, q_seg));
@@ -506,16 +584,31 @@ impl InteractiveScene {
                 continue;
             };
             let (q_seg, v_seg) = if let Some(st) = state.rigid_objects.get(name) {
+                if st.root_pose.dims() != [target_rows, 7]
+                    || st.root_velocity.dims() != [target_rows, 6]
+                {
+                    return Err(Error::ShapeMismatch {
+                        context: "InteractiveScene::apply_state rigid_object",
+                        expected: format!(
+                            "root_pose [{target_rows}, 7], root_velocity [{target_rows}, 6]"
+                        ),
+                        actual: format!(
+                            "root_pose {:?}, root_velocity {:?}",
+                            st.root_pose.dims(),
+                            st.root_velocity.dims()
+                        ),
+                    });
+                }
                 let mut root_pos = st.root_pose.clone().slice_dim(1, 0..3);
-                if is_relative && let Some(origins) = env_origins {
+                if is_relative && let Some(origins) = &origins_eff {
                     root_pos = root_pos + origins.clone();
                 }
                 let root_quat = st.root_pose.clone().slice_dim(1, 3..7);
                 (cat(vec![root_pos, root_quat]), st.root_velocity.clone())
             } else {
                 (
-                    qpos.clone().slice_dim(1, s.qpos_range.clone()),
-                    qvel.clone().slice_dim(1, s.qvel_range.clone()),
+                    q_base.clone().slice_dim(1, s.qpos_range.clone()),
+                    v_base.clone().slice_dim(1, s.qvel_range.clone()),
                 )
             };
             q_blocks.push((s.qpos_range.start, q_seg));
@@ -530,18 +623,24 @@ impl InteractiveScene {
         let Some(ids) = env_ids else {
             return Ok((packed_q, packed_v));
         };
+        if subset_k.is_some() {
+            let mut gather_idx = Vec::with_capacity(n);
+            let mut slot_for_env = vec![None; n];
+            for (slot, &id) in ids.iter().enumerate() {
+                slot_for_env[id] = Some(n + slot);
+            }
+            for (w, slot) in slot_for_env.into_iter().enumerate() {
+                gather_idx.push(i32::try_from(slot.unwrap_or(w))?);
+            }
+            let gather_t = Tensor::<1, Int>::from_data(TensorData::new(gather_idx, [n]), &dev);
+            let merged_q = Tensor::cat(vec![qpos, packed_q], 0).select(0, gather_t.clone());
+            let merged_v = Tensor::cat(vec![qvel, packed_v], 0).select(0, gather_t);
+            return Ok((merged_q, merged_v));
+        }
         let mut mask_vec = vec![false; n];
         for &id in ids {
-            if id >= n {
-                return Err(Error::IndexOutOfRange {
-                    context: "InteractiveScene::apply_state env_ids",
-                    index: id,
-                    len: n,
-                });
-            }
             mask_vec[id] = true;
         }
-        let dev = qpos.device();
         let mask_1d: Tensor<1, Bool> = Tensor::from_data(TensorData::new(mask_vec, [n]), &dev);
         let mask_q = mask_1d.clone().unsqueeze_dim::<2>(1).expand([n, nq]);
         let mask_v = mask_1d.unsqueeze_dim::<2>(1).expand([n, nv]);

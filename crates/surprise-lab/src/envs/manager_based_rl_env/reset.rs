@@ -481,24 +481,16 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let (base_qpos, base_qvel) = match pose_override {
             Some(pose) => {
                 let qpos = if self.commands.anchors_reset_pose_to_terrain()
-                    && let Some(terrain) = self.scene.generated_terrain()
-                    && !terrain.spawns.is_empty()
+                    && self
+                        .scene
+                        .generated_terrain()
+                        .is_some_and(|t| !t.spawns.is_empty())
                 {
                     let nq = self.model.qpos();
-                    let n_spawns = terrain.spawns.len();
-                    let mut xy_rows = Vec::with_capacity(count * 2);
-                    let mut z_rows = Vec::with_capacity(count);
-                    for &tile in tile_indices.iter().take(count) {
-                        let sp = terrain.spawns[tile % n_spawns];
-                        xy_rows.push(sp[0] as f32);
-                        xy_rows.push(sp[1] as f32);
-                        z_rows.push(sp[2] as f32);
-                    }
-                    let spawn_xy = Tensor::from_data(TensorData::new(xy_rows, [count, 2]), d);
-                    let spawn_z = Tensor::from_data(TensorData::new(z_rows, [count, 1]), d);
+                    let origins = self.scene.env_origins(count, &tile_indices[..count]);
                     cat(vec![
-                        spawn_xy,
-                        part(&pose.qpos, 2, 1) + spawn_z,
+                        part(&origins, 0, 2),
+                        part(&pose.qpos, 2, 1) + part(&origins, 2, 1),
                         part(&pose.qpos, 3, nq - 3),
                     ])
                 } else {
@@ -507,28 +499,22 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 (qpos, pose.qvel)
             }
             None => {
-                let qpos = if let Some(terrain) = self.scene.generated_terrain()
-                    && !terrain.spawns.is_empty()
+                let base_robot =
+                    part(&self.nominal_qpos, 0, self.model.qpos()).repeat_dim(0, count);
+                let qpos = if self
+                    .scene
+                    .generated_terrain()
+                    .is_some_and(|t| !t.spawns.is_empty())
                 {
                     let nq = self.model.qpos();
-                    let mut rows = Vec::with_capacity(count * nq);
-                    let n_spawns = terrain.spawns.len();
-                    for &tile in tile_indices.iter().take(count) {
-                        let sp = terrain.spawns[tile % n_spawns];
-                        rows.push(sp[0] as f32);
-                        rows.push(sp[1] as f32);
-                        rows.push((sp[2] + self.nominal_z) as f32);
-                        rows.push(1.0);
-                        rows.push(0.0);
-                        rows.push(0.0);
-                        rows.push(0.0);
-                        for &v in &self.model.offset {
-                            rows.push(v as f32);
-                        }
-                    }
-                    Tensor::from_data(TensorData::new(rows, [count, nq]), d)
+                    let origins = self.scene.env_origins(count, &tile_indices[..count]);
+                    cat(vec![
+                        part(&origins, 0, 2),
+                        part(&base_robot, 2, 1) + part(&origins, 2, 1),
+                        part(&base_robot, 3, nq - 3),
+                    ])
                 } else {
-                    part(&self.nominal_qpos, 0, self.model.qpos()).repeat_dim(0, count)
+                    base_robot
                 };
                 let qvel = Tensor::zeros([count, self.model.qvel()], d);
                 (qpos, qvel)

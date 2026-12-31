@@ -719,6 +719,19 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         )?;
         self.state.qpos = qpos;
         self.state.qvel = qvel;
+        let zeros_warm = Tensor::zeros([self.num_envs, self.scene.total_qvel()], &self.device);
+        self.state.warm = match env_ids {
+            None => zeros_warm,
+            Some(ids) => {
+                let mut mask_vec = vec![false; self.num_envs];
+                for &id in ids {
+                    mask_vec[id] = true;
+                }
+                let mask_1d: Tensor<1, Bool> =
+                    Tensor::from_data(TensorData::new(mask_vec, [self.num_envs]), &self.device);
+                splice_tensor_2(&mask_1d, &zeros_warm, self.state.warm.clone())
+            }
+        };
         let reset_key = self.next_reset_key().child(rng_salts::RESET_SENSORS);
         let noisy = self.mode == Mode::Train;
         self.scene_state = match env_ids {

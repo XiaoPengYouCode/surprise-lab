@@ -457,10 +457,44 @@ mod tests {
         assert_eq!(model.geoms.len(), 4); // floor + pelvis + table + ball
         assert!(!model.pairs.is_empty());
 
-        // Layout::from_model must accept the multi-tree EngineModel cleanly!
+        // Layout::from_model + ForestEngine::from_model + actual physics step on Metal!
         let layout = Layout::from_model(&model, "pelvis")?;
         assert_eq!(layout.nq, 14);
         assert_eq!(layout.nv, 12);
+
+        if let Ok(device) = surprise_engine::ForestEngine::default_device() {
+            let engine = surprise_engine::ForestEngine::from_model(&device, &model, &layout)?;
+            let q0: Vec<f32> = model.init_qpos.iter().map(|&v| v as f32).collect();
+            let qpos = burn::tensor::Tensor::<2>::from_data(
+                burn::tensor::TensorData::new(q0, [1, 14]),
+                &device,
+            );
+            let qvel = burn::tensor::Tensor::<2>::zeros([1, 12], &device);
+            let warm = burn::tensor::Tensor::<2>::zeros([1, 12], &device);
+            let ctrl = burn::tensor::Tensor::<2>::zeros([1, 0], &device);
+            let state = surprise_engine::State { qpos, qvel, warm };
+            let domain = surprise_engine::Domain {
+                friction: burn::tensor::Tensor::<1>::ones([1], &device),
+                com: burn::tensor::Tensor::<2>::zeros([1, 3], &device),
+            };
+            let (step_res, _tape) = engine.step_with_dr(&state, &ctrl, &domain, None)?;
+            let next_q: Vec<f32> = step_res
+                .state
+                .qpos
+                .try_into_data()?
+                .try_into_vec_as::<f32>()?;
+            // Both pelvis (z=0.8) and dynamic ball (z=0.9) should fall slightly under gravity.
+            assert!(
+                next_q[2] < 0.8 && next_q[2].is_finite(),
+                "pelvis z={}",
+                next_q[2]
+            );
+            assert!(
+                next_q[9] < 0.9 && next_q[9].is_finite(),
+                "ball z={}",
+                next_q[9]
+            );
+        }
         Ok(())
     }
 }
