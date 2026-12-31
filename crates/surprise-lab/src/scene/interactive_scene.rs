@@ -2433,6 +2433,18 @@ mod tests {
         assert!((gq[cube_q_start + 1] - 1.0).abs() < 1e-4);
         assert!((gq[cube_q_start + 2] - 1.0).abs() < 1e-4);
         assert!(gq[1].abs() > 0.5);
+
+        // Verify glob/regex pattern expansion in FrameCfg matches both left & right ankles.
+        let pat_cfg = InteractiveSceneCfg::single_robot().with_frame_transformer(
+            "ankles",
+            FrameTransformerCfg {
+                source_body: None,
+                source_frame_offset: OffsetCfg::default(),
+                target_frames: vec![FrameCfg::body(".*_ankle_roll_link")],
+            },
+        );
+        let pat_scene = InteractiveScene::compile(&pat_cfg, &model, None, None, 0.02, &device)?;
+        assert_eq!(pat_scene.frame_transformer_num_targets(Some("ankles")), 2);
         Ok(())
     }
 }

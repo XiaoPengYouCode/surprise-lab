@@ -1686,7 +1686,8 @@ impl ManagerBasedRlEnvCfg {
                     }),
                     mdp::observations::FUNC_FRAME_POS_SOURCE
                     | mdp::observations::FUNC_FRAME_QUAT_SOURCE
-                    | mdp::observations::FUNC_FRAME_POS_W => {
+                    | mdp::observations::FUNC_FRAME_POS_W
+                    | mdp::observations::FUNC_FRAME_QUAT_W => {
                         Some(ExpectedSensorKind::FrameTransformer)
                     }
                     mdp::observations::FUNC_IMU_LIN_ACC

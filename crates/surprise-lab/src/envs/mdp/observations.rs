@@ -59,6 +59,8 @@ pub const FUNC_FRAME_POS_SOURCE: &str = "lab::frame_pos_source";
 pub const FUNC_FRAME_QUAT_SOURCE: &str = "lab::frame_quat_source";
 /// Registry function ID for target frame world positions (`[N, M * 3]`).
 pub const FUNC_FRAME_POS_W: &str = "lab::frame_pos_w";
+/// Registry function ID for target frame world quaternions (`[N, M * 4]`).
+pub const FUNC_FRAME_QUAT_W: &str = "lab::frame_quat_w";
 /// Registry function ID for a dynamic rigid object's world position (`[N, 3]`).
 pub const FUNC_RIGID_OBJECT_POS_W: &str = "lab::rigid_object_pos_w";
 /// Registry function ID for a dynamic rigid object's world orientation (`[N, 4]`).
@@ -408,6 +410,16 @@ pub fn frame_pos_w(name: impl Into<String>, sensor: Option<String>) -> ObsTermCf
     ObsTermCfg::new(
         name,
         FUNC_FRAME_POS_W,
+        serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::frame_quat_w"` (`[N, M * 4]`).
+#[must_use]
+pub fn frame_quat_w(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_FRAME_QUAT_W,
         serde_json::json!({ "sensor": sensor }),
     )
 }
@@ -1122,6 +1134,38 @@ pub(crate) fn register_terms() {
     );
 
     register_obs_term(
+        FUNC_FRAME_QUAT_W,
+        ObsFactory {
+            validate: |raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_QUAT_W, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_FRAME_QUAT_W,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_QUAT_W, raw)?;
+                let (sensor, m) = ctx.require_frame_transformer(p.sensor.as_deref())?;
+                Ok((
+                    Arc::new(move |view| {
+                        let ft = view.frame_transformer(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_FRAME_QUAT_W,
+                            }
+                        })?;
+                        let [n, mt, _] = ft.target_quat_w.dims();
+                        Ok(ft.target_quat_w.clone().reshape([n, mt * 4]))
+                    }),
+                    m * 4,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
         FUNC_FRAME_QUAT_SOURCE,
         ObsFactory {
             validate: |raw| {
@@ -1179,6 +1223,38 @@ pub(crate) fn register_terms() {
                         Ok(ft.target_pos_w.clone().reshape([n, mt * 3]))
                     }),
                     m * 3,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_FRAME_QUAT_W,
+        ObsFactory {
+            validate: |raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_QUAT_W, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_FRAME_QUAT_W,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_QUAT_W, raw)?;
+                let (sensor, m) = ctx.require_frame_transformer(p.sensor.as_deref())?;
+                Ok((
+                    Arc::new(move |view| {
+                        let ft = view.frame_transformer(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_FRAME_QUAT_W,
+                            }
+                        })?;
+                        let [n, mt, _] = ft.target_quat_w.dims();
+                        Ok(ft.target_quat_w.clone().reshape([n, mt * 4]))
+                    }),
+                    m * 4,
                 ))
             }),
             needs_kinematics: false,

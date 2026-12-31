@@ -7,6 +7,7 @@ pub use cfg::{FrameCfg, FrameTransformerCfg};
 pub use data::FrameTransformerData;
 
 use crate::assets::Model;
+use crate::scene::matches_name_pattern;
 use crate::sensors::common::{OffsetCfg, max_chain_qpos_idx, normalize_quat_arr};
 use crate::sensors::{Sensor, SensorData, SensorMeta, SensorState, SensorStepCtx};
 use crate::utils::geometry::{ChainStep, Kinematics, conjugate, multiply, part, rotate};
@@ -99,16 +100,36 @@ fn compile_offset(offset: &OffsetCfg, device: &Device) -> (Option<Tensor<2>>, Op
     (pos, quat)
 }
 
-fn resolve_frame_anchor(
+fn resolve_rigid_anchor(
+    name: &str,
+    binding: &FrameRigidBinding,
+    device: &Device,
+) -> (FrameAnchor, String) {
+    let anchor = match binding {
+        FrameRigidBinding::Static { pos, quat } => FrameAnchor::Static(Box::new((
+            Tensor::from_data(TensorData::new(pos.to_vec(), [1, 3]), device),
+            Tensor::from_data(
+                TensorData::new(normalize_quat_arr(*quat).to_vec(), [1, 4]),
+                device,
+            ),
+        ))),
+        FrameRigidBinding::Dynamic { qpos_start } => FrameAnchor::DynamicRigid {
+            qpos_start: *qpos_start,
+        },
+    };
+    (anchor, name.to_owned())
+}
+
+fn resolve_frame_anchors(
     sensor_name: &str,
     field: &'static str,
-    body_name: Option<&str>,
+    body_pattern: Option<&str>,
     model: &Model,
     rigid_bindings: &BTreeMap<String, FrameRigidBinding>,
     device: &Device,
-) -> Result<(FrameAnchor, String)> {
-    let Some(name) = body_name else {
-        return Ok((
+) -> Result<Vec<(FrameAnchor, String)>> {
+    let Some(pattern) = body_pattern else {
+        return Ok(vec![(
             FrameAnchor::Link {
                 chain: Arc::new(Vec::new()),
                 max_qpos_idx: 6,
@@ -117,43 +138,57 @@ fn resolve_frame_anchor(
                 .links
                 .first()
                 .map_or_else(|| "root".to_owned(), |l| l.name.clone()),
-        ));
+        )]);
     };
+    // Exact / case-insensitive single match first (fast path, preserves exact ordering).
     if let Some(idx) = model
         .links
         .iter()
-        .position(|l| l.name.eq_ignore_ascii_case(name))
+        .position(|l| l.name.eq_ignore_ascii_case(pattern))
     {
-        return Ok((
+        return Ok(vec![(
             FrameAnchor::Link {
                 chain: Arc::new(Kinematics::chain(model, idx, device)),
                 max_qpos_idx: max_chain_qpos_idx(model, idx),
             },
             model.links[idx].name.clone(),
-        ));
+        )]);
     }
-    if let Some(binding) = rigid_bindings.get(name) {
-        let anchor = match binding {
-            FrameRigidBinding::Static { pos, quat } => FrameAnchor::Static(Box::new((
-                Tensor::from_data(TensorData::new(pos.to_vec(), [1, 3]), device),
-                Tensor::from_data(
-                    TensorData::new(normalize_quat_arr(*quat).to_vec(), [1, 4]),
-                    device,
-                ),
-            ))),
-            FrameRigidBinding::Dynamic { qpos_start } => FrameAnchor::DynamicRigid {
-                qpos_start: *qpos_start,
-            },
-        };
-        return Ok((anchor, name.to_owned()));
+    if let Some((key, binding)) = rigid_bindings.get_key_value(pattern).or_else(|| {
+        rigid_bindings
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(pattern))
+    }) {
+        return Ok(vec![resolve_rigid_anchor(key, binding, device)]);
     }
-    Err(Error::InvalidConfig {
-        field,
-        reason: format!(
-            "frame_transformer `{sensor_name}` body `{name}` not found in robot `{}` or scene rigid_objects",
-            model.id
-        ),
-    })
+    // Pattern expansion (glob / `.*` regex) across robot links and scene rigid objects.
+    let mut matches = Vec::new();
+    for (idx, link) in model.links.iter().enumerate() {
+        if matches_name_pattern(pattern, &link.name) {
+            matches.push((
+                FrameAnchor::Link {
+                    chain: Arc::new(Kinematics::chain(model, idx, device)),
+                    max_qpos_idx: max_chain_qpos_idx(model, idx),
+                },
+                link.name.clone(),
+            ));
+        }
+    }
+    for (key, binding) in rigid_bindings {
+        if matches_name_pattern(pattern, key) {
+            matches.push(resolve_rigid_anchor(key, binding, device));
+        }
+    }
+    if matches.is_empty() {
+        return Err(Error::InvalidConfig {
+            field,
+            reason: format!(
+                "frame_transformer `{sensor_name}` body pattern `{pattern}` matched no link in `{}` or scene rigid_objects",
+                model.id
+            ),
+        });
+    }
+    Ok(matches)
 }
 
 /// Compiled differentiable SE(3) frame-transform sensor.
@@ -174,7 +209,7 @@ impl FrameTransformer {
         device: &Device,
     ) -> Result<Self> {
         cfg.validate()?;
-        let (src_anchor, src_default_name) = resolve_frame_anchor(
+        let mut src_matches = resolve_frame_anchors(
             sensor_name,
             "sensors.frame_transformer.source_body",
             cfg.source_body.as_deref(),
@@ -182,6 +217,16 @@ impl FrameTransformer {
             rigid_bindings,
             device,
         )?;
+        if src_matches.len() != 1 {
+            return Err(Error::InvalidConfig {
+                field: "sensors.frame_transformer.source_body",
+                reason: format!(
+                    "frame_transformer `{sensor_name}` source_body must match exactly 1 body, matched {}",
+                    src_matches.len()
+                ),
+            });
+        }
+        let (src_anchor, src_default_name) = src_matches.remove(0);
         let (src_off_p, src_off_q) = compile_offset(&cfg.source_frame_offset, device);
         let mut max_qpos_idx = src_anchor.max_qpos_idx();
         let source = CompiledFrame {
@@ -194,7 +239,7 @@ impl FrameTransformer {
         let mut targets = Vec::with_capacity(cfg.target_frames.len());
         let mut target_names = Vec::with_capacity(cfg.target_frames.len());
         for frame_cfg in &cfg.target_frames {
-            let (anchor, default_name) = resolve_frame_anchor(
+            let resolved = resolve_frame_anchors(
                 sensor_name,
                 "sensors.frame_transformer.target_frames.body_name",
                 frame_cfg.body_name.as_deref(),
@@ -202,18 +247,25 @@ impl FrameTransformer {
                 rigid_bindings,
                 device,
             )?;
-            if let Some(m) = anchor.max_qpos_idx() {
-                max_qpos_idx = Some(max_qpos_idx.map_or(m, |cur| cur.max(m)));
-            }
+            let multi = resolved.len() > 1;
             let (offset_pos, offset_quat) = compile_offset(&frame_cfg.offset, device);
-            let name = frame_cfg.name.clone().unwrap_or(default_name);
-            target_names.push(name.clone());
-            targets.push(CompiledFrame {
-                name,
-                anchor,
-                offset_pos,
-                offset_quat,
-            });
+            for (anchor, default_name) in resolved {
+                if let Some(m) = anchor.max_qpos_idx() {
+                    max_qpos_idx = Some(max_qpos_idx.map_or(m, |cur| cur.max(m)));
+                }
+                let name = match (&frame_cfg.name, multi) {
+                    (Some(prefix), true) => format!("{prefix}_{default_name}"),
+                    (Some(exact), false) => exact.clone(),
+                    (None, _) => default_name,
+                };
+                target_names.push(name.clone());
+                targets.push(CompiledFrame {
+                    name,
+                    anchor,
+                    offset_pos: offset_pos.clone(),
+                    offset_quat: offset_quat.clone(),
+                });
+            }
         }
 
         Ok(Self {
