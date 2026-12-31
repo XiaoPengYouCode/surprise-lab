@@ -11,7 +11,9 @@ use crate::error::Result;
 use crate::managers::action_manager::ActionManager;
 use crate::managers::command_manager::{CommandManager, CommandTerm};
 use crate::scene::SceneData;
-use crate::sensors::{ContactSensorData, ImuData, RayCasterCameraData, RayCasterData};
+use crate::sensors::{
+    ContactSensorData, FrameTransformerData, ImuData, RayCasterCameraData, RayCasterData,
+};
 use crate::terrains::TerrainSampler;
 use crate::utils::geometry::{ChainStep, Kinematics, cat, conjugate, cross, gravity, part, rotate};
 use burn::tensor::{Device, Int, Tensor, TensorData};
@@ -459,6 +461,11 @@ impl<'a> EnvView<'a> {
     }
 
     /// Looks up a named IMU sensor data (or default `"imu"` / first entry).
+    #[must_use]
+    pub fn frame_transformer(&self, name: Option<&str>) -> Option<&FrameTransformerData> {
+        self.scene.and_then(|s| s.frame_transformer(name))
+    }
+
     #[must_use]
     pub fn imu(&self, name: Option<&str>) -> Option<&ImuData> {
         self.scene.and_then(|s| s.imu(name))

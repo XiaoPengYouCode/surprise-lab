@@ -1,16 +1,21 @@
 //! Physics and ray-based sensor primitives and the unified [`Sensor`] trait.
 //!
 //! - [`contact_sensor`]: Normal contact force, binary mask, and ground/air timers.
+//! - [`frame_transformer`]: Differentiable SE(3) relative frame transforms between bodies.
 //! - [`imu`]: Differentiable virtual IMU with bias, noise, and step delay.
 //! - [`ray_caster`]: 3D [`RayCaster`], [`RayCasterCamera`], and ray patterns.
 
 mod common;
 pub mod contact_sensor;
+pub mod frame_transformer;
 pub mod imu;
 pub mod ray_caster;
 
 pub use common::{CameraOffsetCfg, OffsetCfg};
 pub use contact_sensor::{ContactBodyFilter, ContactSensor, ContactSensorCfg, ContactSensorData};
+pub use frame_transformer::{
+    FrameCfg, FrameRigidBinding, FrameTransformer, FrameTransformerCfg, FrameTransformerData,
+};
 pub use imu::{Imu, ImuCfg, ImuData, ImuState};
 pub use ray_caster::{
     BpearlPatternCfg, CameraConvention, CameraDataType, CompiledRayPattern, DepthClippingBehavior,
@@ -33,6 +38,7 @@ use surprise_kernel::random::Key;
 #[non_exhaustive]
 pub enum SensorCfg {
     Contact(ContactSensorCfg),
+    FrameTransformer(FrameTransformerCfg),
     Imu(ImuCfg),
     RayCaster(RayCasterCfg),
     RayCasterCamera(RayCasterCameraCfg),
@@ -42,6 +48,7 @@ impl SensorCfg {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Contact(cfg) => cfg.validate(),
+            Self::FrameTransformer(cfg) => cfg.validate(),
             Self::Imu(cfg) => cfg.validate(),
             Self::RayCaster(cfg) => cfg.validate(),
             Self::RayCasterCamera(cfg) => cfg.validate(),
@@ -52,6 +59,7 @@ impl SensorCfg {
     pub fn kind_label(&self) -> &'static str {
         match self {
             Self::Contact(_) => "contact",
+            Self::FrameTransformer(_) => "frame_transformer",
             Self::Imu(_) => "imu",
             Self::RayCaster(_) => "ray_caster",
             Self::RayCasterCamera(_) => "ray_caster_camera",
@@ -71,6 +79,7 @@ pub struct SensorEntryCfg {
 #[non_exhaustive]
 pub enum SensorData {
     Contact(Box<ContactSensorData>),
+    FrameTransformer(Box<FrameTransformerData>),
     Imu(Box<ImuData>),
     RayCaster(Box<RayCasterData>),
     RayCasterCamera(Box<RayCasterCameraData>),
@@ -80,6 +89,11 @@ impl SensorData {
     #[must_use]
     pub fn contact(data: ContactSensorData) -> Self {
         Self::Contact(Box::new(data))
+    }
+
+    #[must_use]
+    pub fn frame_transformer(data: FrameTransformerData) -> Self {
+        Self::FrameTransformer(Box::new(data))
     }
 
     #[must_use]
@@ -101,6 +115,7 @@ impl SensorData {
     pub fn detached(&self) -> Self {
         match self {
             Self::Contact(d) => Self::Contact(Box::new(d.detached())),
+            Self::FrameTransformer(d) => Self::FrameTransformer(Box::new(d.detached())),
             Self::Imu(d) => Self::Imu(Box::new(d.detached())),
             Self::RayCaster(d) => Self::RayCaster(Box::new(d.detached())),
             Self::RayCasterCamera(d) => Self::RayCasterCamera(Box::new(d.detached())),
@@ -111,6 +126,9 @@ impl SensorData {
     pub fn splice(self, mask: &Tensor<1, Bool>, mask_2d: &Tensor<2, Bool>, reset: &Self) -> Self {
         match (self, reset) {
             (Self::Contact(c), Self::Contact(r)) => Self::Contact(Box::new(c.splice(mask_2d, r))),
+            (Self::FrameTransformer(c), Self::FrameTransformer(r)) => {
+                Self::FrameTransformer(Box::new(c.splice(mask, mask_2d, r)))
+            }
             (Self::Imu(c), Self::Imu(r)) => Self::Imu(Box::new(c.splice(mask_2d, r))),
             (Self::RayCaster(c), Self::RayCaster(r)) => {
                 Self::RayCaster(Box::new(c.splice(mask, r)))
@@ -128,6 +146,9 @@ impl SensorData {
             (Self::Contact(c), Self::Contact(r)) => {
                 Self::Contact(Box::new(c.merge_subset(r, gather_idx)))
             }
+            (Self::FrameTransformer(c), Self::FrameTransformer(r)) => {
+                Self::FrameTransformer(Box::new(c.merge_subset(r, gather_idx)))
+            }
             (Self::Imu(c), Self::Imu(r)) => Self::Imu(Box::new(c.merge_subset(r, gather_idx))),
             (Self::RayCaster(c), Self::RayCaster(r)) => {
                 Self::RayCaster(Box::new(c.merge_subset(r, gather_idx)))
@@ -143,6 +164,14 @@ impl SensorData {
     pub fn as_contact(&self) -> Option<&ContactSensorData> {
         match self {
             Self::Contact(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_frame_transformer(&self) -> Option<&FrameTransformerData> {
+        match self {
+            Self::FrameTransformer(d) => Some(d),
             _ => None,
         }
     }
@@ -314,6 +343,7 @@ impl RayCasterCameraMeta {
 #[non_exhaustive]
 pub enum SensorMeta {
     Contact(ContactSensorMeta),
+    FrameTransformer { num_targets: usize },
     Imu(ImuSensorMeta),
     RayCaster { num_rays: usize },
     RayCasterCamera(RayCasterCameraMeta),
@@ -324,6 +354,14 @@ impl SensorMeta {
     pub fn as_contact(self) -> Option<ContactSensorMeta> {
         match self {
             Self::Contact(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_frame_transformer_targets(self) -> Option<usize> {
+        match self {
+            Self::FrameTransformer { num_targets } => Some(num_targets),
             _ => None,
         }
     }

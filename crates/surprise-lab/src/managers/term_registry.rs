@@ -196,6 +196,19 @@ impl<'a> CompileContext<'a> {
             })
     }
 
+    /// Resolves and records a required frame-transformer sensor, returning `(canonical_name, num_targets)`.
+    pub fn require_frame_transformer(&self, sensor: Option<&str>) -> Result<(String, usize)> {
+        let (name, num_targets) =
+            self.scene
+                .resolve_frame_transformer(sensor)
+                .ok_or_else(|| Error::UnknownSensor {
+                    kind: "frame_transformer sensor",
+                    name: sensor.unwrap_or("frame_transformer").to_owned(),
+                })?;
+        self.record_sensor(name);
+        Ok((name.to_owned(), num_targets))
+    }
+
     /// Resolves and records a required IMU sensor, returning [`Error::UnknownSensor`] if absent.
     pub fn require_imu(&self, sensor: Option<&str>) -> Result<(String, ImuSensorMeta)> {
         let (name, meta) = self

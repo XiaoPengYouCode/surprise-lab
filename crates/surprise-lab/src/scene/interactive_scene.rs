@@ -13,9 +13,10 @@ use crate::scene::{
     SCENE_GROUP_ROBOT, SceneEntitiesState, build_scene_render_context_with_robot,
 };
 use crate::sensors::{
-    ContactSensor, ContactSensorData, ContactSensorMeta, Imu, ImuData, ImuSensorMeta, RayCaster,
-    RayCasterCamera, RayCasterCameraData, RayCasterCameraMeta, RayCasterData, Sensor, SensorCfg,
-    SensorData, SensorMeta, SensorState, SensorStepCtx,
+    ContactSensor, ContactSensorData, ContactSensorMeta, FrameRigidBinding, FrameTransformer,
+    FrameTransformerData, Imu, ImuData, ImuSensorMeta, RayCaster, RayCasterCamera,
+    RayCasterCameraData, RayCasterCameraMeta, RayCasterData, Sensor, SensorCfg, SensorData,
+    SensorMeta, SensorState, SensorStepCtx,
 };
 use crate::terrains::{GeneratedTerrain, TerrainSampler};
 use crate::utils::BodyPoseKinematics;
@@ -93,6 +94,17 @@ impl SceneData {
     #[must_use]
     pub fn contact(&self, name: Option<&str>) -> Option<&ContactSensorData> {
         lookup_typed(&self.sensors, name, "contact_feet", SensorData::as_contact)
+    }
+
+    /// Looks up a named frame-transformer data payload, or falls back to `"frame_transformer"` / first.
+    #[must_use]
+    pub fn frame_transformer(&self, name: Option<&str>) -> Option<&FrameTransformerData> {
+        lookup_typed(
+            &self.sensors,
+            name,
+            "frame_transformer",
+            SensorData::as_frame_transformer,
+        )
     }
 
     /// Looks up a named IMU data payload, or falls back to `"imu"` / first IMU sensor.
@@ -302,6 +314,22 @@ impl InteractiveScene {
             None
         };
 
+        let rigid_bindings: BTreeMap<String, FrameRigidBinding> = rigid_objects
+            .iter()
+            .map(|(name, obj)| {
+                let binding = match obj.slice() {
+                    Some(s) => FrameRigidBinding::Dynamic {
+                        qpos_start: s.qpos_range.start,
+                    },
+                    None => FrameRigidBinding::Static {
+                        pos: obj.init_pos(),
+                        quat: obj.init_quat(),
+                    },
+                };
+                (name.clone(), binding)
+            })
+            .collect();
+
         let mut sensors: BTreeMap<String, Box<dyn Sensor>> = BTreeMap::new();
         for entry in &cfg.sensors {
             let sensor: Box<dyn Sensor> = match &entry.cfg {
@@ -310,6 +338,13 @@ impl InteractiveScene {
                     contact_cfg,
                     model,
                     active_entity_name,
+                    device,
+                )?),
+                SensorCfg::FrameTransformer(ft_cfg) => Box::new(FrameTransformer::compile(
+                    &entry.name,
+                    ft_cfg,
+                    model,
+                    &rigid_bindings,
                     device,
                 )?),
                 SensorCfg::Imu(imu_cfg) => {
@@ -766,6 +801,27 @@ impl InteractiveScene {
     #[must_use]
     pub fn resolve_contact(&self, name: Option<&str>) -> Option<(&str, ContactSensorMeta)> {
         self.resolve_sensor_entry(name, "contact_feet", SensorMeta::as_contact)
+    }
+
+    /// Resolves a frame-transformer sensor by explicit name or default (`"frame_transformer"` / first).
+    #[must_use]
+    pub fn resolve_frame_transformer(&self, name: Option<&str>) -> Option<(&str, usize)> {
+        self.resolve_sensor_entry(
+            name,
+            "frame_transformer",
+            SensorMeta::as_frame_transformer_targets,
+        )
+    }
+
+    #[must_use]
+    pub fn has_frame_transformer(&self, name: Option<&str>) -> bool {
+        self.resolve_frame_transformer(name).is_some()
+    }
+
+    #[must_use]
+    pub fn frame_transformer_num_targets(&self, name: Option<&str>) -> usize {
+        self.resolve_frame_transformer(name)
+            .map_or(0, |(_, num_targets)| num_targets)
     }
 
     /// Resolves an IMU sensor by explicit name or default (`"imu"` / first IMU).
@@ -2280,6 +2336,103 @@ mod tests {
         assert!((rq[w1_cube_off] - 1.8).abs() < 1e-5);
         assert!((rq[w1_cube_off + 1] - 0.0).abs() < 1e-5);
         assert!((rq[w1_cube_off + 2] - 0.8).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_transformer_computes_se3_relative_transforms_and_bptt_grads() -> TestResult {
+        use crate::scene::RigidObjectCfg;
+        use crate::sensors::{FrameCfg, FrameTransformerCfg, OffsetCfg};
+
+        let device = Device::flex();
+        let model = Model::new()?;
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        // Source: root body rotated +90 deg around Z (sensor +X -> world +Y, sensor +Y -> world -X).
+        // Targets:
+        //   0: dynamic rigid object "cube" (with +0.1m local Z offset)
+        //   1: robot link "torso_link"
+        let mut cfg = InteractiveSceneCfg::single_robot().with_frame_transformer(
+            "ee_frames",
+            FrameTransformerCfg {
+                source_body: None,
+                source_frame_offset: OffsetCfg {
+                    pos: [0.0, 0.0, 0.0],
+                    rot: [s, 0.0, 0.0, s],
+                },
+                target_frames: vec![
+                    FrameCfg::body("cube")
+                        .with_name("cube_top")
+                        .with_offset(OffsetCfg {
+                            pos: [0.0, 0.0, 0.1],
+                            rot: [1.0, 0.0, 0.0, 0.0],
+                        }),
+                    FrameCfg::body("torso_link"),
+                ],
+            },
+        );
+        cfg.upsert_rigid_object(RigidObjectCfg {
+            name: "cube".into(),
+            shape: RigidObjectShape::Box {
+                half_extents: [0.1, 0.1, 0.1],
+            },
+            init_pos: [0.0, 2.0, 0.5],
+            init_quat: [1.0, 0.0, 0.0, 0.0],
+            is_static: false,
+            mass: 1.0,
+        });
+
+        let scene = InteractiveScene::compile(&cfg, &model, None, None, 0.02, &device)?;
+        assert!(scene.has_frame_transformer(Some("ee_frames")));
+        assert_eq!(scene.frame_transformer_num_targets(Some("ee_frames")), 2);
+        assert!(scene.has_differentiable_kinematics());
+
+        // Robot at (0, 0, z_stand), identity root quat; cube at (0, 2.0, z_stand + 0.4).
+        let robot_q = floats(standing_qpos(&model, 1, 0.0, &device))?;
+        let z_stand = robot_q[2];
+        let mut full_q = robot_q;
+        full_q.extend_from_slice(&[0.0, 2.0, z_stand + 0.4, 1.0, 0.0, 0.0, 0.0]);
+        let qpos = Tensor::from_data(TensorData::new(full_q, [1, scene.total_qpos()]), &device);
+        let qvel = Tensor::zeros([1, scene.total_qvel()], &device);
+
+        let st0 = scene.reset(&qpos, &qvel, false, Key::seed(42))?;
+        let ft = st0
+            .data
+            .frame_transformer(Some("ee_frames"))
+            .ok_or("missing ee_frames")?;
+        assert_eq!(ft.target_frame_names, vec!["cube_top", "torso_link"]);
+
+        // cube_top world pos = (0, 2.0, z_stand + 0.5).
+        // Delta from source (0, 0, z_stand) in world = (0, 2.0, 0.5).
+        // Source is rotated +90° around Z => R_src^T * (0, 2.0, 0.5) = (2.0, 0.0, 0.5)!
+        let rel_pos = floats(ft.target_pos_source.clone().reshape([2, 3]))?;
+        assert!((rel_pos[0] - 2.0).abs() < 1e-4, "rel_pos={rel_pos:?}");
+        assert!(rel_pos[1].abs() < 1e-4, "rel_pos={rel_pos:?}");
+        assert!((rel_pos[2] - 0.5).abs() < 1e-4, "rel_pos={rel_pos:?}");
+
+        // Verify BPTT differentiability through recompute_kinematic_readings into BOTH robot root
+        // AND dynamic cube qpos!
+        let q_leaf = qpos.inner().autodiff().require_grad();
+        let v_leaf = qvel.inner().autodiff().require_grad();
+        let diff_data = scene.recompute_kinematic_readings(
+            &st0,
+            &q_leaf,
+            &v_leaf,
+            &st0.data,
+            None,
+            false,
+            Key::seed(43),
+        )?;
+        let ft_diff = diff_data
+            .frame_transformer(Some("ee_frames"))
+            .ok_or("missing diff ee_frames")?;
+        let loss = ft_diff.target_pos_source.clone().sum();
+        let grads = loss.backward();
+        let gq = floats(q_leaf.grad(&grads).ok_or("missing qpos grad")?)?;
+        let cube_q_start = model.qpos();
+        // d(rel_x)/d(cube_y) = +1.0, d(rel_z)/d(cube_z) = +1.0, d(rel_x)/d(root_y) = -1.0!
+        assert!((gq[cube_q_start + 1] - 1.0).abs() < 1e-4);
+        assert!((gq[cube_q_start + 2] - 1.0).abs() < 1e-4);
+        assert!(gq[1].abs() > 0.5);
         Ok(())
     }
 }

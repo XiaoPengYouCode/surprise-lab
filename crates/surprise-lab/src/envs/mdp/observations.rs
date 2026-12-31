@@ -53,6 +53,20 @@ pub const FUNC_IMU_ANG_VEL: &str = "lab::imu_ang_vel";
 pub const FUNC_IMU_PROJECTED_GRAVITY: &str = "lab::imu_projected_gravity";
 pub const FUNC_RAY_CASTER_DISTANCES: &str = "lab::ray_caster_distances";
 pub const FUNC_RAY_CASTER_CAMERA_DEPTH: &str = "lab::ray_caster_camera_depth";
+/// Registry function ID for target frame positions relative to source (`[N, M * 3]`).
+pub const FUNC_FRAME_POS_SOURCE: &str = "lab::frame_pos_source";
+/// Registry function ID for target frame quaternions relative to source (`[N, M * 4]`).
+pub const FUNC_FRAME_QUAT_SOURCE: &str = "lab::frame_quat_source";
+/// Registry function ID for target frame world positions (`[N, M * 3]`).
+pub const FUNC_FRAME_POS_W: &str = "lab::frame_pos_w";
+/// Registry function ID for a dynamic rigid object's world position (`[N, 3]`).
+pub const FUNC_RIGID_OBJECT_POS_W: &str = "lab::rigid_object_pos_w";
+/// Registry function ID for a dynamic rigid object's world orientation (`[N, 4]`).
+pub const FUNC_RIGID_OBJECT_QUAT_W: &str = "lab::rigid_object_quat_w";
+/// Registry function ID for a dynamic rigid object's world linear velocity (`[N, 3]`).
+pub const FUNC_RIGID_OBJECT_LIN_VEL_W: &str = "lab::rigid_object_lin_vel_w";
+/// Registry function ID for a dynamic rigid object's body-frame angular velocity (`[N, 3]`).
+pub const FUNC_RIGID_OBJECT_ANG_VEL_B: &str = "lab::rigid_object_ang_vel_b";
 
 fn default_one() -> f32 {
     1.0
@@ -128,6 +142,12 @@ pub struct RayCasterCameraDepthParams {
     pub sensor: Option<String>,
     #[serde(default)]
     pub use_distance_to_camera: bool,
+}
+
+/// Parameters for observations reading a named dynamic [`crate::scene::RigidObjectView`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RigidObjectRefParams {
+    pub object: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +379,76 @@ pub fn ray_caster_camera_depth(
             "sensor": sensor,
             "use_distance_to_camera": use_distance_to_camera,
         }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::frame_pos_source"` (`[N, M * 3]`).
+#[must_use]
+pub fn frame_pos_source(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_FRAME_POS_SOURCE,
+        serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::frame_quat_source"` (`[N, M * 4]`).
+#[must_use]
+pub fn frame_quat_source(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_FRAME_QUAT_SOURCE,
+        serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::frame_pos_w"` (`[N, M * 3]`).
+#[must_use]
+pub fn frame_pos_w(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_FRAME_POS_W,
+        serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::rigid_object_pos_w"` (`[N, 3]`).
+#[must_use]
+pub fn rigid_object_pos_w(name: impl Into<String>, object: impl Into<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_RIGID_OBJECT_POS_W,
+        serde_json::json!({ "object": object.into() }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::rigid_object_quat_w"` (`[N, 4]`).
+#[must_use]
+pub fn rigid_object_quat_w(name: impl Into<String>, object: impl Into<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_RIGID_OBJECT_QUAT_W,
+        serde_json::json!({ "object": object.into() }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::rigid_object_lin_vel_w"` (`[N, 3]`).
+#[must_use]
+pub fn rigid_object_lin_vel_w(name: impl Into<String>, object: impl Into<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_RIGID_OBJECT_LIN_VEL_W,
+        serde_json::json!({ "object": object.into() }),
+    )
+}
+
+/// Builds an [`ObsTermCfg`] for `"lab::rigid_object_ang_vel_b"` (`[N, 3]`).
+#[must_use]
+pub fn rigid_object_ang_vel_b(name: impl Into<String>, object: impl Into<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_RIGID_OBJECT_ANG_VEL_B,
+        serde_json::json!({ "object": object.into() }),
     )
 }
 
@@ -997,6 +1087,225 @@ pub(crate) fn register_terms() {
                 })?;
             Ok((vec![h, w], crate::envs::vec_env::ObsModality::DepthImage))
         }),
+    );
+
+    register_obs_term(
+        FUNC_FRAME_POS_SOURCE,
+        ObsFactory {
+            validate: |raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_POS_SOURCE, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_FRAME_POS_SOURCE,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_POS_SOURCE, raw)?;
+                let (sensor, m) = ctx.require_frame_transformer(p.sensor.as_deref())?;
+                Ok((
+                    Arc::new(move |view| {
+                        let ft = view.frame_transformer(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_FRAME_POS_SOURCE,
+                            }
+                        })?;
+                        let [n, mt, _] = ft.target_pos_source.dims();
+                        Ok(ft.target_pos_source.clone().reshape([n, mt * 3]))
+                    }),
+                    m * 3,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_FRAME_QUAT_SOURCE,
+        ObsFactory {
+            validate: |raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_QUAT_SOURCE, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_FRAME_QUAT_SOURCE,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_QUAT_SOURCE, raw)?;
+                let (sensor, m) = ctx.require_frame_transformer(p.sensor.as_deref())?;
+                Ok((
+                    Arc::new(move |view| {
+                        let ft = view.frame_transformer(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_FRAME_QUAT_SOURCE,
+                            }
+                        })?;
+                        let [n, mt, _] = ft.target_quat_source.dims();
+                        Ok(ft.target_quat_source.clone().reshape([n, mt * 4]))
+                    }),
+                    m * 4,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_FRAME_POS_W,
+        ObsFactory {
+            validate: |raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_POS_W, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_FRAME_POS_W,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: SensorRefParams = parse_params(FUNC_FRAME_POS_W, raw)?;
+                let (sensor, m) = ctx.require_frame_transformer(p.sensor.as_deref())?;
+                Ok((
+                    Arc::new(move |view| {
+                        let ft = view.frame_transformer(Some(&sensor)).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone(),
+                                consumer: FUNC_FRAME_POS_W,
+                            }
+                        })?;
+                        let [n, mt, _] = ft.target_pos_w.dims();
+                        Ok(ft.target_pos_w.clone().reshape([n, mt * 3]))
+                    }),
+                    m * 3,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    fn validate_rigid_object(raw: &serde_json::Value, func: &'static str) -> Result<()> {
+        let p: RigidObjectRefParams = parse_params(func, raw)?;
+        if p.object.trim().is_empty() {
+            return Err(Error::InvalidConfig {
+                field: "observations.groups.terms.object",
+                reason: format!("observation `{func}` requires non-empty rigid object name"),
+            });
+        }
+        Ok(())
+    }
+    fn resolve_dyn_rigid(
+        ctx: &crate::managers::CompileContext<'_>,
+        name: &str,
+        func: &'static str,
+    ) -> Result<crate::scene::RigidObjectView> {
+        let obj = ctx
+            .scene
+            .rigid_object(name)
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "observations.groups.terms.object",
+                reason: format!("observation `{func}` references unknown rigid object `{name}`"),
+            })?;
+        if obj.is_static() {
+            return Err(Error::InvalidConfig {
+                field: "observations.groups.terms.object",
+                reason: format!("observation `{func}` requires dynamic rigid object `{name}`"),
+            });
+        }
+        Ok(obj.clone())
+    }
+
+    register_obs_term(
+        FUNC_RIGID_OBJECT_POS_W,
+        ObsFactory {
+            validate: |raw| validate_rigid_object(raw, FUNC_RIGID_OBJECT_POS_W),
+            compile: Arc::new(move |ctx, raw| {
+                let p: RigidObjectRefParams = parse_params(FUNC_RIGID_OBJECT_POS_W, raw)?;
+                let obj = resolve_dyn_rigid(ctx, &p.object, FUNC_RIGID_OBJECT_POS_W)?;
+                Ok((
+                    Arc::new(move |view| {
+                        obj.root_pos_w(&view.next.qpos).ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "rigid object `{}` has no dynamic qpos slice",
+                                obj.name()
+                            ))
+                        })
+                    }),
+                    3,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_RIGID_OBJECT_QUAT_W,
+        ObsFactory {
+            validate: |raw| validate_rigid_object(raw, FUNC_RIGID_OBJECT_QUAT_W),
+            compile: Arc::new(move |ctx, raw| {
+                let p: RigidObjectRefParams = parse_params(FUNC_RIGID_OBJECT_QUAT_W, raw)?;
+                let obj = resolve_dyn_rigid(ctx, &p.object, FUNC_RIGID_OBJECT_QUAT_W)?;
+                Ok((
+                    Arc::new(move |view| {
+                        obj.root_quat_w(&view.next.qpos).ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "rigid object `{}` has no dynamic qpos slice",
+                                obj.name()
+                            ))
+                        })
+                    }),
+                    4,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_RIGID_OBJECT_LIN_VEL_W,
+        ObsFactory {
+            validate: |raw| validate_rigid_object(raw, FUNC_RIGID_OBJECT_LIN_VEL_W),
+            compile: Arc::new(move |ctx, raw| {
+                let p: RigidObjectRefParams = parse_params(FUNC_RIGID_OBJECT_LIN_VEL_W, raw)?;
+                let obj = resolve_dyn_rigid(ctx, &p.object, FUNC_RIGID_OBJECT_LIN_VEL_W)?;
+                Ok((
+                    Arc::new(move |view| {
+                        obj.root_lin_vel_w(&view.next.qvel).ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "rigid object `{}` has no dynamic qvel slice",
+                                obj.name()
+                            ))
+                        })
+                    }),
+                    3,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_RIGID_OBJECT_ANG_VEL_B,
+        ObsFactory {
+            validate: |raw| validate_rigid_object(raw, FUNC_RIGID_OBJECT_ANG_VEL_B),
+            compile: Arc::new(move |ctx, raw| {
+                let p: RigidObjectRefParams = parse_params(FUNC_RIGID_OBJECT_ANG_VEL_B, raw)?;
+                let obj = resolve_dyn_rigid(ctx, &p.object, FUNC_RIGID_OBJECT_ANG_VEL_B)?;
+                Ok((
+                    Arc::new(move |view| {
+                        obj.root_ang_vel_b(&view.next.qvel).ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "rigid object `{}` has no dynamic qvel slice",
+                                obj.name()
+                            ))
+                        })
+                    }),
+                    3,
+                ))
+            }),
+            needs_kinematics: false,
+        },
     );
 }
 

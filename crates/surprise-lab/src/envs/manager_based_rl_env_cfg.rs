@@ -1592,6 +1592,7 @@ impl ManagerBasedRlEnvCfg {
         let Some(sensor) = self.scene.sensor(sensor_name) else {
             let kind = match expected {
                 ExpectedSensorKind::Contact { .. } => "contact sensor",
+                ExpectedSensorKind::FrameTransformer => "frame_transformer sensor",
                 ExpectedSensorKind::Imu => "imu sensor",
                 ExpectedSensorKind::RayCaster => "ray_caster sensor",
                 ExpectedSensorKind::RayCasterCamera { .. } => "ray_caster_camera sensor",
@@ -1643,11 +1644,13 @@ impl ManagerBasedRlEnvCfg {
                 }
                 Ok(())
             }
-            (ExpectedSensorKind::Imu, SensorCfg::Imu(_))
+            (ExpectedSensorKind::FrameTransformer, SensorCfg::FrameTransformer(_))
+            | (ExpectedSensorKind::Imu, SensorCfg::Imu(_))
             | (ExpectedSensorKind::RayCaster, SensorCfg::RayCaster(_)) => Ok(()),
             (expected, actual) => {
                 let expected_label = match expected {
                     ExpectedSensorKind::Contact { .. } => "contact",
+                    ExpectedSensorKind::FrameTransformer => "frame_transformer",
                     ExpectedSensorKind::Imu => "imu",
                     ExpectedSensorKind::RayCaster => "ray_caster",
                     ExpectedSensorKind::RayCasterCamera { .. } => "ray_caster_camera",
@@ -1681,6 +1684,11 @@ impl ManagerBasedRlEnvCfg {
                     mdp::observations::FUNC_FEET_AIR_TIME => Some(ExpectedSensorKind::Contact {
                         require_air_time: true,
                     }),
+                    mdp::observations::FUNC_FRAME_POS_SOURCE
+                    | mdp::observations::FUNC_FRAME_QUAT_SOURCE
+                    | mdp::observations::FUNC_FRAME_POS_W => {
+                        Some(ExpectedSensorKind::FrameTransformer)
+                    }
                     mdp::observations::FUNC_IMU_LIN_ACC
                     | mdp::observations::FUNC_IMU_ANG_VEL
                     | mdp::observations::FUNC_IMU_PROJECTED_GRAVITY => {
@@ -1768,6 +1776,7 @@ impl ManagerBasedRlEnvCfg {
 #[derive(Clone, Copy)]
 enum ExpectedSensorKind {
     Contact { require_air_time: bool },
+    FrameTransformer,
     Imu,
     RayCaster,
     RayCasterCamera { require_distance_to_camera: bool },

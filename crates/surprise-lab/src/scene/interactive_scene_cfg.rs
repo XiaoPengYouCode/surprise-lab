@@ -10,8 +10,8 @@
 
 use crate::assets::Model;
 use crate::sensors::{
-    ContactBodyFilter, ContactSensorCfg, ImuCfg, RayCasterCameraCfg, RayCasterCfg, SensorCfg,
-    SensorEntryCfg,
+    ContactBodyFilter, ContactSensorCfg, FrameTransformerCfg, ImuCfg, RayCasterCameraCfg,
+    RayCasterCfg, SensorCfg, SensorEntryCfg,
 };
 use crate::terrains::TerrainCfg;
 use crate::{Error, Result};
@@ -516,6 +516,20 @@ impl InteractiveSceneCfg {
                 force_threshold,
                 track_air_time: false,
             }),
+        });
+        self
+    }
+
+    /// Upserts a named differentiable [`crate::sensors::FrameTransformer`].
+    #[must_use]
+    pub fn with_frame_transformer(
+        mut self,
+        name: impl Into<String>,
+        cfg: FrameTransformerCfg,
+    ) -> Self {
+        self.upsert_sensor(SensorEntryCfg {
+            name: name.into(),
+            cfg: SensorCfg::FrameTransformer(cfg),
         });
         self
     }
