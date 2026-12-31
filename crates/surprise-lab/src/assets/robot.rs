@@ -5,11 +5,14 @@
 //! [`RobotSpec::from_engine_model`].
 
 use crate::Result;
+use crate::scene::SCENE_GROUP_ROBOT;
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use serde::Deserialize;
+use std::collections::HashMap;
+use surprise_engine::RayGeom;
 use surprise_engine::layout::Layout;
 use surprise_model::{
-    ActuatorMode, Camera, CameraMode, CameraProjection, EngineModel, GeomType, JointType,
+    ActuatorMode, Camera, CameraMode, CameraProjection, EngineModel, GeomType, JointType, MeshData,
     RobotProfile,
 };
 
@@ -153,6 +156,10 @@ pub struct RobotSpec {
     /// so reset randomization preserves consistent closed-chain joint geometry.
     pub has_closed_chain: bool,
     pub cameras: Vec<ModelCamera>,
+    /// Dynamic link geoms (`body = link_idx + 1`, `group = SCENE_GROUP_ROBOT`) for scene ray-casting.
+    pub render_geoms: Vec<RayGeom>,
+    /// Triangle meshes referenced by [`Self::render_geoms`].
+    pub render_meshes: Vec<MeshData>,
 }
 
 impl RobotSpec {
@@ -234,6 +241,8 @@ impl RobotSpec {
                 },
                 link: Some(torso),
             }],
+            render_geoms: Vec::new(),
+            render_meshes: Vec::new(),
         })
     }
 
@@ -557,6 +566,8 @@ impl RobotSpec {
             });
         }
 
+        let (render_geoms, render_meshes) = extract_robot_render_geometry(model)?;
+
         Ok(Self {
             id: model.robot.clone(),
             name: model.robot.clone(),
@@ -583,6 +594,8 @@ impl RobotSpec {
             init_root_z,
             has_closed_chain,
             cameras,
+            render_geoms,
+            render_meshes,
         })
     }
 
@@ -688,6 +701,58 @@ impl RobotSpec {
         }
         Ok(self)
     }
+}
+
+fn extract_robot_render_geometry(model: &EngineModel) -> Result<(Vec<RayGeom>, Vec<MeshData>)> {
+    let mut geoms = Vec::new();
+    let mut meshes = Vec::new();
+    let mut mesh_remap: HashMap<usize, i32> = HashMap::new();
+    let num_bodies = model.bodies.len();
+    for g in &model.geoms {
+        if g.body == 0 || g.body >= num_bodies {
+            continue;
+        }
+        if matches!(
+            g.kind,
+            GeomType::Plane | GeomType::Hfield | GeomType::BoxTerrain
+        ) {
+            continue;
+        }
+        let dataid = if g.kind == GeomType::Mesh {
+            let Ok(src_id) = usize::try_from(g.dataid) else {
+                continue;
+            };
+            let Some(mesh) = model.meshes.get(src_id) else {
+                continue;
+            };
+            if let Some(&mapped) = mesh_remap.get(&src_id) {
+                mapped
+            } else {
+                let mapped = i32::try_from(meshes.len())?;
+                meshes.push(mesh.clone());
+                mesh_remap.insert(src_id, mapped);
+                mapped
+            }
+        } else {
+            -1
+        };
+        geoms.push(RayGeom {
+            kind: g.kind,
+            body: g.body,
+            pos: [g.pos[0] as f32, g.pos[1] as f32, g.pos[2] as f32],
+            quat: [
+                g.quat[0] as f32,
+                g.quat[1] as f32,
+                g.quat[2] as f32,
+                g.quat[3] as f32,
+            ],
+            size: [g.size[0] as f32, g.size[1] as f32, g.size[2] as f32],
+            rbound: g.rbound as f32,
+            group: SCENE_GROUP_ROBOT,
+            dataid,
+        });
+    }
+    Ok((geoms, meshes))
 }
 
 fn resolve_engine_camera_link(num_links: usize, body_idx: usize) -> Result<Option<usize>> {

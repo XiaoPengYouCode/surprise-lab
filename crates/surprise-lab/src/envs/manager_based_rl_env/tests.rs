@@ -224,6 +224,8 @@ fn synthetic_serialleg_spec(with_feet: bool) -> RobotSpec {
         init_root_z: Some(0.22),
         has_closed_chain: true,
         cameras: Vec::new(),
+        render_geoms: Vec::new(),
+        render_meshes: Vec::new(),
     }
 }
 

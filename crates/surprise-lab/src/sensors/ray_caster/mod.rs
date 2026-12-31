@@ -427,6 +427,11 @@ impl Sensor for RayCaster {
         self.mount.max_qpos_idx()
     }
 
+    fn needs_dynamic_ray_pose(&self) -> bool {
+        matches!(self.cfg.target, RayCasterTarget::All)
+            || matches!(self.cfg.target, RayCasterTarget::Groups(g) if g[2])
+    }
+
     fn reset(&self, ctx: &SensorStepCtx<'_>) -> Result<(SensorData, SensorState)> {
         let [n, _] = ctx.qpos.dims();
         let drift = sample_drift_xy(n, self.cfg.drift_range, ctx.noisy, ctx.key, ctx.device)?;
@@ -434,7 +439,7 @@ impl Sensor for RayCaster {
         let reading = self.cast_internal(
             &pos_w,
             &quat_w,
-            None,
+            ctx.ray_pose,
             Some(&drift),
             self.cached_bodyexclude.as_ref(),
         )?;
@@ -462,7 +467,7 @@ impl Sensor for RayCaster {
             self.cast_internal(
                 &pos_w,
                 &quat_w,
-                None,
+                ctx.ray_pose,
                 drift,
                 self.cached_bodyexclude.as_ref(),
             )?
@@ -499,7 +504,7 @@ impl Sensor for RayCaster {
         let reading = self.cast_internal(
             &pos_w,
             &quat_w,
-            None,
+            ctx.ray_pose,
             drift,
             self.cached_bodyexclude.as_ref(),
         )?;

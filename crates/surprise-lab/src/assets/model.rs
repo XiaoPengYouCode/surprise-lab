@@ -4,7 +4,8 @@ use crate::assets::robot::{
 };
 use nalgebra::{Quaternion, Unit, UnitQuaternion, Vector3};
 use std::borrow::Cow;
-use surprise_model::{Camera, parse_mjcf_cameras};
+use surprise_engine::RayGeom;
+use surprise_model::{Camera, MeshData, parse_mjcf_cameras};
 
 pub use crate::assets::robot::{G1_JOINTS as JOINTS, G1_TRACKED_BODIES as BODY_NAMES, Link};
 
@@ -52,6 +53,10 @@ pub struct Model {
     /// True when the robot has closed-chain `<equality>` constraints.
     pub has_closed_chain: bool,
     pub cameras: Vec<ModelCamera>,
+    /// Dynamic link geoms (`body = link_idx + 1`, `group = SCENE_GROUP_ROBOT`) for scene ray-casting.
+    pub render_geoms: Vec<RayGeom>,
+    /// Triangle meshes referenced by [`Self::render_geoms`].
+    pub render_meshes: Vec<MeshData>,
 }
 #[derive(Clone, Copy, Default)]
 pub struct Body {
@@ -208,6 +213,8 @@ impl Model {
             init_root_z: spec.init_root_z,
             has_closed_chain: spec.has_closed_chain,
             cameras: spec.cameras.clone(),
+            render_geoms: spec.render_geoms.clone(),
+            render_meshes: spec.render_meshes.clone(),
         };
         let standing_h = model.nominal_standing_z();
         model.height_scale = (standing_h / 0.70).clamp(0.18, 1.0);

@@ -24,6 +24,7 @@ use crate::Result;
 use crate::terrains::TerrainSampler;
 use burn::tensor::{Bool, Device, Int, Tensor};
 use serde::{Deserialize, Serialize};
+use surprise_engine::RayPose;
 use surprise_kernel::random::Key;
 
 /// Supported sensor configurations declared on [`crate::scene::InteractiveSceneCfg`].
@@ -358,6 +359,8 @@ pub struct SensorStepCtx<'a> {
     pub qvel: &'a Tensor<2>,
     pub engine_contact_forces: Option<&'a Tensor<2>>,
     pub terrain: Option<&'a TerrainSampler>,
+    /// Per-world body poses `[N, nb, 3]` / `[N, nb, 4]` for dynamic robot ray-casting when active.
+    pub ray_pose: Option<&'a RayPose>,
     pub control_dt: f64,
     pub noisy: bool,
     pub key: Key,
@@ -378,6 +381,12 @@ pub trait Sensor: Send + Sync {
     }
 
     fn is_differentiable(&self) -> bool {
+        false
+    }
+
+    /// True if this sensor's ray filter includes dynamic robot geometry (group 2) and therefore
+    /// requires per-step batched body poses (`RayPose`).
+    fn needs_dynamic_ray_pose(&self) -> bool {
         false
     }
 

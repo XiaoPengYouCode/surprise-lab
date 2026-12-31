@@ -8,18 +8,21 @@
 //!   and never own or manage sensors directly.
 
 use crate::assets::Model;
-use crate::scene::{InteractiveSceneCfg, build_scene_render_context};
+use crate::scene::{
+    ArticulationView, InteractiveSceneCfg, RigidObjectView, build_scene_render_context_with_robot,
+};
 use crate::sensors::{
     ContactSensor, ContactSensorData, ContactSensorMeta, Imu, ImuData, ImuSensorMeta, RayCaster,
     RayCasterCamera, RayCasterCameraData, RayCasterCameraMeta, RayCasterData, Sensor, SensorCfg,
     SensorData, SensorMeta, SensorState, SensorStepCtx,
 };
 use crate::terrains::{GeneratedTerrain, TerrainSampler};
+use crate::utils::BodyPoseKinematics;
 use crate::{Error, Result};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use surprise_engine::RenderContext;
+use surprise_engine::{RayPose, RenderContext};
 use surprise_kernel::random::Key;
 
 /// Per-step snapshot of all sensor outputs in an [`InteractiveScene`].
@@ -158,7 +161,11 @@ pub struct InteractiveScene {
     generated_terrain: Option<GeneratedTerrain>,
     terrain: Option<TerrainSampler>,
     render_context: Option<Arc<RenderContext>>,
+    articulations: BTreeMap<String, ArticulationView>,
+    rigid_objects: BTreeMap<String, RigidObjectView>,
     sensors: BTreeMap<String, Box<dyn Sensor>>,
+    body_kinematics: Option<BodyPoseKinematics>,
+    has_robot_render_geoms: bool,
     control_dt: f64,
     device: Device,
 }
@@ -186,6 +193,7 @@ impl InteractiveScene {
             .primary_articulation()
             .map_or("robot", |a| a.name.as_str());
 
+        let has_robot_render_geoms = !model.render_geoms.is_empty();
         let needs_rc = cfg.sensors.iter().any(|s| {
             matches!(
                 s.cfg,
@@ -193,15 +201,33 @@ impl InteractiveScene {
             )
         });
         let render_context = if needs_rc {
-            Some(Arc::new(build_scene_render_context(
+            Some(Arc::new(build_scene_render_context_with_robot(
                 generated_terrain.as_ref(),
                 &cfg.rigid_objects,
+                &model.render_geoms,
+                &model.render_meshes,
                 &[],
                 device,
             )?))
         } else {
             None
         };
+        let body_kinematics = if needs_rc && has_robot_render_geoms {
+            Some(BodyPoseKinematics::new(model, device)?)
+        } else {
+            None
+        };
+
+        let articulations = cfg
+            .articulations
+            .iter()
+            .map(|a| (a.name.clone(), ArticulationView::from_model(a, model)))
+            .collect();
+        let rigid_objects = cfg
+            .rigid_objects
+            .iter()
+            .map(|o| (o.name.clone(), RigidObjectView::from_cfg(o)))
+            .collect();
 
         let mut sensors: BTreeMap<String, Box<dyn Sensor>> = BTreeMap::new();
         for entry in &cfg.sensors {
@@ -251,7 +277,11 @@ impl InteractiveScene {
             generated_terrain,
             terrain,
             render_context,
+            articulations,
+            rigid_objects,
             sensors,
+            body_kinematics,
+            has_robot_render_geoms,
             control_dt,
             device: device.clone(),
         })
@@ -278,8 +308,58 @@ impl InteractiveScene {
     }
 
     #[must_use]
+    pub fn articulations(&self) -> &BTreeMap<String, ArticulationView> {
+        &self.articulations
+    }
+
+    /// Looks up a compiled articulation by explicit name, or returns the primary articulation
+    /// when `name` is `None`.
+    #[must_use]
+    pub fn articulation(&self, name: Option<&str>) -> Option<&ArticulationView> {
+        match name {
+            Some(n) => self.articulations.get(n),
+            None => self
+                .cfg
+                .primary_articulation()
+                .and_then(|a| self.articulations.get(&a.name))
+                .or_else(|| self.articulations.values().next()),
+        }
+    }
+
+    #[must_use]
+    pub fn rigid_objects(&self) -> &BTreeMap<String, RigidObjectView> {
+        &self.rigid_objects
+    }
+
+    #[must_use]
+    pub fn rigid_object(&self, name: &str) -> Option<&RigidObjectView> {
+        self.rigid_objects.get(name)
+    }
+
+    #[must_use]
+    pub fn sensors(&self) -> &BTreeMap<String, Box<dyn Sensor>> {
+        &self.sensors
+    }
+
+    #[must_use]
     pub fn sensor(&self, name: &str) -> Option<&dyn Sensor> {
         self.sensors.get(name).map(Box::as_ref)
+    }
+
+    /// True when the scene has dynamic robot geoms in its [`RenderContext`] and at least one
+    /// active ray sensor targets dynamic robot geometry (group 2).
+    #[must_use]
+    pub fn needs_dynamic_ray_pose(&self) -> bool {
+        self.has_robot_render_geoms
+            && self.body_kinematics.is_some()
+            && self.sensors.values().any(|s| s.needs_dynamic_ray_pose())
+    }
+
+    fn eval_dynamic_ray_pose(&self, qpos: &Tensor<2>) -> Option<RayPose> {
+        if !self.needs_dynamic_ray_pose() {
+            return None;
+        }
+        self.body_kinematics.as_ref().map(|kin| kin.eval(qpos))
     }
 
     pub fn sensor_names(&self) -> impl Iterator<Item = &str> {
@@ -476,6 +556,7 @@ impl InteractiveScene {
         key: Key,
     ) -> Result<SceneState> {
         let n = self.validate_kinematics_inputs(qpos, qvel)?;
+        let ray_pose = self.eval_dynamic_ray_pose(qpos);
         let mut data_map = BTreeMap::new();
         let mut state_map = BTreeMap::new();
 
@@ -485,6 +566,7 @@ impl InteractiveScene {
                 qvel,
                 engine_contact_forces: None,
                 terrain: self.terrain.as_ref(),
+                ray_pose: ray_pose.as_ref(),
                 control_dt: self.control_dt,
                 noisy,
                 key: key.child(u32::try_from(idx)?),
@@ -631,6 +713,7 @@ impl InteractiveScene {
             }
         }
 
+        let ray_pose = self.eval_dynamic_ray_pose(qpos);
         let mut data_map = BTreeMap::new();
         let mut state_map = BTreeMap::new();
         for (idx, (name, sensor)) in self.sensors.iter().enumerate() {
@@ -639,6 +722,7 @@ impl InteractiveScene {
                 qvel,
                 engine_contact_forces,
                 terrain: self.terrain.as_ref(),
+                ray_pose: ray_pose.as_ref(),
                 control_dt: self.control_dt,
                 noisy,
                 key: key.child(u32::try_from(idx)?),
@@ -678,6 +762,9 @@ impl InteractiveScene {
                 actual: format!("batch size {}", prev_state.num_envs),
             });
         }
+        let ray_pose = qpos_mutated
+            .then(|| self.eval_dynamic_ray_pose(qpos))
+            .flatten();
         for (idx, (name, sensor)) in self.sensors.iter().enumerate() {
             if let Some(sensor_state) = state.sensors.get_mut(name) {
                 let ctx = SensorStepCtx {
@@ -685,6 +772,7 @@ impl InteractiveScene {
                     qvel,
                     engine_contact_forces: None,
                     terrain: self.terrain.as_ref(),
+                    ray_pose: ray_pose.as_ref(),
                     control_dt: self.control_dt,
                     noisy,
                     key: key.child(u32::try_from(idx)?),
@@ -735,6 +823,7 @@ impl InteractiveScene {
                 qvel,
                 engine_contact_forces: None,
                 terrain: self.terrain.as_ref(),
+                ray_pose: None,
                 control_dt: self.control_dt,
                 noisy,
                 key: key.child(u32::try_from(idx)?),
@@ -771,6 +860,7 @@ impl InteractiveScene {
                 qvel,
                 engine_contact_forces: None,
                 terrain: self.terrain.as_ref(),
+                ray_pose: None,
                 control_dt: self.control_dt,
                 noisy: false,
                 key: Key::seed(0),
@@ -1402,6 +1492,214 @@ mod tests {
         cam_no_excl.exclude_self_body = false;
         let cam_off = RayCasterCamera::compile("cam_off", &cam_no_excl, &model, rc, 0.02, &device)?;
         assert_eq!(cam_off.exclude_body(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_robot_mesh_raycast_tracks_motion_and_respects_exclude_self_body() -> TestResult {
+        use crate::scene::{RigidObjectCfg, RigidObjectShape, SCENE_GROUP_ROBOT};
+        use crate::sensors::{
+            GridOrdering, GridPatternCfg, OffsetCfg, RayAlignment, RayCasterCfg, RayCasterTarget,
+            RayPatternCfg,
+        };
+        use surprise_engine::RayGeom;
+        use surprise_model::{GeomType, MeshData};
+
+        let device = Device::flex();
+        let mut model = Model::new()?;
+        let torso_idx = model
+            .links
+            .iter()
+            .position(|l| l.name == "torso_link")
+            .ok_or("missing torso_link")?;
+        let torso_body = torso_idx + 1;
+
+        // Attach a self-occluding sphere on root body (body 1) right in front of the root origin,
+        // and a dynamic triangle-mesh cube on torso_link (torso_body) 0.5m in front of torso (+X).
+        let cube_xy = 0.15_f64;
+        let cube_z = 0.60_f64;
+        let mesh = MeshData {
+            name: "torso_shield".into(),
+            vert: vec![
+                [-cube_xy, -cube_xy, -cube_z],
+                [cube_xy, -cube_xy, -cube_z],
+                [cube_xy, cube_xy, -cube_z],
+                [-cube_xy, cube_xy, -cube_z],
+                [-cube_xy, -cube_xy, cube_z],
+                [cube_xy, -cube_xy, cube_z],
+                [cube_xy, cube_xy, cube_z],
+                [-cube_xy, cube_xy, cube_z],
+            ],
+            face: vec![
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 3, 2],
+                [0, 2, 1],
+                [0, 1, 5],
+                [0, 5, 4],
+                [3, 7, 6],
+                [3, 6, 2],
+                [0, 4, 7],
+                [0, 7, 3],
+                [1, 2, 6],
+                [1, 6, 5],
+            ],
+        };
+        model.render_meshes.push(mesh);
+        model.render_geoms.push(RayGeom {
+            kind: GeomType::Sphere,
+            body: 1, // root link (pelvis)
+            pos: [0.35, 0.0, 0.0],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            size: [0.10, 0.0, 0.0],
+            rbound: 0.10,
+            group: SCENE_GROUP_ROBOT,
+            dataid: -1,
+        });
+        model.render_geoms.push(RayGeom {
+            kind: GeomType::Mesh,
+            body: torso_body,
+            pos: [0.80, 0.0, 0.0],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            size: [1.0; 3],
+            rbound: 0.70,
+            group: SCENE_GROUP_ROBOT,
+            dataid: 0,
+        });
+
+        let single_forward_ray = |target: RayCasterTarget, exclude_self_body: bool| RayCasterCfg {
+            body_name: None, // mounted on root (body 1)
+            camera_name: None,
+            offset: OffsetCfg {
+                pos: [0.0, 0.0, 0.0],
+                rot: [1.0, 0.0, 0.0, 0.0],
+            },
+            ray_alignment: RayAlignment::Base,
+            pattern: RayPatternCfg::Grid(GridPatternCfg {
+                resolution: 0.02,
+                size: [0.02, 0.02],
+                direction: [1.0, 0.0, 0.0],
+                ordering: GridOrdering::Xy,
+            }),
+            max_distance: 5.0,
+            drift_range: [0.0, 0.0],
+            update_period: 0.0,
+            exclude_self_body,
+            compute_normals: false,
+            target,
+        };
+
+        // 1. TerrainAndStatic ignores robot geoms and does NOT require dynamic RayPose.
+        let mut static_cfg = InteractiveSceneCfg::single_robot().with_ray_caster(
+            "static_rc",
+            single_forward_ray(RayCasterTarget::TerrainAndStatic, true),
+        );
+        static_cfg.upsert_rigid_object(RigidObjectCfg {
+            name: "wall".into(),
+            shape: RigidObjectShape::Box {
+                half_extents: [0.1, 2.0, 2.0],
+            },
+            init_pos: [3.0, 0.0, 1.0],
+            init_quat: [1.0, 0.0, 0.0, 0.0],
+            is_static: true,
+            mass: 1.0,
+        });
+        let static_scene =
+            InteractiveScene::compile(&static_cfg, &model, None, None, 0.02, &device)?;
+        assert!(!static_scene.needs_dynamic_ray_pose());
+        let q_stand = standing_qpos(&model, 1, 0.0, &device);
+        let v_zero = zero_qvel(&model, 1, &device);
+        let st_static = static_scene.reset(&q_stand, &v_zero, false, Key::seed(1))?;
+        let d_static = floats(
+            st_static
+                .data
+                .ray_caster(Some("static_rc"))
+                .ok_or("missing static_rc")?
+                .distances
+                .clone(),
+        )?;
+        // Hits static wall at x = 3.0 - 0.1 = 2.9m, ignoring robot geoms at x = 0.35 and 0.80.
+        assert!(
+            (d_static[0] - 2.9).abs() < 1e-2,
+            "expected wall at 2.9m, got {}",
+            d_static[0]
+        );
+
+        // 2. RayCasterTarget::All with exclude_self_body=true vs false:
+        //    - exclude_self_body=true skips body 1's sphere at x=0.35 and hits body torso's mesh
+        //      (centered at torso_x + 0.80, front face at ~0.65m).
+        //    - exclude_self_body=false hits body 1's own sphere at x = 0.35 - 0.10 = 0.25m.
+        let mut dyn_cfg = InteractiveSceneCfg::single_robot()
+            .with_ray_caster("excl_on", single_forward_ray(RayCasterTarget::All, true))
+            .with_ray_caster("excl_off", single_forward_ray(RayCasterTarget::All, false));
+        // Add a wall at x=3.0 so miss would be 2.9m.
+        dyn_cfg.upsert_rigid_object(RigidObjectCfg {
+            name: "wall".into(),
+            shape: RigidObjectShape::Box {
+                half_extents: [0.1, 2.0, 2.0],
+            },
+            init_pos: [3.0, 0.0, 1.0],
+            init_quat: [1.0, 0.0, 0.0, 0.0],
+            is_static: true,
+            mass: 1.0,
+        });
+        let dyn_scene = InteractiveScene::compile(&dyn_cfg, &model, None, None, 0.02, &device)?;
+        assert!(dyn_scene.needs_dynamic_ray_pose());
+
+        // Batch of 2 worlds: world 0 has robot at x=0, world 1 has robot translated to x=1.0
+        // (both robots should see their own torso mesh at the exact same relative distance ~0.65m,
+        // proving per-world dynamic RayPose updates!).
+        let mut q2_data = floats(standing_qpos(&model, 2, 0.0, &device))?;
+        let nq = model.qpos();
+        q2_data[nq] = 1.0; // world 1 shifted +1m in X
+        let q2 = Tensor::from_data(TensorData::new(q2_data, [2, nq]), &device);
+        let v2 = zero_qvel(&model, 2, &device);
+
+        // Elevate torso ray origin to match torso link height in local root frame so the ray
+        // passes straight through the torso mesh.
+        let st_dyn = dyn_scene.reset(&q2, &v2, false, Key::seed(2))?;
+        let d_off = floats(
+            st_dyn
+                .data
+                .ray_caster(Some("excl_off"))
+                .ok_or("missing excl_off")?
+                .distances
+                .clone(),
+        )?;
+        let d_on = floats(
+            st_dyn
+                .data
+                .ray_caster(Some("excl_on"))
+                .ok_or("missing excl_on")?
+                .distances
+                .clone(),
+        )?;
+        // excl_off hits root's own sphere at ~0.25m in BOTH worlds (4 rays per world).
+        let nr = 4;
+        assert!(
+            (d_off[0] - 0.25).abs() < 0.02 && (d_off[nr] - 0.25).abs() < 0.02,
+            "expected self-hit near 0.25m in both worlds, got {d_off:?}"
+        );
+        // excl_on skips root's sphere and hits torso_link's dynamic mesh at ~0.65m in BOTH worlds
+        // (despite world 1 being shifted +1.0m in X relative to the static wall at x=3.0).
+        assert!(
+            (d_on[0] - 0.65).abs() < 0.06 && (d_on[nr] - 0.65).abs() < 0.06,
+            "expected dynamic torso mesh hit near 0.65m in both worlds, got {d_on:?}"
+        );
+        assert!(
+            (d_on[0] - d_on[nr]).abs() < 1e-3,
+            "both worlds should observe identical body-relative distance to torso mesh: {d_on:?}"
+        );
+        // Verify entity views on InteractiveScene.
+        let art = dyn_scene.articulation(None).ok_or("missing articulation")?;
+        assert_eq!(art.name(), "robot");
+        assert_eq!(art.num_joints(), model.joints());
+        assert_eq!(art.num_bodies(), model.links.len());
+        assert!(!art.find_bodies("torso").is_empty());
+        assert!(!art.find_joints("knee").is_empty());
+        let wall = dyn_scene.rigid_object("wall").ok_or("missing wall")?;
+        assert!(wall.is_static());
+        assert_eq!(wall.init_pos(), [3.0, 0.0, 1.0]);
         Ok(())
     }
 }

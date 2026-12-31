@@ -11,6 +11,7 @@ use crate::sensors::ray_caster::camera_cfg::{
     CameraDataType, DepthClippingBehavior, RayCasterCameraCfg,
 };
 use crate::sensors::ray_caster::cfg::RayAlignment;
+use crate::sensors::ray_caster::cfg::RayCasterTarget;
 use crate::sensors::ray_caster::data::{RayCasterCameraData, RayCasterCameraState};
 use crate::sensors::ray_caster::patterns::{
     CameraConvention, CompiledRayPattern, PinholeCameraPatternCfg, RayPatternCfg, compile_pattern,
@@ -460,6 +461,11 @@ impl Sensor for RayCasterCamera {
         self.mount.max_qpos_idx()
     }
 
+    fn needs_dynamic_ray_pose(&self) -> bool {
+        matches!(self.cfg.target, RayCasterTarget::All)
+            || matches!(self.cfg.target, RayCasterTarget::Groups(g) if g[2])
+    }
+
     fn reset(&self, ctx: &SensorStepCtx<'_>) -> Result<(SensorData, SensorState)> {
         let [n, _] = ctx.qpos.dims();
         let drift = sample_drift_xy(
@@ -481,7 +487,7 @@ impl Sensor for RayCasterCamera {
         let reading = self.cast_internal(
             &pos_w,
             &quat_w,
-            None,
+            ctx.ray_pose,
             Some(&drift),
             self.has_rot_noise.then_some(&rot_offset),
             self.cached_bodyexclude.as_ref(),
@@ -522,7 +528,7 @@ impl Sensor for RayCasterCamera {
             self.cast_internal(
                 &pos_w,
                 &quat_w,
-                None,
+                ctx.ray_pose,
                 drift,
                 rot_offset,
                 self.cached_bodyexclude.as_ref(),
@@ -586,7 +592,7 @@ impl Sensor for RayCasterCamera {
         let current = self.cast_internal(
             &pos_w,
             &quat_w,
-            None,
+            ctx.ray_pose,
             Some(&cam_state.drift),
             rot_offset,
             self.cached_bodyexclude.as_ref(),

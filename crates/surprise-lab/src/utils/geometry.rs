@@ -116,11 +116,73 @@ pub fn angle_squared<const D: usize>(q: &Tensor<D>, r: &Tensor<D>) -> Tensor<D> 
     (x * p * 8.).square()
 }
 
+#[derive(Clone)]
 struct Layer {
     index: Tensor<1, Int>,
     axis: Tensor<3>,
     offset: Tensor<3>,
     rotation: Tensor<3>,
+}
+
+fn build_layers(model: &Model, body_ids: &[usize], device: &Device) -> Result<Vec<Layer>> {
+    let joints = model.joints();
+    let paths: Vec<_> = body_ids
+        .iter()
+        .map(|&id| {
+            let mut id = id;
+            let mut path = Vec::new();
+            while id != 0 {
+                path.push(id);
+                id = model.links[id].parent;
+            }
+            path.reverse();
+            path
+        })
+        .collect();
+    let count = paths.len();
+    (0..paths.iter().map(Vec::len).max().unwrap_or_default())
+        .map(|depth| {
+            let mut indices = Vec::with_capacity(count);
+            let mut axes = Vec::with_capacity(3 * count);
+            let mut offsets = Vec::with_capacity(3 * count);
+            let mut rotations = Vec::with_capacity(4 * count);
+            for path in &paths {
+                if let Some(&id) = path.get(depth) {
+                    let link = &model.links[id];
+                    indices.push(i32::try_from(id - 1)?);
+                    let anorm = link
+                        .axis
+                        .iter()
+                        .map(|v| v * v)
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    axes.extend(link.axis.map(|v| (v / anorm) as f32));
+                    offsets.extend(link.offset.map(|v| v as f32));
+                    let norm = link
+                        .rotation
+                        .iter()
+                        .map(|v| v * v)
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    rotations.extend(link.rotation.map(|v| (v / norm) as f32));
+                } else {
+                    // Chain already terminated: apply identity transform and zero joint angle/vel.
+                    indices.push(i32::try_from(joints)?);
+                    axes.extend([0.0f32, 0.0, 1.0]);
+                    offsets.extend([0.0f32, 0.0, 0.0]);
+                    rotations.extend([1.0f32, 0.0, 0.0, 0.0]);
+                }
+            }
+            Ok(Layer {
+                index: Tensor::from_data(TensorData::new(indices, [count]), device),
+                axis: Tensor::from_data(TensorData::new(axes, [1, count, 3]), device),
+                offset: Tensor::from_data(TensorData::new(offsets, [1, count, 3]), device),
+                rotation: Tensor::from_data(TensorData::new(rotations, [1, count, 4]), device),
+            })
+        })
+        .collect()
 }
 
 pub struct ChainStep {
@@ -139,65 +201,7 @@ pub struct Kinematics {
 impl Kinematics {
     pub fn new(model: &Model, device: &Device) -> Result<Self> {
         let joints = model.joints();
-        let paths: Vec<_> = model
-            .tracked
-            .iter()
-            .map(|&id| {
-                let mut id = id;
-                let mut path = Vec::new();
-                while id != 0 {
-                    path.push(id);
-                    id = model.links[id].parent;
-                }
-                path.reverse();
-                path
-            })
-            .collect();
-        let count = paths.len();
-        let layers = (0..paths.iter().map(Vec::len).max().unwrap_or_default())
-            .map(|depth| {
-                let mut indices = Vec::with_capacity(count);
-                let mut axes = Vec::with_capacity(3 * count);
-                let mut offsets = Vec::with_capacity(3 * count);
-                let mut rotations = Vec::with_capacity(4 * count);
-                for path in &paths {
-                    if let Some(&id) = path.get(depth) {
-                        let link = &model.links[id];
-                        indices.push(i32::try_from(id - 1)?);
-                        let anorm = link
-                            .axis
-                            .iter()
-                            .map(|v| v * v)
-                            .sum::<f64>()
-                            .sqrt()
-                            .max(1e-12);
-                        axes.extend(link.axis.map(|v| (v / anorm) as f32));
-                        offsets.extend(link.offset.map(|v| v as f32));
-                        let norm = link
-                            .rotation
-                            .iter()
-                            .map(|v| v * v)
-                            .sum::<f64>()
-                            .sqrt()
-                            .max(1e-12);
-                        rotations.extend(link.rotation.map(|v| (v / norm) as f32));
-                    } else {
-                        // Chain already terminated: apply identity transform and zero joint angle/vel.
-                        indices.push(i32::try_from(joints)?);
-                        axes.extend([0.0f32, 0.0, 1.0]);
-                        offsets.extend([0.0f32, 0.0, 0.0]);
-                        rotations.extend([1.0f32, 0.0, 0.0, 0.0]);
-                    }
-                }
-                Ok(Layer {
-                    index: Tensor::from_data(TensorData::new(indices, [count]), device),
-                    axis: Tensor::from_data(TensorData::new(axes, [1, count, 3]), device),
-                    offset: Tensor::from_data(TensorData::new(offsets, [1, count, 3]), device),
-                    rotation: Tensor::from_data(TensorData::new(rotations, [1, count, 4]), device),
-                })
-            })
-            .collect::<Result<_>>()?;
-
+        let layers = build_layers(model, &model.tracked, device)?;
         let torso_steps = Self::chain(model, model.torso, device);
 
         Ok(Self {
@@ -303,6 +307,71 @@ impl Kinematics {
             );
         }
         cat(vec![pos, q, v, w])
+    }
+}
+
+/// Batched forward kinematics producing [`surprise_engine::RayPose`] (`xpos: [N, nb, 3]`,
+/// `xquat: [N, nb, 4]`) for all bodies (`0 = world`, `1..=num_links = links`) on a non-autodiff
+/// device for dynamic scene ray-casting.
+#[derive(Clone)]
+pub struct BodyPoseKinematics {
+    joints: usize,
+    num_links: usize,
+    layers: Vec<Layer>,
+    base_dev: Device,
+    world_quat: Tensor<3>,
+}
+
+impl BodyPoseKinematics {
+    pub fn new(model: &Model, device: &Device) -> Result<Self> {
+        let base_dev = device.clone().without_autodiff();
+        let num_links = model.links.len();
+        let all_links: Vec<usize> = (0..num_links).collect();
+        let layers = build_layers(model, &all_links, &base_dev)?;
+        let world_quat = Tensor::from_data(
+            TensorData::new(vec![1.0_f32, 0.0, 0.0, 0.0], [1, 1, 4]),
+            &base_dev,
+        );
+        Ok(Self {
+            joints: model.joints(),
+            num_links,
+            layers,
+            base_dev,
+            world_quat,
+        })
+    }
+
+    #[must_use]
+    pub fn eval(&self, qpos: &Tensor<2>) -> surprise_engine::RayPose {
+        let qpos_b = match_device(qpos.clone().inner(), &self.base_dev);
+        let [n, _] = qpos_b.dims();
+        let pad = Tensor::zeros([n, 1], &self.base_dev);
+        let angles = cat(vec![part(&qpos_b, 7, self.joints), pad]);
+        let mut pos = part(&qpos_b, 0, 3)
+            .unsqueeze_dim::<3>(1)
+            .repeat_dim(1, self.num_links);
+        let mut q = unit_root(&qpos_b)
+            .unsqueeze_dim::<3>(1)
+            .repeat_dim(1, self.num_links);
+        for layer in &self.layers {
+            pos = pos + rotate(&q, &layer.offset);
+            let start = multiply(&q, &layer.rotation);
+            let theta: Tensor<3> = angles
+                .clone()
+                .select(1, layer.index.clone())
+                .unsqueeze_dim(2)
+                * 0.5;
+            q = multiply(
+                &start,
+                &cat(vec![theta.clone().cos(), theta.sin() * layer.axis.clone()]),
+            );
+        }
+        let world_pos = Tensor::zeros([n, 1, 3], &self.base_dev);
+        let world_quat = self.world_quat.clone().repeat_dim(0, n);
+        surprise_engine::RayPose {
+            xpos: Tensor::cat(vec![world_pos, pos], 1),
+            xquat: Tensor::cat(vec![world_quat, q], 1),
+        }
     }
 }
 

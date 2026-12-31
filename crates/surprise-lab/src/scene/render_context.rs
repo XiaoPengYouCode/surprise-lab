@@ -10,6 +10,13 @@ use burn::tensor::Device;
 use surprise_engine::{RayGeom, RenderContext, RenderContextCfg};
 use surprise_model::{GeomType, HFieldData, MeshData};
 
+/// `RayGeom::group` for procedural terrain and ground planes.
+pub const SCENE_GROUP_TERRAIN: i32 = 0;
+/// `RayGeom::group` for static scene rigid objects.
+pub const SCENE_GROUP_STATIC: i32 = 1;
+/// `RayGeom::group` for dynamic articulated robot links and meshes.
+pub const SCENE_GROUP_ROBOT: i32 = 2;
+
 fn push_boxes_mesh_geom(
     boxes: &[TerrainBox],
     meshes: &mut Vec<MeshData>,
@@ -74,9 +81,23 @@ pub fn build_scene_render_context(
     extra_geoms: &[RayGeom],
     device: &Device,
 ) -> Result<RenderContext> {
+    build_scene_render_context_with_robot(terrain, rigid_objects, &[], &[], extra_geoms, device)
+}
+
+/// Compiles scene terrain, static rigid objects, and dynamic robot link geoms/meshes into a
+/// batched [`RenderContext`].
+pub fn build_scene_render_context_with_robot(
+    terrain: Option<&GeneratedTerrain>,
+    rigid_objects: &[RigidObjectCfg],
+    robot_geoms: &[RayGeom],
+    robot_meshes: &[MeshData],
+    extra_geoms: &[RayGeom],
+    device: &Device,
+) -> Result<RenderContext> {
     let base_dev = device.clone().without_autodiff();
-    let mut geoms = Vec::with_capacity(2 + rigid_objects.len() + extra_geoms.len());
-    let mut meshes = Vec::new();
+    let mut geoms =
+        Vec::with_capacity(2 + rigid_objects.len() + robot_geoms.len() + extra_geoms.len());
+    let mut meshes = Vec::with_capacity(1 + robot_meshes.len());
     let mut hfields = Vec::new();
     match terrain {
         Some(t) => match &t.geometry {
@@ -181,9 +202,23 @@ pub fn build_scene_render_context(
             quat: obj.init_quat,
             size,
             rbound: 0.0,
-            group: 1,
+            group: SCENE_GROUP_STATIC,
             dataid: -1,
         });
+    }
+    if !robot_geoms.is_empty() {
+        let mesh_offset = i32::try_from(meshes.len())?;
+        meshes.extend_from_slice(robot_meshes);
+        for g in robot_geoms {
+            let mut remapped = g.clone();
+            if remapped.kind == GeomType::Mesh && remapped.dataid >= 0 {
+                remapped.dataid = remapped
+                    .dataid
+                    .checked_add(mesh_offset)
+                    .ok_or_else(|| Error::Invalid("robot mesh dataid overflow".into()))?;
+            }
+            geoms.push(remapped);
+        }
     }
     geoms.extend_from_slice(extra_geoms);
     RenderContext::from_parts(
