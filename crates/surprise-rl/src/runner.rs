@@ -393,7 +393,7 @@ impl OnPolicyRunner {
     ) -> Result<()> {
         let cfg = &self.config;
         let _signal_guard = crate::signal::install();
-        let started = chrono::Local::now();
+        let started = jiff::ZonedDateTime::now();
 
         if env.num_envs() != cfg.dims.worlds {
             return Err(Error::ShapeMismatch {
@@ -467,7 +467,7 @@ impl OnPolicyRunner {
 
         let checkpoints = cfg.output_root.join("ckpt");
         fs::create_dir_all(&checkpoints)?;
-        let out = checkpoints.join(started.format("%Y%m%d_%H%M%S").to_string());
+        let out = checkpoints.join(started.strftime("%Y%m%d_%H%M%S").to_string());
         fs::create_dir(&out)
             .map_err(|source| Error::file("creating training run", &out, source))?;
 

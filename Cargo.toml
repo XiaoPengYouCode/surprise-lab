@@ -21,8 +21,8 @@ burn = { version = "=0.22.1", default-features = false }
 burn-autodiff = { version = "=0.22.1", default-features = false }
 burn-cubecl = { version = "=0.22.1", default-features = false }
 burn-dispatch = { version = "=0.22.1", default-features = false }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cubecl = { version = "=0.11.4", default-features = false }
+jiff = "1"
 mujoco-rs = "7.2.1"
 nalgebra = { version = "0.35", default-features = false }
 serde = { version = "1", features = ["derive"] }
