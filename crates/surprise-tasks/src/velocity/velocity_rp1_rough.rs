@@ -26,8 +26,8 @@ use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
 use surprise_lab::scene::{InteractiveSceneCfg, SceneEntityCfg};
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
-use surprise_rl::LrScheduleCfg;
 use surprise_rl::config::{ArchCfg, CriticCfg, RunnerCfg};
+use surprise_rl::{LeafOptim, LrScheduleCfg};
 
 pub const TASK_ID: &str = "Surprise-Velocity-RP1-Rough-v0";
 
@@ -242,7 +242,8 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
 #[must_use]
 pub fn runner_cfg() -> RunnerCfg {
     RunnerCfg {
-        lr_schedule: LrScheduleCfg::from_scratch_for(3000),
+        lr_schedule: LrScheduleCfg::from_scratch_for(3000)
+            .with_leaf_optim(LeafOptim::AdamW { weight_decay: 1e-3 }),
         arch: ArchCfg::feed_forward()
             .with_hidden([512, 256, 128])
             .with_obs_norm(true),

@@ -12,11 +12,14 @@ use crate::tracking::tracking_env_cfg::{
 };
 use std::sync::Arc;
 use surprise_lab::envs::{EventManagerCfg, SimCfg, WeightedTerm};
-use surprise_lab::managers::{ActionManagerCfg, CurriculumManagerCfg, MetricsManagerCfg};
+use surprise_lab::managers::{
+    ActionManagerCfg, BucketSamplerCfg, CurriculumManagerCfg, MetricsManagerCfg,
+};
 use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::RunnerCfg;
+use surprise_rl::{LeafOptim, LrScheduleCfg};
 
 pub const TASK_ID: &str = "Surprise-Mimic-Robo-Party-RP1-Grounded-v0";
 
@@ -37,7 +40,8 @@ pub fn env_cfg() -> TrackingEnvCfg {
                 MotionSamplingGroup::new("omnixtreme", ["omnixtreme/*"], 0.30)
                     .with_intra_group(IntraGroupBalance::UniformClips),
             ])
-            .with_unmatched_weight(1.0),
+            .with_unmatched_weight(1.0)
+            .with_adaptive(BucketSamplerCfg::discounted_thompson(0.995, 0.05, 1.0, 1.0)),
             ..MotionCommandParams::default()
         },
         history_len: 10,
@@ -54,7 +58,7 @@ pub fn env_cfg() -> TrackingEnvCfg {
             joint_limit: Some(-2.0),
             term_barrier: Some(WeightedTerm::new(-2.0, TermBarrierParams::default())),
             pelvis_ori: Some(WeightedTerm::new(0.5, StdParams { std: 0.25 })),
-            foot_pos: None,
+            foot_pos: Some(WeightedTerm::new(0.5, StdParams { std: 0.15 })),
             foot_ori: Some(WeightedTerm::new(0.4, StdParams { std: 0.25 })),
             foot_landing_impact: None,
             torso_clearance: None,
@@ -80,6 +84,8 @@ pub fn runner_cfg() -> RunnerCfg {
     RunnerCfg {
         experiment_name: Some("robo_party_rp1_mimic_grounded".into()),
         default_data: Some("datasets/retargeted/roboparty_rp1".into()),
+        lr_schedule: LrScheduleCfg::from_scratch()
+            .with_leaf_optim(LeafOptim::AdamW { weight_decay: 1e-3 }),
         ..RunnerCfg::humanoid_default()
     }
 }

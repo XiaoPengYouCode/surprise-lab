@@ -15,10 +15,11 @@ use surprise_lab::envs::mdp::rewards::{BaseHeightTargetParams, TrackVelParams};
 use surprise_lab::managers::action_cfg::ActionManagerCfg;
 use surprise_lab::managers::curriculum_cfg::CurriculumManagerCfg;
 use surprise_lab::managers::metrics_cfg::MetricsManagerCfg;
-use surprise_lab::scene::InteractiveSceneCfg;
+use surprise_lab::scene::{InteractiveSceneCfg, SceneEntityCfg};
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::config::RunnerCfg;
+use surprise_rl::{LeafOptim, LrScheduleCfg};
 
 pub const TASK_ID: &str = "Surprise-Velocity-Rough-v0";
 
@@ -77,10 +78,59 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
             flat_orientation: Some(-2.0),
             lin_vel_z: Some(-0.5),
             ang_vel_xy: Some(-0.05),
-            joint_posture: Some(WeightedTerm::new(-0.25, JointMask::PositionOnly)),
+            joint_posture: None,
             action_smoothness: Some(-0.05),
             joint_limit: Some(-2.0),
             alive: Some(0.5),
+            extra: vec![
+                // Lower-body lateral/yaw stability (keep sagittal hip_pitch/knee/ankle free).
+                mdp::rewards::joint_pos_default_l2(
+                    "joint_posture_hip_roll_yaw",
+                    -1.2,
+                    JointMask::Entity(
+                        SceneEntityCfg::robot()
+                            .with_joint_names([".*_hip_roll_joint", ".*_hip_yaw_joint"]),
+                    ),
+                ),
+                // Upper-body torso and arm posture decoupled from lower-body locomotion joints.
+                mdp::rewards::joint_pos_default_l2(
+                    "joint_posture_waist",
+                    -1.0,
+                    JointMask::Entity(SceneEntityCfg::robot().with_joint_names(["waist_.*"])),
+                ),
+                mdp::rewards::joint_pos_default_l2(
+                    "joint_posture_shoulder_roll_yaw",
+                    -1.5,
+                    JointMask::Entity(
+                        SceneEntityCfg::robot()
+                            .with_joint_names([".*_shoulder_roll_joint", ".*_shoulder_yaw_joint"]),
+                    ),
+                ),
+                mdp::rewards::joint_pos_default_l2(
+                    "joint_posture_elbows_wrists",
+                    -0.8,
+                    JointMask::Entity(
+                        SceneEntityCfg::robot().with_joint_names([".*_elbow_joint", ".*_wrist_.*"]),
+                    ),
+                ),
+                mdp::rewards::joint_vel_l2(
+                    "joint_vel_arms",
+                    -0.04,
+                    JointMask::Entity(SceneEntityCfg::robot().with_joint_names([
+                        ".*_shoulder_roll_joint",
+                        ".*_shoulder_yaw_joint",
+                        ".*_elbow_joint",
+                        ".*_wrist_.*",
+                    ])),
+                ),
+                mdp::rewards::joint_vel_l2(
+                    "joint_vel_shoulder_pitch",
+                    -0.01,
+                    JointMask::Entity(
+                        SceneEntityCfg::robot().with_joint_names([".*_shoulder_pitch_joint"]),
+                    ),
+                ),
+            ],
             ..Default::default()
         },
         terminations: LocomotionTerminationsCfg {
@@ -97,7 +147,11 @@ pub fn env_cfg() -> LocomotionVelocityEnvCfg {
 
 #[must_use]
 pub fn runner_cfg() -> RunnerCfg {
-    locomotion_runner_cfg(512, 32, 2000, "g1_velocity_rough")
+    RunnerCfg {
+        lr_schedule: LrScheduleCfg::from_scratch_for(2000)
+            .with_leaf_optim(LeafOptim::AdamW { weight_decay: 1e-3 }),
+        ..locomotion_runner_cfg(512, 32, 2000, "g1_velocity_rough")
+    }
 }
 
 pub fn register() {
