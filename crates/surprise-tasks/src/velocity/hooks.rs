@@ -17,9 +17,7 @@ use surprise_lab::envs::{
 use surprise_lab::managers::CustomTerms;
 use surprise_lab::terrains::TerrainCfg;
 use surprise_lab::utils::geometry::{conjugate, part, rotate, unit_root, yaw};
-use surprise_rl::collector::{
-    BpttRolloutCollector, VecEvalSummary, eval_act_step, init_hidden_opt,
-};
+use surprise_rl::collector::{BpttRolloutCollector, VecEvalSummary, eval_act_step};
 use surprise_rl::runner::{EvalReport, TrainingHooks};
 use surprise_rl::{Error as RlError, Learner, Result as RlResult};
 
@@ -181,7 +179,7 @@ pub fn run_locomotion_grid_eval(
     let flat: Vec<f32> = grid.iter().flat_map(|(_, c)| *c).collect();
     let cmd_tensor = Tensor::from_data(TensorData::new(flat, [n, 3]), &device);
     let init_obs = env.reset_with_velocity_commands(cmd_tensor, None)?;
-    let mut hidden = init_hidden_opt(learner, n, &device)?;
+    let mut hidden = learner.init_hidden(n, &device)?;
     let horizon = env.env_cfg().sim.resolved_eval_horizon();
     let mut lin_sq_sum = vec![0.0f64; n];
     let mut ang_sq_sum = vec![0.0f64; n];

@@ -8,6 +8,7 @@
 use crate::tracking::base_policy::BeniOnnxBase;
 use crate::tracking::mdp::commands::{FUNC_MOTION, MotionCommand, MotionCommandParams};
 use crate::tracking::mdp::rewards::{FUNC_SOFT_LANDING_ABSORPTION, SoftLandingAbsorptionParams};
+use crate::tracking::policy::DualStreamPolicy;
 use crate::tracking::sampler::{ProbeSchedule, ProbeStart, SAMPLER_BIN_FRAMES, Sampler};
 use crate::tracking::tracking_env_cfg::build_mimic_env_options;
 use burn::store::burn_pack::Tensor as PackTensor;
@@ -20,10 +21,10 @@ use surprise_engine::ForestEngine;
 use surprise_kernel::random::Key;
 use surprise_lab::envs::{ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, RewardEval, VecEnv};
 use surprise_lab::managers::BucketSamplerCfg;
-use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt, required_obs};
+use surprise_rl::collector::BpttRolloutCollector;
 use surprise_rl::config::Dimensions;
 use surprise_rl::runner::{EvalReport, TrainingHooks};
-use surprise_rl::{ActorArch, Checkpoint, Error as RlError, Learner, Result as RlResult, Update};
+use surprise_rl::{Checkpoint, Error as RlError, Learner, Result as RlResult, Update};
 
 const GAMMA: f64 = 0.99;
 
@@ -87,7 +88,7 @@ pub fn disable_mirror_for_eval(env_cfg: &mut ManagerBasedRlEnvCfg) {
 pub fn run_motion_probe(
     train_env: &ManagerBasedRlEnv<Arc<ForestEngine>>,
     base_policy: Option<Arc<BeniOnnxBase>>,
-    learner: &Learner,
+    learner: &Learner<DualStreamPolicy>,
     drawn: &[ProbeStart],
 ) -> RlResult<(Vec<u32>, Vec<bool>)> {
     let n = drawn.len();
@@ -160,24 +161,9 @@ pub fn run_motion_probe(
     let mut world_terminated =
         Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), &device);
 
-    let ActorArch::DualStream {
-        history_group,
-        goal_group,
-        ..
-    } = &learner.spec().actor
-    else {
-        return Err(RlError::UnsupportedArch {
-            expected: "DualStream",
-            actual: learner.spec().actor.label().into(),
-        });
-    };
-
     for step in 0..horizon {
         surprise_rl::signal::check_interrupted()?;
-        let actions = learner.ema_act(
-            required_obs(&obs, history_group)?,
-            required_obs(&obs, goal_group)?,
-        )?;
+        let (actions, ()) = learner.eval_act(&obs, &())?;
         let out = env.step(&actions)?;
         if out.terminated.dims() != [n] || out.truncated.dims() != [n] {
             return Err(RlError::Invalid(format!(
@@ -227,7 +213,7 @@ pub fn run_motion_probe(
 pub fn run_motion_eval(
     train_env: &ManagerBasedRlEnv<Arc<ForestEngine>>,
     base_policy: Option<Arc<BeniOnnxBase>>,
-    learner: &Learner,
+    learner: &Learner<DualStreamPolicy>,
 ) -> RlResult<EvalReport> {
     let started = Instant::now();
     let (_, motion_cmd) = train_env
@@ -277,10 +263,11 @@ pub fn run_motion_eval(
         .ok_or_else(|| RlError::Invalid("missing MotionCommand on periodic eval env".into()))?;
     eval_mc.set_starts(starts)?;
 
-    let mut hidden = init_hidden_opt(learner, env.num_envs(), env.device())?;
     let collector = BpttRolloutCollector::new(horizon)?;
-    let summary =
-        collector.eval_episode(&mut env, |obs| eval_act_step(learner, obs, &mut hidden))?;
+    let summary = collector.eval_episode(&mut env, |obs| {
+        let (act, ()) = learner.eval_act(obs, &())?;
+        Ok(act)
+    })?;
     let eval_s = started.elapsed().as_secs_f64();
 
     let total_clips = clips.len();
@@ -392,7 +379,7 @@ impl TrackingHooks {
     }
 }
 
-impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for TrackingHooks {
+impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>, DualStreamPolicy> for TrackingHooks {
     fn restore_checkpoint(
         &mut self,
         ckpt: &Checkpoint,
@@ -518,7 +505,7 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for TrackingHooks {
         dims: Dimensions,
         update: &Update,
         env: &mut ManagerBasedRlEnv<Arc<ForestEngine>>,
-        learner: &Learner,
+        learner: &Learner<DualStreamPolicy>,
     ) -> RlResult<Option<f64>> {
         let targets = (update.targets.clone() / self.gmax)
             .try_into_data()?
@@ -567,7 +554,7 @@ impl TrainingHooks<ManagerBasedRlEnv<Arc<ForestEngine>>> for TrackingHooks {
     fn on_periodic_eval(
         &mut self,
         env: &mut ManagerBasedRlEnv<Arc<ForestEngine>>,
-        learner: &Learner,
+        learner: &Learner<DualStreamPolicy>,
     ) -> RlResult<Option<EvalReport>> {
         surprise_rl::signal::check_interrupted()?;
         Ok(Some(run_motion_eval(

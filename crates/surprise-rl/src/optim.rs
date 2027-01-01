@@ -1,7 +1,7 @@
 use burn::tensor::{DType, Tensor};
 use serde::{Deserialize, Serialize};
 
-use crate::network::{Parameter, ParameterRole};
+use crate::nn::{Parameter, ParameterRole};
 use crate::{Error, Result};
 
 /// Optimizer rule applied to non-Muon leaf parameters (input/output projections and critic matrices).
@@ -211,7 +211,7 @@ impl LrScheduleCfg {
     }
 }
 
-pub(crate) fn ema<const D: usize>(old: &Tensor<D>, new: &Tensor<D>, decay: f64) -> Tensor<D> {
+pub fn ema<const D: usize>(old: &Tensor<D>, new: &Tensor<D>, decay: f64) -> Tensor<D> {
     if let Some(out) = surprise_kernel::ops::try_ema(old, new, decay) {
         return out;
     }
@@ -264,25 +264,25 @@ pub(crate) enum Moment {
 }
 
 #[derive(Clone)]
-pub(crate) struct Optimizer {
+pub struct Optimizer {
     pub(crate) state: Vec<Moment>,
     pub(crate) count: u32,
     actor: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct Accumulator {
+pub struct Accumulator {
     sums: Vec<Tensor<2>>,
 }
 
 impl Accumulator {
-    pub(crate) fn add<'a>(
+    pub fn add<'a>(
         &mut self,
         loss: &Tensor<1>,
-        params: impl Iterator<Item = &'a Parameter>,
+        params: impl IntoIterator<Item = &'a Parameter>,
     ) -> Result<()> {
         let mut grads = loss.backward();
-        let incoming = params.map(|p| {
+        let incoming = params.into_iter().map(|p| {
             p.value
                 .grad_remove(&mut grads)
                 .map(|g| g.cast(DType::F32))
@@ -302,8 +302,9 @@ impl Accumulator {
 }
 
 impl Optimizer {
-    pub(crate) fn new<'a>(params: impl Iterator<Item = &'a Parameter>, actor: bool) -> Self {
+    pub fn new<'a>(params: impl IntoIterator<Item = &'a Parameter>, actor: bool) -> Self {
         let state = params
+            .into_iter()
             .map(|p| {
                 let zero = p.value.zeros_like();
                 match p.role {
@@ -319,9 +320,9 @@ impl Optimizer {
         }
     }
 
-    pub(crate) fn step<'a>(
+    pub fn step<'a>(
         &mut self,
-        params: impl Iterator<Item = &'a mut Parameter>,
+        params: impl IntoIterator<Item = &'a mut Parameter>,
         grad: Accumulator,
         schedule: &LrScheduleCfg,
         precision: DType,
@@ -331,7 +332,7 @@ impl Optimizer {
 
     pub(crate) fn step_with_grads<'a>(
         &mut self,
-        params: impl Iterator<Item = &'a mut Parameter>,
+        params: impl IntoIterator<Item = &'a mut Parameter>,
         grad_sums: Vec<Tensor<2>>,
         schedule: &LrScheduleCfg,
         precision: DType,
@@ -344,7 +345,7 @@ impl Optimizer {
         {
             self.count += 1;
             let t = f64::from(self.count);
-            for ((p, g), slot) in params.zip(grad_sums).zip(&mut self.state) {
+            for ((p, g), slot) in params.into_iter().zip(grad_sums).zip(&mut self.state) {
                 match (slot, p.role) {
                     (Moment::Muon(m), ParameterRole::Muon) => {
                         let (p_new, m_new) = surprise_kernel::ops::muon_step_fused(
@@ -387,7 +388,7 @@ impl Optimizer {
             .unsqueeze_dim(0);
         self.count += 1;
         let t = f64::from(self.count);
-        for ((p, g), slot) in params.zip(grad_sums).zip(&mut self.state) {
+        for ((p, g), slot) in params.into_iter().zip(grad_sums).zip(&mut self.state) {
             let mut g = g / norm.clone();
             if self.actor {
                 g = g.clamp(-0.1, 0.1);

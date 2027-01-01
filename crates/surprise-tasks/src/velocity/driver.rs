@@ -23,7 +23,7 @@ use surprise_lab::managers::CustomTerms;
 use surprise_lab::runtime::SharedRuntime;
 use surprise_lab::terrains::TerrainCfg;
 use surprise_rl::Learner;
-use surprise_rl::collector::{eval_act_step, init_hidden_opt};
+use surprise_rl::collector::eval_act_step;
 use surprise_rl::config::RunnerCfg;
 use surprise_rl::io::put_json;
 
@@ -140,7 +140,7 @@ pub(crate) fn run_velocity_eval_report(
     let mut report = eval_report_envelope(
         &backend_label,
         env.env_cfg(),
-        learner.spec().actor.label(),
+        learner.arch_label(),
         &meta,
         horizon,
         checkpoint,
@@ -344,7 +344,7 @@ pub(crate) fn record_velocity_sequences<H: VelocityRecordHook>(
         let mut obs = env.reset_with_velocity_commands(init_cmd, seq.tile_override)?;
         let _ = env.drain_metrics();
         let mut prev_cmd = first_cmd;
-        let mut hidden = init_hidden_opt(&learner, 1, &device)?;
+        let mut hidden = learner.init_hidden(1, &device)?;
         let mut actual_poses = Vec::with_capacity(horizon + 1);
         let mut recorded_cmds = Vec::with_capacity(horizon + 1);
         let mut recorded_vels = Vec::with_capacity(horizon + 1);

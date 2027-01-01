@@ -87,7 +87,7 @@ pub fn runner_cfg() -> RunnerCfg {
         updates: 3000,
         eval_interval: Some(1000),
         lr_schedule: LrScheduleCfg::from_scratch(),
-        arch: ArchCfg::dual_stream(),
+        arch: ArchCfg::custom("dual_stream"),
         critic: CriticCfg::default(),
         experiment_name: Some("beni_stunts".into()),
         default_data: None,

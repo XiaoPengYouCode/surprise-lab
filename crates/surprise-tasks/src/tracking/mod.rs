@@ -16,6 +16,7 @@ pub mod mdp;
 pub mod mirror;
 pub mod motion;
 pub mod npz;
+pub mod policy;
 pub(crate) mod probe_random;
 pub mod robo_party_rp1_grounded;
 pub mod sampler;

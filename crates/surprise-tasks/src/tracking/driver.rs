@@ -1,11 +1,15 @@
-use crate::driver::{EvalContext, RecordContext, TaskDriver, TrainContext, TrainSession};
+use crate::driver::{EvalContext, RecordContext, RunTrainContext, TaskDriver};
 use crate::tracking::base_policy::BeniOnnxBase;
 use crate::tracking::hooks::{TrackingHooks, disable_timeout_for_clip_eval};
 use crate::tracking::mdp::commands::{FUNC_MOTION, MotionCommand, MotionCommandParams};
 use crate::tracking::motion::{Clip, MotionLibrary};
+use crate::tracking::policy::{DualStreamPolicy, DualStreamSpec};
 use crate::tracking::tracking_env_cfg::build_mimic_env_options;
 use crate::workflow::RobotConfig;
-use crate::workflow::runtime::{EvalLearner, control_hz, eval_report_envelope, load_eval_learner};
+use crate::workflow::runtime::{
+    EvalLearner, command_funcs, control_hz, eval_report_envelope, forest_backend_info,
+    load_eval_learner_for,
+};
 use crate::{Error, Result};
 use burn::tensor::{Int, Tensor};
 use serde_json::json;
@@ -15,9 +19,10 @@ use std::sync::Arc;
 use surprise_lab::envs::{ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, VecEnv};
 use surprise_lab::runtime::SharedRuntime;
 use surprise_rl::Checkpoint;
-use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt};
-use surprise_rl::config::{Dimensions, RunnerCfg, TrainSchedule};
+use surprise_rl::collector::BpttRolloutCollector;
+use surprise_rl::config::{Dimensions, RunnerCfg, TrainSchedule, action_layout_for_env};
 use surprise_rl::io::put_json;
+use surprise_rl::runner::{OnPolicyRunner, RunConfig};
 
 /// Validates `mirror_prob` is finite in `[0.0, 1.0]` and writes it onto all `"mimic::motion"`
 /// command terms, failing if none exist.
@@ -136,28 +141,51 @@ impl TaskDriver for TrackingDriver {
         Ok(schedule.dimensions(defaults)?)
     }
 
-    fn build_train_session(
-        &self,
-        ctx: TrainContext<'_>,
-        shared: SharedRuntime,
-    ) -> Result<TrainSession> {
+    fn run_train(&self, ctx: RunTrainContext<'_>, shared: SharedRuntime) -> Result<()> {
+        let device = shared.device.clone();
+        let runner_cfg = ctx.train.runner_cfg;
         let (library, base_policy) =
-            load_motion_assets(ctx.data, ctx.runner_cfg, &ctx.robot, &shared)?;
+            load_motion_assets(ctx.train.data, runner_cfg, &ctx.train.robot, &shared)?;
         let mut options =
-            build_mimic_env_options(library, &shared.model, &shared.device, base_policy.clone())?;
-        options.custom = ctx.custom;
-        let env = ManagerBasedRlEnv::with_options(
+            build_mimic_env_options(library, &shared.model, &device, base_policy.clone())?;
+        options.custom = ctx.train.custom;
+        let mut env = ManagerBasedRlEnv::with_options(
             shared.forest,
             shared.model,
             shared.env_cfg,
-            ctx.dims.worlds,
+            ctx.train.dims.worlds,
             Mode::Train,
-            ctx.seed,
-            &shared.device,
+            ctx.train.seed,
+            &device,
             options,
         )?;
-        let hooks = Box::new(TrackingHooks::from_env(&env, ctx.seed, base_policy)?);
-        Ok(TrainSession { env, hooks })
+        let mut hooks = TrackingHooks::from_env(&env, ctx.train.seed, base_policy)?;
+        let backend_info = forest_backend_info(env.backend());
+        let policy_spec =
+            DualStreamSpec::policy_spec(env.obs_spec(), env.action_spec(), runner_cfg)?;
+        let action_layout = action_layout_for_env(&env)?;
+        let run_cfg = RunConfig::new(
+            ctx.task_id,
+            policy_spec,
+            action_layout,
+            ctx.train.dims,
+            ctx.until,
+            ctx.output_root,
+        )
+        .with_chunk_rows(ctx.chunk_rows)
+        .with_eval_interval(runner_cfg.eval_interval)
+        .with_lr_schedule(runner_cfg.lr_schedule)
+        .with_seed(ctx.train.seed)
+        .with_start_mode(ctx.start_mode)
+        .with_experiment_name(runner_cfg.experiment_name.clone())
+        .with_backend(backend_info)
+        .with_commands(command_funcs(env.env_cfg()))
+        .with_nominal_z(env.nominal_z())
+        .with_num_actuators(env.model().num_actuators());
+
+        OnPolicyRunner::<DualStreamPolicy>::new(run_cfg)?
+            .run_with_hooks(&mut env, &device, &mut hooks)?;
+        Ok(())
     }
 
     fn evaluate(&self, ctx: EvalContext<'_>, shared: SharedRuntime) -> Result<()> {
@@ -210,16 +238,18 @@ impl TaskDriver for TrackingDriver {
             mc.set_starts(starts)?;
         }
 
+        let policy_spec =
+            DualStreamSpec::policy_spec(env.obs_spec(), env.action_spec(), ctx.runner_cfg)?;
         let EvalLearner {
             learner,
             meta,
             backend_label,
-        } = load_eval_learner(&env, ctx.runner_cfg, ctx.checkpoint)?;
-        let mut hidden = init_hidden_opt(&learner, env.num_envs(), &device)?;
-
+        } = load_eval_learner_for::<DualStreamPolicy>(&env, policy_spec, ctx.checkpoint)?;
         let collector = BpttRolloutCollector::new(horizon_usize)?;
-        let summary =
-            collector.eval_episode(&mut env, |obs| eval_act_step(&learner, obs, &mut hidden))?;
+        let summary = collector.eval_episode(&mut env, |obs| {
+            let (act, ()) = learner.eval_act(obs, &())?;
+            Ok(act)
+        })?;
 
         let per_clip: Vec<_> = clips
             .iter()
@@ -244,7 +274,7 @@ impl TaskDriver for TrackingDriver {
         let mut report = eval_report_envelope(
             &backend_label,
             env.env_cfg(),
-            learner.spec().actor.label(),
+            learner.arch_label(),
             &meta,
             horizon_usize,
             ctx.checkpoint,
@@ -326,8 +356,10 @@ impl TaskDriver for TrackingDriver {
             options,
         )?;
         let nq = env.model().qpos();
+        let policy_spec =
+            DualStreamSpec::policy_spec(env.obs_spec(), env.action_spec(), ctx.runner_cfg)?;
         let EvalLearner { learner, meta, .. } =
-            load_eval_learner(&env, ctx.runner_cfg, ctx.checkpoint)?;
+            load_eval_learner_for::<DualStreamPolicy>(&env, policy_spec, ctx.checkpoint)?;
         let hz = control_hz(env.env_cfg());
         let task_id = env.env_cfg().task_id.clone();
         fs::create_dir_all(ctx.output)?;
@@ -353,7 +385,6 @@ impl TaskDriver for TrackingDriver {
         };
         let mut obs = env.reset(None)?;
         let _ = env.drain_metrics();
-        let mut hidden = init_hidden_opt(&learner, num_clips, &device)?;
 
         let mut actual: Vec<Vec<Vec<f32>>> = clip_frames
             .iter()
@@ -390,7 +421,7 @@ impl TaskDriver for TrackingDriver {
             .ok_or_else(|| Error::Invalid("recording step buffer size overflow".into()))?;
 
         for _ in 0..horizon_usize {
-            let action = eval_act_step(&learner, &obs, &mut hidden)?;
+            let (action, ()) = learner.eval_act(&obs, &())?;
             let out = env.step(&action)?;
             if out.reward.dims() != [num_clips]
                 || out.terminated.dims() != [num_clips]

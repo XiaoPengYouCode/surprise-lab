@@ -1,21 +1,17 @@
-//! Task- and environment-agnostic on-policy differentiable BPTT runner ([`OnPolicyRunner`])
-//! built directly on [`DiffVecEnv`], [`BpttRolloutCollector`], and [`Learner`].
-//!
-//! Callers supply a validated [`RunConfig`] carrying an explicit [`PolicySpec`] and
-//! [`ActionLayout`], so [`OnPolicyRunner`] works identically with
-//! `surprise_lab::envs::ManagerBasedRlEnv` and any custom [`DiffVecEnv`] implementation.
-//! Task-specific lifecycle extensions (adaptive motion-frame sampling, periodic clip probes,
-//! and periodic evaluation) are injected through [`TrainingHooks`].
+//! Task-, environment-, and policy-agnostic on-policy differentiable BPTT runner
+//! ([`OnPolicyRunner`]) built directly on [`DiffVecEnv`], [`BpttRolloutCollector`],
+//! [`ActorPolicy`], and [`Learner`].
 
-use crate::collector::{BpttRolloutCollector, RolloutBatch, init_hidden_opt};
+use crate::collector::BpttRolloutCollector;
 use crate::config::{Dimensions, action_groups_json};
 use crate::io::put_json;
+use crate::policy::{ActorPolicy, BuiltinActorSpec, BuiltinPolicy, PolicySpec};
 use crate::tracker::{
     CurriculumMetrics, TrackerConfig, TrackerMode, TrainingTracker, UpdateMetrics,
 };
 use crate::{
-    ActionKind, ActionLayout, ActorArch, Checkpoint, Error, Learner, LrScheduleCfg, PolicySpec,
-    Result, RobotMetadata, UPDATES, Update,
+    ActionKind, ActionLayout, Checkpoint, Error, Learner, LrScheduleCfg, Result, RobotMetadata,
+    UPDATES, Update,
 };
 use burn::store::burn_pack::Tensor as PackTensor;
 use burn::tensor::Device;
@@ -23,6 +19,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use surprise_kernel::random::Key;
@@ -56,9 +53,6 @@ pub fn curriculum_sidecar_path(ckpt_path: &Path) -> PathBuf {
 
 /// Generic task-defined periodic evaluation report returned by
 /// [`TrainingHooks::on_periodic_eval`].
-///
-/// Tasks populate their own scalar metrics and one-line console summary so [`OnPolicyRunner`]
-/// remains completely free of task-specific concepts.
 #[derive(Clone, Debug)]
 pub struct EvalReport {
     /// Wall-clock evaluation duration in seconds.
@@ -70,7 +64,7 @@ pub struct EvalReport {
 }
 
 /// Optional task-specific callbacks injected into [`OnPolicyRunner::run_with_hooks`].
-pub trait TrainingHooks<E: DiffVecEnv> {
+pub trait TrainingHooks<E: DiffVecEnv, P: ActorPolicy = BuiltinPolicy> {
     /// Restores task-specific state (such as adaptive sampler bins and cumulative seconds)
     /// from a resumed [`Checkpoint`]. Returns restored cumulative training seconds when stored.
     fn restore_checkpoint(
@@ -83,7 +77,7 @@ pub trait TrainingHooks<E: DiffVecEnv> {
         Ok(0.0)
     }
 
-    /// Runs once before the training loop begins (e.g., draws initial frames and resets env).
+    /// Runs once before the training loop begins.
     fn before_start(
         &mut self,
         _env: &mut E,
@@ -94,8 +88,7 @@ pub trait TrainingHooks<E: DiffVecEnv> {
         Ok(())
     }
 
-    /// Runs before each rollout window (e.g., prepares task-specific reset samples).
-    /// Returns `true` if the hook already prepared the environment for the upcoming rollout.
+    /// Runs before each rollout window. Returns `true` if the hook already prepared the env.
     fn prepare_step(
         &mut self,
         _env: &mut E,
@@ -120,7 +113,7 @@ pub trait TrainingHooks<E: DiffVecEnv> {
         _dims: Dimensions,
         _update: &Update,
         _env: &mut E,
-        _learner: &Learner,
+        _learner: &Learner<P>,
     ) -> Result<Option<f64>> {
         Ok(None)
     }
@@ -137,7 +130,11 @@ pub trait TrainingHooks<E: DiffVecEnv> {
     }
 
     /// Runs every [`RunConfig::eval_interval`] updates when configured and supported by the task.
-    fn on_periodic_eval(&mut self, _env: &mut E, _learner: &Learner) -> Result<Option<EvalReport>> {
+    fn on_periodic_eval(
+        &mut self,
+        _env: &mut E,
+        _learner: &Learner<P>,
+    ) -> Result<Option<EvalReport>> {
         Ok(None)
     }
 }
@@ -146,7 +143,7 @@ pub trait TrainingHooks<E: DiffVecEnv> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopHooks;
 
-impl<E: DiffVecEnv> TrainingHooks<E> for NoopHooks {}
+impl<E: DiffVecEnv, P: ActorPolicy> TrainingHooks<E, P> for NoopHooks {}
 
 /// Static metadata about the active environment backend recorded in `run.json` and checkpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,14 +178,12 @@ impl Default for BackendInfo {
     }
 }
 
-/// Owned, validated configuration for one [`OnPolicyRunner`] training session.
-///
-/// The caller (task workflow or custom environment harness) constructs [`PolicySpec`] and
-/// [`ActionLayout`] up front so [`OnPolicyRunner`] never inspects concrete environment internals.
+/// Owned, validated configuration for one [`OnPolicyRunner`] training session, parameterized by
+/// the actor specification type `A`.
 #[derive(Clone, Debug)]
-pub struct RunConfig {
+pub struct RunConfig<A = BuiltinActorSpec> {
     pub task_id: String,
-    pub policy_spec: PolicySpec,
+    pub policy_spec: PolicySpec<A>,
     pub action_layout: ActionLayout,
     pub dims: Dimensions,
     pub chunk_rows: usize,
@@ -206,13 +201,13 @@ pub struct RunConfig {
     pub tracker_mode: Option<TrackerMode>,
 }
 
-impl RunConfig {
-    /// Creates a [`RunConfig`] with explicit [`PolicySpec`], [`ActionLayout`], rollout
-    /// [`Dimensions`], target `updates`, and `output_root`.
+impl<A> RunConfig<A> {
+    /// Creates a [`RunConfig`] with explicit [`PolicySpec<A>`], [`ActionLayout`], rollout
+    /// dimensions, total updates, and output root directory.
     #[must_use]
     pub fn new(
         task_id: impl Into<String>,
-        policy_spec: PolicySpec,
+        policy_spec: PolicySpec<A>,
         action_layout: ActionLayout,
         dims: Dimensions,
         updates: usize,
@@ -246,8 +241,8 @@ impl RunConfig {
     }
 
     #[must_use]
-    pub const fn with_eval_interval(mut self, interval: Option<usize>) -> Self {
-        self.eval_interval = interval;
+    pub const fn with_eval_interval(mut self, eval_interval: Option<usize>) -> Self {
+        self.eval_interval = eval_interval;
         self
     }
 
@@ -300,25 +295,28 @@ impl RunConfig {
     }
 
     #[must_use]
-    pub const fn with_tracker_mode(mut self, mode: TrackerMode) -> Self {
-        self.tracker_mode = Some(mode);
+    pub const fn with_tracker_mode(mut self, tracker_mode: TrackerMode) -> Self {
+        self.tracker_mode = Some(tracker_mode);
         self
     }
 
-    /// Validates static configuration invariants before any training run begins.
-    pub fn validate(&self) -> Result<()> {
-        if self.task_id.trim().is_empty() {
-            return Err(Error::Invalid("task_id must be non-empty".into()));
-        }
-        self.policy_spec.validate()?;
+    /// Validates all run-level invariants for policy `P` before constructing [`OnPolicyRunner`].
+    pub fn validate_for<P: ActorPolicy<Spec = A>>(&self) -> Result<()> {
+        self.policy_spec.validate_for::<P>()?;
         if self.action_layout.joints() != self.policy_spec.joints {
             return Err(Error::ShapeMismatch {
-                context: "action layout joints",
+                context: "action_layout dim",
                 expected: self.policy_spec.joints.to_string(),
                 actual: self.action_layout.joints().to_string(),
             });
         }
         self.lr_schedule.validate()?;
+        if !(1..=16384).contains(&self.chunk_rows) {
+            return Err(Error::InvalidSchedule {
+                field: "chunk_rows",
+                reason: "must be in 1..=16384".into(),
+            });
+        }
         let rows = self
             .dims
             .worlds
@@ -339,12 +337,6 @@ impl RunConfig {
                 reason: "must be positive".into(),
             });
         }
-        if !(1..=16384).contains(&self.chunk_rows) {
-            return Err(Error::InvalidSchedule {
-                field: "chunk_rows",
-                reason: "must be in 1..=16384".into(),
-            });
-        }
         if self.updates == 0 || self.updates > UPDATES {
             return Err(Error::InvalidSchedule {
                 field: "until_update",
@@ -361,21 +353,26 @@ impl RunConfig {
     }
 }
 
-/// Generic on-policy differentiable BPTT training runner over any [`DiffVecEnv`].
-pub struct OnPolicyRunner {
-    config: RunConfig,
+/// Generic on-policy differentiable BPTT training runner over any [`DiffVecEnv`] and
+/// [`ActorPolicy`].
+pub struct OnPolicyRunner<P: ActorPolicy = BuiltinPolicy> {
+    config: RunConfig<P::Spec>,
+    _policy: PhantomData<P>,
 }
 
-impl OnPolicyRunner {
-    /// Validates `config` and constructs a ready-to-run [`OnPolicyRunner`].
-    pub fn new(config: RunConfig) -> Result<Self> {
-        config.validate()?;
-        Ok(Self { config })
+impl<P: ActorPolicy> OnPolicyRunner<P> {
+    /// Validates `config` and constructs a ready-to-run [`OnPolicyRunner<P>`].
+    pub fn new(config: RunConfig<P::Spec>) -> Result<Self> {
+        config.validate_for::<P>()?;
+        Ok(Self {
+            config,
+            _policy: PhantomData,
+        })
     }
 
     /// Borrows the validated [`RunConfig`].
     #[must_use]
-    pub fn config(&self) -> &RunConfig {
+    pub fn config(&self) -> &RunConfig<P::Spec> {
         &self.config
     }
 
@@ -389,7 +386,52 @@ impl OnPolicyRunner {
         &self,
         env: &mut E,
         device: &Device,
-        hooks: &mut dyn TrainingHooks<E>,
+        hooks: &mut dyn TrainingHooks<E, P>,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let policy_spec = &cfg.policy_spec;
+        let (learner, cumulative_seconds) = match &cfg.start_mode {
+            StartMode::Resume(path) => {
+                let ckpt = Checkpoint::open(path)?;
+                let learner = Learner::<P>::from_checkpoint_for_robot(
+                    &ckpt,
+                    policy_spec,
+                    cfg.backend.robot_metadata.as_ref(),
+                    device,
+                )?;
+                let restored_it = usize::try_from(learner.iteration())?;
+                let secs = hooks.restore_checkpoint(&ckpt, cfg.dims, env, restored_it)?;
+                (learner, secs)
+            }
+            StartMode::WarmStart(policy) => {
+                let mut learner = Learner::<P>::with_spec(cfg.seed, policy_spec.clone(), device)?;
+                if let Some(meta) = &cfg.backend.robot_metadata {
+                    learner.set_robot_metadata(meta.clone());
+                }
+                learner
+                    .load_policy(policy)
+                    .map_err(|source| Error::file("loading initial policy", policy, source))?;
+                (learner, 0.0)
+            }
+            StartMode::Fresh => {
+                let mut learner = Learner::<P>::with_spec(cfg.seed, policy_spec.clone(), device)?;
+                if let Some(meta) = &cfg.backend.robot_metadata {
+                    learner.set_robot_metadata(meta.clone());
+                }
+                (learner, 0.0)
+            }
+        };
+        self.run_with_learner(env, learner, cumulative_seconds, device, hooks)
+    }
+
+    /// Runs training using a caller-constructed [`Learner<P>`] instance.
+    pub fn run_with_learner<E: DiffVecEnv>(
+        &self,
+        env: &mut E,
+        mut learner: Learner<P>,
+        mut cumulative_seconds: f64,
+        device: &Device,
+        hooks: &mut dyn TrainingHooks<E, P>,
     ) -> Result<()> {
         let cfg = &self.config;
         let _signal_guard = crate::signal::install();
@@ -412,44 +454,13 @@ impl OnPolicyRunner {
 
         let policy_spec = &cfg.policy_spec;
         let action_layout = &cfg.action_layout;
-        let policy_arch = policy_spec.actor.label();
+        let policy_arch = P::arch_label(&policy_spec.actor);
         let num_actuators = cfg.num_actuators.unwrap_or(env.action_spec().dim);
         let policy_history_len = env
             .obs_spec()
-            .get(policy_spec.actor.primary_obs_group())
+            .get(P::primary_obs_group(&policy_spec.actor))
             .map_or(1, |g| g.history_len);
 
-        let (mut learner, mut cumulative_seconds) = match &cfg.start_mode {
-            StartMode::Resume(path) => {
-                let ckpt = Checkpoint::open(path)?;
-                let learner = Learner::from_checkpoint_for_robot(
-                    &ckpt,
-                    policy_spec,
-                    cfg.backend.robot_metadata.as_ref(),
-                    device,
-                )?;
-                let restored_it = usize::try_from(learner.iteration())?;
-                let secs = hooks.restore_checkpoint(&ckpt, cfg.dims, env, restored_it)?;
-                (learner, secs)
-            }
-            StartMode::WarmStart(policy) => {
-                let mut learner = Learner::with_spec(cfg.seed, policy_spec.clone(), device)?;
-                if let Some(meta) = &cfg.backend.robot_metadata {
-                    learner.set_robot_metadata(meta.clone());
-                }
-                learner
-                    .load_policy(policy)
-                    .map_err(|source| Error::file("loading initial policy", policy, source))?;
-                (learner, 0.0)
-            }
-            StartMode::Fresh => {
-                let mut learner = Learner::with_spec(cfg.seed, policy_spec.clone(), device)?;
-                if let Some(meta) = &cfg.backend.robot_metadata {
-                    learner.set_robot_metadata(meta.clone());
-                }
-                (learner, 0.0)
-            }
-        };
         learner.set_action_layout(action_layout.clone())?;
         learner.set_lr_schedule(cfg.lr_schedule)?;
 
@@ -471,34 +482,17 @@ impl OnPolicyRunner {
         fs::create_dir(&out)
             .map_err(|source| Error::file("creating training run", &out, source))?;
 
-        let depth_banner = match policy_spec.actor.visual() {
-            Some(vis) => format!(
-                ", visual({}): {}x{}->{}",
-                vis.obs_group, vis.shape[0], vis.shape[1], vis.latent_dim
-            ),
-            None => String::new(),
-        };
-        let obs_banner = match &policy_spec.actor {
-            ActorArch::FeedForward { obs_dim, .. } | ActorArch::Recurrent { obs_dim, .. } => {
-                format!("{obs_dim}/{}", policy_spec.critic.obs_dim)
-            }
-            ActorArch::DualStream {
-                history_dim,
-                goal_dim,
-                ..
-            } => format!("{history_dim}/{goal_dim}/{}", policy_spec.critic.obs_dim),
-        };
+        let obs_banner = P::summary_banner(&policy_spec.actor, policy_spec.critic.obs_dim);
         eprintln!(
-            "Training run: {} (task: {}, commands: {:?}, policy_arch: {}, obs_norm: {}, obs: {}, actions={}/{}{})",
+            "Training run: {} (task: {}, commands: {:?}, policy_arch: {}, obs_norm: {}, obs: {}, actions={}/{})",
             out.display(),
             cfg.task_id,
             cfg.commands,
             policy_arch,
-            policy_spec.actor.obs_norm(),
+            P::obs_norm_enabled(&policy_spec.actor),
             obs_banner,
             policy_spec.joints,
             num_actuators,
-            depth_banner,
         );
         let groups_json = action_groups_json(action_layout);
         if action_layout.groups().len() > 1 {
@@ -626,7 +620,7 @@ impl OnPolicyRunner {
             hooks.before_start(env, cfg.dims, kr_init, device)?;
             env.on_training_start(kr_init.child(1))?;
             let mut obs = env.current_obs()?;
-            let mut hidden = init_hidden_opt(&learner, cfg.dims.worlds, device)?;
+            let mut hidden = learner.init_hidden(cfg.dims.worlds, device)?;
             let scale = env.action_scale(device);
             let collector = BpttRolloutCollector::new(cfg.dims.horizon)?;
             let mut log = File::create(out.join("training.jsonl"))?;
@@ -646,27 +640,13 @@ impl OnPolicyRunner {
 
                 env.drop_work_scratch();
                 let opt_start = Instant::now();
-                let reward_mean_t = rollout.batch.reward().clone().mean();
-                let update = match rollout.batch {
-                    RolloutBatch::FeedForward(batch) => learner.update_feedforward(
-                        &batch,
-                        &scale,
-                        cfg.chunk_rows,
-                        cfg.dims.regression_rows,
-                    )?,
-                    RolloutBatch::Recurrent(batch) => learner.update_recurrent(
-                        &batch,
-                        &scale,
-                        cfg.chunk_rows,
-                        cfg.dims.regression_rows,
-                    )?,
-                    RolloutBatch::DualStream(batch) => learner.update_with_regression_rows(
-                        &batch,
-                        &scale,
-                        cfg.chunk_rows,
-                        cfg.dims.regression_rows,
-                    )?,
-                };
+                let reward_mean_t = rollout.batch.reward.clone().mean();
+                let update = learner.update(
+                    &rollout.batch,
+                    &scale,
+                    cfg.chunk_rows,
+                    cfg.dims.regression_rows,
+                )?;
                 let reward = reward_mean_t.into_scalar::<f32>();
                 let optimizer_s = opt_start.elapsed().as_secs_f64();
 
@@ -763,7 +743,7 @@ impl OnPolicyRunner {
                 }
                 if it == 0 || (it + 1).is_multiple_of(500) || it + 1 == until {
                     let ckpt_path = out.join(format!("model_{it}.bpk"));
-                    let mut ckpt = learner.checkpoint(hooks.checkpoint_tensors());
+                    let mut ckpt = learner.checkpoint(hooks.checkpoint_tensors())?;
                     if hooks.persist_run_scalars() {
                         ckpt = ckpt
                             .with_scalar("training_seconds", cumulative_seconds.into())
@@ -978,8 +958,8 @@ mod tests {
         let policy_spec = runner_cfg.policy_spec_for_env(&env)?;
         let vis = policy_spec.actor.visual().expect("visual spec");
         assert_eq!(vis.obs_group, OBS_DEPTH);
-        assert_eq!(vis.shape, [4, 4]);
-        assert_eq!(vis.latent_dim, 4);
+        assert_eq!(vis.shape, [1, 4, 4]);
+        assert_eq!(vis.latent_dim(), 4);
 
         let dir = tempfile::tempdir()?;
         let run_cfg = RunConfig::new(
@@ -999,7 +979,7 @@ mod tests {
         .with_backend(BackendInfo::custom("ToyPointEnv"))
         .with_tracker_mode(TrackerMode::Disabled);
 
-        OnPolicyRunner::new(run_cfg)?.run(&mut env, &device)?;
+        OnPolicyRunner::<BuiltinPolicy>::new(run_cfg)?.run(&mut env, &device)?;
         Ok(())
     }
 }

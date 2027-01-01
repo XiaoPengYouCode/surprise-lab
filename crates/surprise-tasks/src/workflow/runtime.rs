@@ -11,6 +11,7 @@ use surprise_lab::runtime::{SharedRuntime, build_shared_runtime};
 use surprise_lab::terrains::TerrainGeometry;
 use surprise_rl::config::RunnerCfg;
 use surprise_rl::io::put_json;
+use surprise_rl::policy::{ActorPolicy, BuiltinPolicy, PolicySpec};
 use surprise_rl::runner::BackendInfo;
 use surprise_rl::{Learner, RobotMetadata};
 
@@ -64,28 +65,39 @@ pub fn control_hz(env_cfg: &ManagerBasedRlEnvCfg) -> u64 {
     (1.0 / env_cfg.sim.control_dt).round().max(1.0) as u64
 }
 
-pub struct EvalLearner {
-    pub learner: Learner,
+pub struct EvalLearner<P: ActorPolicy = BuiltinPolicy> {
+    pub learner: Learner<P>,
     pub meta: RobotMetadata,
     pub backend_label: String,
 }
 
-/// Builds a [`Learner`] matching `env` and loads the saved policy weights from `checkpoint`.
-pub fn load_eval_learner(
+/// Builds a [`Learner<P>`] matching `spec` and loads the saved policy weights from `checkpoint`.
+pub fn load_eval_learner_for<P: ActorPolicy>(
     env: &ManagerBasedRlEnv<Arc<ForestEngine>>,
-    runner_cfg: &RunnerCfg,
+    spec: PolicySpec<P::Spec>,
     checkpoint: &Path,
-) -> Result<EvalLearner> {
-    let spec = runner_cfg.policy_spec_for_env(env)?;
+) -> Result<EvalLearner<P>> {
     let meta = forest_robot_metadata(env.backend());
     let backend_label = forest_backend_info(env.backend()).label;
-    let mut learner = Learner::with_spec(0, spec, env.device())?.with_robot_metadata(meta.clone());
+    let mut learner =
+        Learner::<P>::with_spec(0, spec, env.device())?.with_robot_metadata(meta.clone());
     learner.load_policy(checkpoint)?;
     Ok(EvalLearner {
         learner,
         meta,
         backend_label,
     })
+}
+
+/// Builds a built-in [`Learner`] matching `env` and loads the saved policy weights from
+/// `checkpoint`.
+pub fn load_eval_learner(
+    env: &ManagerBasedRlEnv<Arc<ForestEngine>>,
+    runner_cfg: &RunnerCfg,
+    checkpoint: &Path,
+) -> Result<EvalLearner<BuiltinPolicy>> {
+    let spec = runner_cfg.policy_spec_for_env(env)?;
+    load_eval_learner_for(env, spec, checkpoint)
 }
 
 /// Exports `terrain.json` under `output_dir` when `env` uses a procedurally generated terrain.

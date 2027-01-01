@@ -16,7 +16,7 @@ use surprise_lab::envs::{EnvBuildOptions, ManagerBasedRlEnv, Mode, PhysicsBacken
 use surprise_lab::runtime::SharedRuntime;
 use surprise_lab::terrains::TerrainSampler;
 use surprise_lab::utils::geometry::{Kinematics, part, rotate};
-use surprise_rl::collector::{eval_act_step, init_hidden_opt};
+use surprise_rl::collector::eval_act_step;
 use surprise_rl::io::put_json;
 
 #[derive(Clone, Debug)]
@@ -328,7 +328,7 @@ impl TaskDriver for JumpDriver {
             let cmd_t =
                 Tensor::from_data(TensorData::new(scenario.command.to_vec(), [1, 3]), &device);
             let mut j_obs = j_env.reset_with_velocity_commands(cmd_t, None)?;
-            let mut j_hidden = init_hidden_opt(&bundle.learner, 1, &device)?;
+            let mut j_hidden = bundle.learner.init_hidden(1, &device)?;
             let mut min_crouch_z = f64::INFINITY;
             let mut peak_z = f64::NEG_INFINITY;
             let mut max_foot_clear = f64::NEG_INFINITY;

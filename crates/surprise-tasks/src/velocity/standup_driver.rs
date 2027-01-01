@@ -15,9 +15,7 @@ use surprise_engine::ForestEngine;
 use surprise_lab::envs::{EnvBuildOptions, ManagerBasedRlEnv, Mode, VecEnv};
 use surprise_lab::managers::CustomTerms;
 use surprise_lab::runtime::SharedRuntime;
-use surprise_rl::collector::{
-    BpttRolloutCollector, VecEvalSummary, eval_act_step, init_hidden_opt,
-};
+use surprise_rl::collector::{BpttRolloutCollector, VecEvalSummary, eval_act_step};
 use surprise_rl::io::put_json;
 use surprise_rl::runner::{EvalReport, TrainingHooks};
 use surprise_rl::{Learner, Result as RlResult};
@@ -104,7 +102,7 @@ pub fn run_standup_eval(
     let started = Instant::now();
     let n = env.num_envs();
     set_max_eval_terrain_level(env);
-    let mut hidden = init_hidden_opt(learner, n, env.device())?;
+    let mut hidden = learner.init_hidden(n, env.device())?;
     let horizon = env.env_cfg().sim.resolved_eval_horizon();
     let collector = BpttRolloutCollector::new(horizon)?;
     let summary = collector.eval_episode(env, |obs| eval_act_step(learner, obs, &mut hidden))?;
@@ -226,7 +224,7 @@ impl TaskDriver for StandUpDriver {
         let mut report = eval_report_envelope(
             &backend_label,
             env.env_cfg(),
-            learner.spec().actor.label(),
+            learner.arch_label(),
             &meta,
             outcome.horizon,
             ctx.checkpoint,
@@ -303,7 +301,7 @@ impl TaskDriver for StandUpDriver {
         for clip_name in clip_names {
             let mut obs = env.reset(None)?;
             let _ = env.drain_metrics();
-            let mut hidden = init_hidden_opt(&learner, 1, &device)?;
+            let mut hidden = learner.init_hidden(1, &device)?;
             let mut actual_poses = Vec::with_capacity(horizon + 1);
             let mut recorded_vels = Vec::with_capacity(horizon + 1);
 

@@ -1,12 +1,10 @@
-use crate::driver::TrainContext;
-use crate::workflow::runtime::{build_shared_runtime_for, command_funcs, forest_backend_info};
+use crate::driver::{RunTrainContext, TrainContext};
+use crate::workflow::runtime::build_shared_runtime_for;
 use crate::workflow::{ResolvedTask, RobotConfig, Schedule, resolve_task};
 use crate::{Error, Result};
 use std::path::Path;
 use surprise_lab::envs::Mode;
 use surprise_lab::managers::CustomTerms;
-use surprise_rl::config::action_layout_for_env;
-use surprise_rl::runner::{OnPolicyRunner, RunConfig};
 
 /// Trains or resumes a policy for any registered task.
 pub fn train_task(
@@ -84,48 +82,25 @@ fn train_impl(
     resolved.env_cfg.scene.num_envs = dims.worlds;
 
     let shared = build_shared_runtime_for(schedule.robot, resolved.env_cfg)?;
-    let device = shared.device.clone();
-    let ctx = TrainContext {
-        data,
-        seed: schedule.seed,
-        dims,
-        robot: schedule.robot,
-        runner_cfg: &resolved.runner_cfg,
-        custom,
-    };
-    let mut session = resolved.driver.build_train_session(ctx, shared)?;
-
-    let backend_info = forest_backend_info(session.env.backend());
-    let policy_spec = resolved.runner_cfg.policy_spec_for_env(&session.env)?;
-    let action_layout = action_layout_for_env(&session.env)?;
     let start_mode = train_sched.start_mode()?;
     let until = train_sched
         .until_update
         .unwrap_or(resolved.runner_cfg.updates);
 
-    let run_cfg = RunConfig::new(
-        &resolved.task_id,
-        policy_spec,
-        action_layout,
-        dims,
-        until,
+    let run_ctx = RunTrainContext {
+        task_id: &resolved.task_id,
+        train: TrainContext {
+            data,
+            seed: schedule.seed,
+            dims,
+            robot: schedule.robot,
+            runner_cfg: &resolved.runner_cfg,
+            custom,
+        },
         output_root,
-    )
-    .with_chunk_rows(chunk_rows)
-    .with_eval_interval(resolved.runner_cfg.eval_interval)
-    .with_lr_schedule(resolved.runner_cfg.lr_schedule)
-    .with_seed(schedule.seed)
-    .with_start_mode(start_mode)
-    .with_experiment_name(resolved.runner_cfg.experiment_name.clone())
-    .with_backend(backend_info)
-    .with_commands(command_funcs(session.env.env_cfg()))
-    .with_nominal_z(session.env.nominal_z())
-    .with_num_actuators(session.env.model().num_actuators());
-
-    OnPolicyRunner::new(run_cfg)?.run_with_hooks(
-        &mut session.env,
-        &device,
-        session.hooks.as_mut(),
-    )?;
-    Ok(())
+        chunk_rows,
+        until,
+        start_mode,
+    };
+    resolved.driver.run_train(run_ctx, shared)
 }

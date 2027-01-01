@@ -1,90 +1,47 @@
-//! Algorithm- and task-agnostic differentiable BPTT rollout collector and vectorized
-//! episode evaluator built directly on [`VecEnv`] and [`DiffVecEnv`].
+//! Differentiable BPTT rollout collection and deterministic evaluation helpers over any
+//! [`VecEnv`] / [`DiffVecEnv`] and [`ActorPolicy`].
 
-use crate::{
-    ActorArch, Error, FeedForwardBatch, Learner, RecurrentBatch, Result, WindowBatch,
-    clip_cotangents_grouped,
-};
+use crate::policy::ActorPolicy;
+use crate::random::{Key, Keys};
+use crate::{Error, Learner, Result, RolloutWindow, clip_cotangents_grouped};
 use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData};
 use std::collections::BTreeMap;
 use std::time::Instant;
-use surprise_kernel::random::{Key, Keys};
 use surprise_lab::envs::{DiffVecEnv, ObsBatch, StepGrads, VecEnv};
 
 const GAMMA: f64 = 0.99;
+const NOISE: f64 = 0.25;
 
-fn noise(shape: [usize; 2], d: &Device, key: Key) -> Result<Tensor<2>> {
-    Ok(Keys::root(key, d).split(shape[0])?.normal(shape[1])? * 0.05)
+fn noise(shape: [usize; 2], device: &Device, key: Key) -> Result<Tensor<2>> {
+    let [n, m] = shape;
+    Ok(Keys::root(key, device)
+        .normal(n * m)
+        .map_err(|source| Error::Initialization {
+            input: n,
+            output: m,
+            source,
+        })?
+        .reshape(shape)
+        * NOISE)
 }
 
-fn sanitize(t: Tensor<1>) -> Tensor<1> {
-    let invalid = t.clone().is_finite().bool_not();
-    t.mask_fill(invalid, 0.0)
-}
-
-/// Initializes the optional recurrent hidden state (`Some` only for [`ActorArch::Recurrent`]).
-pub fn init_hidden_opt(
-    learner: &Learner,
-    batch: usize,
-    device: &Device,
-) -> Result<Option<Tensor<2>>> {
-    if matches!(learner.spec().actor, ActorArch::Recurrent { .. }) {
-        Ok(Some(learner.init_hidden(batch, device)?))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Zeros out recurrent hidden state rows for environments that terminated or truncated.
-#[must_use]
-pub fn mask_done_hidden(hidden: Option<Tensor<2>>, done: &Tensor<1, Bool>) -> Option<Tensor<2>> {
-    hidden.map(|h| {
-        let mask = done.clone().unsqueeze_dim::<2>(1).expand(h.dims());
-        h.mask_fill(mask, 0.0)
-    })
-}
-
-/// Evaluates one deterministic policy action step across any supported [`ActorArch`],
-/// reading tensors from the exact observation groups declared in `learner.spec()`.
-pub fn eval_act_step(
-    learner: &Learner,
+/// Evaluates one deterministic EMA policy action step for any [`ActorPolicy`], updating `hidden`
+/// in place.
+pub fn eval_act_step<P: ActorPolicy>(
+    learner: &Learner<P>,
     obs: &ObsBatch,
-    hidden: &mut Option<Tensor<2>>,
+    hidden: &mut P::Hidden,
 ) -> Result<Tensor<2>> {
-    match &learner.spec().actor {
-        ActorArch::FeedForward { obs_group, .. } => {
-            learner.eval_act_obs(required_obs(obs, obs_group)?)
-        }
-        ActorArch::Recurrent {
-            obs_group, visual, ..
-        } => {
-            let h = hidden
-                .as_ref()
-                .ok_or_else(|| Error::Invalid("missing recurrent hidden state".into()))?;
-            let vis = visual
-                .as_ref()
-                .map(|v| required_obs(obs, &v.obs_group))
-                .transpose()?;
-            let (action, next_h) =
-                learner.eval_act_recurrent(required_obs(obs, obs_group)?, vis, h)?;
-            *hidden = Some(next_h);
-            Ok(action)
-        }
-        ActorArch::DualStream {
-            history_group,
-            goal_group,
-            ..
-        } => learner.eval_act(
-            required_obs(obs, history_group)?,
-            required_obs(obs, goal_group)?,
-        ),
-    }
+    let (action, next_h) = learner.eval_act(obs, hidden)?;
+    *hidden = next_h;
+    Ok(action)
 }
 
-/// Looks up a required observation group tensor from an [`ObsBatch`].
+/// Fetches a required observation group tensor from an [`ObsBatch`], returning a descriptive error
+/// when absent.
 pub fn required_obs<'a>(obs: &'a ObsBatch, group: &str) -> Result<&'a Tensor<2>> {
     obs.get(group)
-        .ok_or_else(|| Error::Invalid(format!("missing `{group}` observation group")))
+        .ok_or_else(|| Error::Invalid(format!("missing observation group `{group}`")))
 }
 
 /// Summary returned by [`BpttRolloutCollector::eval_episode`] for any [`VecEnv`].
@@ -103,69 +60,33 @@ pub struct VecEvalSummary {
     pub metrics: BTreeMap<String, f64>,
 }
 
-/// Policy-architecture-specific rollout batch produced by [`BpttRolloutCollector::collect_bptt`].
-pub enum RolloutBatch {
-    FeedForward(Box<FeedForwardBatch>),
-    Recurrent(Box<RecurrentBatch>),
-    DualStream(Box<WindowBatch>),
-}
-
-impl RolloutBatch {
-    #[must_use]
-    pub fn reward(&self) -> &Tensor<2> {
-        match self {
-            Self::FeedForward(b) => &b.reward,
-            Self::Recurrent(b) => &b.reward,
-            Self::DualStream(b) => &b.reward,
-        }
-    }
-}
-
-/// Differentiable BPTT rollout output returned by [`BpttRolloutCollector::collect_bptt`].
-pub struct BpttRollout {
+/// Output of one differentiable BPTT rollout window from [`BpttRolloutCollector::collect_bptt`].
+pub struct BpttRollout<W> {
     pub loss: f32,
     pub forward_s: f64,
     pub backward_s: f64,
-    pub batch: RolloutBatch,
+    pub batch: RolloutWindow<W>,
     pub done_frac: f32,
     pub metrics: BTreeMap<String, f64>,
 }
 
-struct DualStreamStepObs {
-    history_frames: Tensor<2>,
-    dynamic_goal: Tensor<2>,
-    latent: Tensor<2>,
-    decoder_prods: Option<Vec<(Tensor<2>, Option<Tensor<2>>)>>,
-}
-
-struct RecurrentStepObs {
-    obs: Tensor<2>,
-    visual_latent: Option<Tensor<2>>,
-}
-
-enum StepActorObs {
-    Single(Box<Tensor<2>>),
-    Recurrent(Box<RecurrentStepObs>),
-    DualStream(Box<DualStreamStepObs>),
-}
-
-struct BpttStep<T> {
-    actor_obs: StepActorObs,
+struct BpttStep<E: DiffVecEnv, P: ActorPolicy> {
+    cache: P::StepCache,
     critic_post: Tensor<2>,
-    hidden: Option<Tensor<2>>,
+    hidden_prev: P::Hidden,
     discount: Tensor<1>,
     terminated: Tensor<1, Bool>,
     truncated: Tensor<1, Bool>,
     done: Tensor<1, Bool>,
-    tape: T,
+    tape: E::Tape,
 }
 
-/// Algorithm- and environment-agnostic rollout collector over [`VecEnv`] and [`DiffVecEnv`].
-///
-/// Executes forward windows through [`DiffVecEnv::step_diff`] and exact multi-step reverse-mode
-/// BPTT through [`DiffVecEnv::step_vjp`], [`Learner::value_vjp`],
-/// [`Learner::actor_vjp_from_latent_compact_cached`] / [`Learner::actor_vjp_obs`] /
-/// [`Learner::actor_vjp_recurrent_from_visual`], and [`DiffVecEnv::obs_vjp`].
+fn sanitize<const D: usize>(x: Tensor<D>) -> Tensor<D> {
+    let bad = x.clone().is_finite().bool_not();
+    x.mask_fill(bad, 0.0)
+}
+
+/// Generic rollout collector operating over any [`VecEnv`] / [`DiffVecEnv`] and [`ActorPolicy`].
 #[derive(Clone, Copy, Debug)]
 pub struct BpttRolloutCollector {
     horizon: usize,
@@ -174,35 +95,28 @@ pub struct BpttRolloutCollector {
 impl BpttRolloutCollector {
     pub fn new(horizon: usize) -> Result<Self> {
         if horizon == 0 {
-            return Err(Error::InvalidSchedule {
-                field: "horizon",
-                reason: "must be > 0".into(),
-            });
+            return Err(Error::Invalid("rollout horizon must be positive".into()));
         }
         Ok(Self { horizon })
     }
 
     #[must_use]
-    pub fn horizon(&self) -> usize {
+    pub const fn horizon(&self) -> usize {
         self.horizon
     }
 
-    /// Evaluates a policy closure over an arbitrary [`VecEnv`] (resetting all worlds first) and
-    /// returns per-world survival, episode returns, and drained `MetricsManager` diagnostics.
+    /// Resets `env` and evaluates a policy closure for up to `self.horizon` steps.
     pub fn eval_episode<E, F>(&self, env: &mut E, policy: F) -> Result<VecEvalSummary>
     where
         E: VecEnv,
         F: FnMut(&ObsBatch) -> Result<Tensor<2>>,
     {
-        let initial_obs = env.reset(None)?;
-        self.eval_from_obs(env, initial_obs, policy)
+        let obs = env.reset(None)?;
+        self.eval_from_obs(env, obs, policy)
     }
 
-    /// Evaluates a policy closure starting from an already-reset `initial_obs` batch.
-    ///
-    /// Keeps per-world survival and return accumulators GPU-resident to avoid per-step Metal→CPU
-    /// sync stalls, checking all-done early exit only every 64 steps and reading back once at the
-    /// end.
+    /// Evaluates a policy closure starting from an already-reset `initial_obs` for up to
+    /// `self.horizon` steps, keeping all episode accumulators on-device until the final readback.
     pub fn eval_from_obs<E, F>(
         &self,
         env: &mut E,
@@ -213,14 +127,6 @@ impl BpttRolloutCollector {
         E: VecEnv,
         F: FnMut(&ObsBatch) -> Result<Tensor<2>>,
     {
-        struct GpuEvalState {
-            live: Tensor<1, Bool>,
-            steps: Tensor<1>,
-            returns: Tensor<1>,
-            terminated: Tensor<1, Bool>,
-            truncated: Tensor<1, Bool>,
-        }
-
         let n = env.num_envs();
         if n == 0 {
             return Err(Error::Invalid(
@@ -229,6 +135,14 @@ impl BpttRolloutCollector {
         }
         let _ = u32::try_from(self.horizon)?;
         let _ = env.drain_metrics();
+
+        struct GpuEvalState {
+            live: Tensor<1, Bool>,
+            steps: Tensor<1>,
+            returns: Tensor<1>,
+            terminated: Tensor<1, Bool>,
+            truncated: Tensor<1, Bool>,
+        }
 
         let mut state: Option<GpuEvalState> = None;
         let mut steps_executed = 0usize;
@@ -246,7 +160,8 @@ impl BpttRolloutCollector {
                     "VecEnv step output length mismatch for {n} envs"
                 )));
             }
-            let cur = state.take().unwrap_or_else(|| {
+
+            let cur = state.unwrap_or_else(|| {
                 let device = out.reward.device();
                 GpuEvalState {
                     live: Tensor::<1, Bool>::from_data(
@@ -451,17 +366,17 @@ impl BpttRolloutCollector {
         })
     }
 
-    /// Runs one differentiable SHAC / NablaPO rollout window over any [`DiffVecEnv`], updating
-    /// `obs` and `hidden` in place for the next window and returning exact multi-step BPTT
-    /// action gradients packaged into a [`RolloutBatch`].
-    pub fn collect_bptt<E: DiffVecEnv>(
+    /// Runs one differentiable NablaPO rollout window over any [`DiffVecEnv`] and [`ActorPolicy`],
+    /// updating `obs` and `hidden` in place for the next window and returning exact multi-step BPTT
+    /// action gradients packaged into a [`RolloutWindow<P::WindowObs>`].
+    pub fn collect_bptt<E: DiffVecEnv, P: ActorPolicy>(
         &self,
         env: &mut E,
         obs: &mut ObsBatch,
-        learner: &Learner,
-        hidden: &mut Option<Tensor<2>>,
+        learner: &Learner<P>,
+        hidden: &mut P::Hidden,
         window_key: Key,
-    ) -> Result<BpttRollout> {
+    ) -> Result<BpttRollout<P::WindowObs>> {
         let horizon = self.horizon;
         let n = env.num_envs();
         if n == 0 {
@@ -471,28 +386,17 @@ impl BpttRolloutCollector {
         }
         let spec = learner.spec();
         let critic_group = spec.critic.obs_group.as_str();
-        let d = required_obs(obs, spec.actor.primary_obs_group())?.device();
+        let d = required_obs(obs, P::primary_obs_group(&spec.actor))?.device();
         let storage = if d.supports_dtype(FloatDType::BF16) {
             FloatDType::BF16
         } else {
             FloatDType::F32
-        };
-        let is_dual_stream = matches!(spec.actor, ActorArch::DualStream { .. });
-        let has_visual = spec.actor.visual().is_some();
-        let static_dim = if is_dual_stream {
-            learner.static_goal_dim()
-        } else {
-            0
         };
         let initial_hidden = hidden.clone();
 
         let mut discount = Tensor::ones([n], &d);
         let mut returns = discount.zeros_like();
         let mut steps = Vec::with_capacity(horizon);
-        let mut policy_obs_seq = Vec::with_capacity(if is_dual_stream { 0 } else { horizon });
-        let mut visual_obs_seq = Vec::with_capacity(if has_visual { horizon } else { 0 });
-        let mut history_seq = Vec::with_capacity(if is_dual_stream { horizon } else { 0 });
-        let mut goal_seq = Vec::with_capacity(if is_dual_stream { horizon } else { 0 });
         let mut actions = Vec::with_capacity(horizon);
         let mut critic_pre = Vec::with_capacity(horizon);
         let mut critic_post_seq = Vec::with_capacity(horizon);
@@ -507,64 +411,10 @@ impl BpttRolloutCollector {
             crate::signal::check_interrupted()?;
             let key = window_key.child(u32::try_from(t)?);
             let critic_obs = required_obs(obs, critic_group)?.clone();
-            let prev_hidden = hidden.clone();
+            let hidden_prev = hidden.clone();
 
-            let (action, next_hidden, actor_obs) = match &spec.actor {
-                ActorArch::DualStream {
-                    history_group,
-                    goal_group,
-                    ..
-                } => {
-                    let history = required_obs(obs, history_group)?;
-                    let goal = required_obs(obs, goal_group)?;
-                    let step_out =
-                        learner.act_with_latent_compact_with_cache(history, goal, t > 0)?;
-                    history_seq.push(step_out.history_frames.clone().cast(storage));
-                    goal_seq.push(step_out.goal_compact.cast(storage));
-                    (
-                        step_out.action.inner(),
-                        None,
-                        StepActorObs::DualStream(Box::new(DualStreamStepObs {
-                            history_frames: step_out.history_frames,
-                            dynamic_goal: step_out.dynamic_goal,
-                            latent: step_out.latent.inner(),
-                            decoder_prods: step_out.decoder_prods,
-                        })),
-                    )
-                }
-                ActorArch::Recurrent {
-                    obs_group, visual, ..
-                } => {
-                    let policy_obs = required_obs(obs, obs_group)?.clone();
-                    let vis_obs = visual
-                        .as_ref()
-                        .map(|v| required_obs(obs, &v.obs_group))
-                        .transpose()?;
-                    let h = hidden
-                        .as_ref()
-                        .ok_or_else(|| Error::Invalid("missing recurrent hidden state".into()))?;
-                    let step_out =
-                        learner.act_recurrent_with_visual_cache(&policy_obs, vis_obs, h)?;
-                    policy_obs_seq.push(policy_obs.clone().cast(storage));
-                    if let Some(vis) = vis_obs {
-                        visual_obs_seq.push(vis.clone().cast(storage));
-                    }
-                    (
-                        step_out.action.inner(),
-                        Some(step_out.next_hidden.inner()),
-                        StepActorObs::Recurrent(Box::new(RecurrentStepObs {
-                            obs: policy_obs,
-                            visual_latent: step_out.visual_latent,
-                        })),
-                    )
-                }
-                ActorArch::FeedForward { obs_group, .. } => {
-                    let policy_obs = required_obs(obs, obs_group)?.clone();
-                    let action = learner.act_obs(&policy_obs)?.inner();
-                    policy_obs_seq.push(policy_obs.clone().cast(storage));
-                    (action, None, StepActorObs::Single(Box::new(policy_obs)))
-                }
-            };
+            let step_out = learner.act_bptt_step(obs, hidden, t > 0)?;
+            let action = step_out.action;
             let actual = action.clone() + noise(action.dims(), &d, key)?;
 
             let (out, tape) = env.step_diff(&actual)?;
@@ -597,13 +447,13 @@ impl BpttRolloutCollector {
             next_values.push(value);
 
             let new_discount = (discount.clone() * GAMMA).mask_fill(done.clone(), 1.0);
-            *hidden = mask_done_hidden(next_hidden, &done);
+            *hidden = learner.mask_done_hidden(step_out.next_hidden, &done);
             *obs = out.obs;
 
-            steps.push(BpttStep {
-                actor_obs,
+            steps.push(BpttStep::<E, P> {
+                cache: step_out.cache,
                 critic_post: post_critic,
-                hidden: prev_hidden,
+                hidden_prev,
                 discount,
                 terminated,
                 truncated,
@@ -640,11 +490,9 @@ impl BpttRolloutCollector {
         let inv_n = -1.0 / (n as f64);
         let mut raw = Vec::with_capacity(horizon);
         let mut carry: Option<E::StateCotangent> = None;
-        let mut d_hidden: Option<Tensor<2>> = None;
-        let d_static_zeros = is_dual_stream.then(|| Tensor::<2>::zeros([n, static_dim], &d));
-        let hist_gap_zeros = is_dual_stream.then(|| learner.history_gap_zeros(n, &d));
+        let mut d_hidden: Option<P::Hidden> = None;
 
-        for (t, step) in steps.into_iter().enumerate().rev() {
+        for (t, step) in steps.iter().enumerate().rev() {
             crate::signal::check_interrupted()?;
             let last = carry.is_none();
             let mut d_obs = BTreeMap::new();
@@ -660,146 +508,45 @@ impl BpttRolloutCollector {
                 let d_critic = learner.value_vjp(&step.critic_post, &w_val)?;
                 d_obs.insert(critic_group.to_owned(), d_critic);
             }
-            let d_reward = step.discount * inv_n;
+            let d_reward = step.discount.clone() * inv_n;
             let (ga, state_grad) =
                 env.step_vjp(&step.tape, &StepGrads { d_obs, d_reward }, carry.as_ref())?;
             raw.push(ga.clone());
 
             if t > 0 {
                 let clipped_ga = clip_cotangents_grouped(&ga, learner.action_layout())?;
-                match (&spec.actor, &step.actor_obs) {
-                    (
-                        ActorArch::DualStream {
-                            history_group,
-                            goal_group,
-                            ..
-                        },
-                        StepActorObs::DualStream(dual),
-                    ) => {
-                        let gap_zeros = hist_gap_zeros.as_ref().ok_or_else(|| {
-                            Error::Invalid(
-                                "missing history gap zero buffer in BPTT backward".into(),
-                            )
-                        })?;
-                        let (d_hist, d_dyn_goal) = learner.actor_vjp_from_latent_compact_cached(
-                            &dual.history_frames,
-                            &dual.latent,
-                            &dual.dynamic_goal,
-                            dual.decoder_prods.as_deref(),
-                            &clipped_ga,
-                            gap_zeros,
-                        )?;
-                        let d_static = d_static_zeros.as_ref().ok_or_else(|| {
-                            Error::Invalid(
-                                "missing static goal zero cotangent in BPTT backward".into(),
-                            )
-                        })?;
-                        let d_goal = Tensor::cat(vec![d_static.clone(), d_dyn_goal], 1);
-                        let feedback = BTreeMap::from([
-                            (history_group.clone(), d_hist),
-                            (goal_group.clone(), d_goal),
-                        ]);
-                        carry = Some(env.obs_vjp(&step.tape, &feedback, state_grad)?);
-                    }
-                    (ActorArch::Recurrent { obs_group, .. }, StepActorObs::Recurrent(rec)) => {
-                        let h_in = step.hidden.as_ref().ok_or_else(|| {
-                            Error::Invalid("missing recurrent hidden state in backward".into())
-                        })?;
-                        let d_next_h = match d_hidden.as_ref() {
-                            Some(dh) => {
-                                let rows =
-                                    step.done.clone().unsqueeze_dim::<2>(1).expand(dh.dims());
-                                dh.clone().mask_fill(rows, 0.0)
-                            }
-                            None => h_in.zeros_like(),
-                        };
-                        let (d_policy_obs, prev_d_hidden) = learner
-                            .actor_vjp_recurrent_from_visual(
-                                &rec.obs,
-                                rec.visual_latent.as_ref(),
-                                h_in,
-                                &clipped_ga,
-                                &d_next_h,
-                            )?;
-                        let feedback = BTreeMap::from([(obs_group.clone(), d_policy_obs)]);
-                        carry = Some(env.obs_vjp(&step.tape, &feedback, state_grad)?);
-                        d_hidden = Some(prev_d_hidden);
-                    }
-                    (
-                        ActorArch::FeedForward { obs_group, .. },
-                        StepActorObs::Single(policy_obs),
-                    ) => {
-                        let d_policy_obs = learner.actor_vjp_obs(policy_obs, &clipped_ga)?;
-                        let feedback = BTreeMap::from([(obs_group.clone(), d_policy_obs)]);
-                        carry = Some(env.obs_vjp(&step.tape, &feedback, state_grad)?);
-                    }
-                    _ => {
-                        return Err(Error::Invalid(
-                            "mismatched actor observation variant in BPTT backward".into(),
-                        ));
-                    }
-                }
+                let vjp = learner.actor_bptt_vjp(
+                    &step.cache,
+                    &step.hidden_prev,
+                    &clipped_ga,
+                    d_hidden.as_ref(),
+                    &step.done,
+                )?;
+                d_hidden = vjp.d_hidden_prev;
+                carry = Some(env.obs_vjp(&step.tape, &vjp.d_obs, state_grad)?);
             }
         }
         raw.reverse();
 
-        let action_t = Tensor::stack(actions, 0);
-        let raw_loss_action_grad = Tensor::stack(raw, 0);
-        let critic_pre_t = Tensor::stack(critic_pre, 0);
-        let critic_post_t = Tensor::stack(critic_post_seq, 0);
-        let reward_t = Tensor::stack(rewards, 0);
-        let terminal_t = Tensor::stack(terminals, 0);
-        let done_t: Tensor<2, Bool> = Tensor::stack(dones, 0);
-        let done_frac_t = done_t.clone().float().mean();
-        let next_value_t = Tensor::stack(next_values, 0);
+        let caches: Vec<P::StepCache> = steps.into_iter().map(|s| s.cache).collect();
+        let actor_obs = learner
+            .policy()
+            .pack_window(&caches, initial_hidden, storage)?;
 
-        let batch = match &spec.actor {
-            ActorArch::DualStream { .. } => RolloutBatch::DualStream(Box::new(WindowBatch {
-                history: Tensor::stack(history_seq, 0),
-                goal: Tensor::stack(goal_seq, 0),
-                action: action_t,
-                raw_loss_action_grad,
-                critic_pre: critic_pre_t,
-                critic_post: critic_post_t,
-                reward: reward_t,
-                terminal: terminal_t,
-                done: done_t,
-                next_value: next_value_t,
-            })),
-            ActorArch::Recurrent { .. } => {
-                let initial_hidden = initial_hidden.ok_or_else(|| {
-                    Error::Invalid("missing initial recurrent hidden state".into())
-                })?;
-                RolloutBatch::Recurrent(Box::new(RecurrentBatch {
-                    obs: Tensor::stack(policy_obs_seq, 0),
-                    visual: has_visual.then(|| Tensor::stack(visual_obs_seq, 0)),
-                    initial_hidden,
-                    action: action_t,
-                    raw_loss_action_grad,
-                    critic_pre: critic_pre_t,
-                    critic_post: critic_post_t,
-                    reward: reward_t,
-                    terminal: terminal_t,
-                    done: done_t,
-                    next_value: next_value_t,
-                }))
-            }
-            ActorArch::FeedForward { .. } => {
-                RolloutBatch::FeedForward(Box::new(FeedForwardBatch {
-                    obs: Tensor::stack(policy_obs_seq, 0),
-                    action: action_t,
-                    raw_loss_action_grad,
-                    critic_pre: critic_pre_t,
-                    critic_post: critic_post_t,
-                    reward: reward_t,
-                    terminal: terminal_t,
-                    done: done_t,
-                    next_value: next_value_t,
-                }))
-            }
+        let done_t: Tensor<2, Bool> = Tensor::stack(dones, 0);
+        let done_frac = done_t.clone().float().mean().into_scalar::<f32>();
+        let batch = RolloutWindow {
+            actor_obs,
+            action: Tensor::stack(actions, 0),
+            raw_loss_action_grad: Tensor::stack(raw, 0),
+            critic_pre: Tensor::stack(critic_pre, 0),
+            critic_post: Tensor::stack(critic_post_seq, 0),
+            reward: Tensor::stack(rewards, 0),
+            terminal: Tensor::stack(terminals, 0),
+            done: done_t,
+            next_value: Tensor::stack(next_values, 0),
         };
         let metrics = env.drain_metrics();
-        let done_frac = done_frac_t.into_scalar::<f32>();
         Ok(BpttRollout {
             loss,
             forward_s,

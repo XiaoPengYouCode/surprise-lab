@@ -539,7 +539,7 @@ pub(crate) fn action_targets_grouped(
     Ok((actions.clone() + step, live))
 }
 
-pub(crate) fn indices(indices: &[u32], device: &Device) -> Tensor<1, Int> {
+pub fn indices(indices: &[u32], device: &Device) -> Tensor<1, Int> {
     Tensor::from_data(
         TensorData::new(
             indices.iter().copied().map(i64::from).collect(),

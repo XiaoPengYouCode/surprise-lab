@@ -4,6 +4,7 @@
 //! evaluation, and recording without runtime task-type guessing.
 
 use crate::workflow::RobotConfig;
+use crate::workflow::runtime::{command_funcs, forest_backend_info};
 use crate::{Error, Result};
 use std::path::Path;
 use std::sync::Arc;
@@ -11,8 +12,9 @@ use surprise_engine::ForestEngine;
 use surprise_lab::envs::{ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode};
 use surprise_lab::managers::CustomTerms;
 use surprise_lab::runtime::SharedRuntime;
-use surprise_rl::config::{Dimensions, RunnerCfg, TrainSchedule};
-use surprise_rl::runner::TrainingHooks;
+use surprise_rl::config::{Dimensions, RunnerCfg, TrainSchedule, action_layout_for_env};
+use surprise_rl::policy::BuiltinPolicy;
+use surprise_rl::runner::{OnPolicyRunner, RunConfig, StartMode, TrainingHooks};
 
 pub struct TrainSession {
     pub env: ManagerBasedRlEnv<Arc<ForestEngine>>,
@@ -26,6 +28,15 @@ pub struct TrainContext<'a> {
     pub robot: RobotConfig<'a>,
     pub runner_cfg: &'a RunnerCfg,
     pub custom: CustomTerms,
+}
+
+pub struct RunTrainContext<'a> {
+    pub task_id: &'a str,
+    pub train: TrainContext<'a>,
+    pub output_root: &'a Path,
+    pub chunk_rows: usize,
+    pub until: usize,
+    pub start_mode: StartMode,
 }
 
 pub struct EvalContext<'a> {
@@ -96,11 +107,58 @@ pub trait TaskDriver: Send + Sync {
         Ok(schedule.dimensions(defaults)?)
     }
 
+    /// Builds a training environment and built-in-policy hooks for the default [`Self::run_train`].
+    /// Drivers overriding [`Self::run_train`] with a custom [`surprise_rl::policy::ActorPolicy`]
+    /// do not need to implement this method.
     fn build_train_session(
         &self,
-        ctx: TrainContext<'_>,
-        shared: SharedRuntime,
-    ) -> Result<TrainSession>;
+        _ctx: TrainContext<'_>,
+        _shared: SharedRuntime,
+    ) -> Result<TrainSession> {
+        Err(Error::Invalid(format!(
+            "driver `{}` uses a custom ActorPolicy via TaskDriver::run_train",
+            self.name()
+        )))
+    }
+
+    /// Executes a full training run. Defaults to [`BuiltinPolicy`] built from `ctx.train.runner_cfg`;
+    /// task drivers owning a custom [`surprise_rl::policy::ActorPolicy`] (such as `TrackingDriver`)
+    /// override this to plug their policy directly into [`OnPolicyRunner`].
+    fn run_train(&self, ctx: RunTrainContext<'_>, shared: SharedRuntime) -> Result<()> {
+        let device = shared.device.clone();
+        let runner_cfg = ctx.train.runner_cfg;
+        let seed = ctx.train.seed;
+        let dims = ctx.train.dims;
+        let mut session = self.build_train_session(ctx.train, shared)?;
+        let backend_info = forest_backend_info(session.env.backend());
+        let policy_spec = runner_cfg.policy_spec_for_env(&session.env)?;
+        let action_layout = action_layout_for_env(&session.env)?;
+        let run_cfg = RunConfig::new(
+            ctx.task_id,
+            policy_spec,
+            action_layout,
+            dims,
+            ctx.until,
+            ctx.output_root,
+        )
+        .with_chunk_rows(ctx.chunk_rows)
+        .with_eval_interval(runner_cfg.eval_interval)
+        .with_lr_schedule(runner_cfg.lr_schedule)
+        .with_seed(seed)
+        .with_start_mode(ctx.start_mode)
+        .with_experiment_name(runner_cfg.experiment_name.clone())
+        .with_backend(backend_info)
+        .with_commands(command_funcs(session.env.env_cfg()))
+        .with_nominal_z(session.env.nominal_z())
+        .with_num_actuators(session.env.model().num_actuators());
+
+        OnPolicyRunner::<BuiltinPolicy>::new(run_cfg)?.run_with_hooks(
+            &mut session.env,
+            &device,
+            session.hooks.as_mut(),
+        )?;
+        Ok(())
+    }
 
     /// Evaluates a saved policy checkpoint and writes the task's JSON report to `ctx.output`.
     fn evaluate(&self, ctx: EvalContext<'_>, shared: SharedRuntime) -> Result<()>;

@@ -13,6 +13,7 @@ use crate::tracking::mdp::rewards::{
     FootLandingImpactParams, SoftLandingAbsorptionParams, StdParams, TermBarrierParams,
 };
 use crate::tracking::motion::MotionLibrary;
+use crate::tracking::policy::{OBS_GOAL, OBS_HISTORY};
 use burn::tensor::Device;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Once};
@@ -27,7 +28,7 @@ use surprise_lab::managers::{
     ActionManagerCfg, BaseController, CurriculumManagerCfg, MetricsManagerCfg,
 };
 use surprise_lab::scene::InteractiveSceneCfg;
-use surprise_rl::{OBS_CRITIC, OBS_GOAL, OBS_HISTORY};
+use surprise_rl::OBS_CRITIC;
 
 fn humanoid_default_sampling() -> MotionSamplingCfg {
     MotionSamplingCfg::weighted_groups([

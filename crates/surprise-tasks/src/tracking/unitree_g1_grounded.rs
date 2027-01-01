@@ -16,7 +16,7 @@ use surprise_lab::managers::{
     ActionManagerCfg, BucketSamplerCfg, CurriculumManagerCfg, MetricsManagerCfg,
 };
 use surprise_lab::scene::InteractiveSceneCfg;
-use surprise_rl::config::RunnerCfg;
+use surprise_rl::config::{ArchCfg, RunnerCfg};
 use surprise_rl::{LeafOptim, LrScheduleCfg};
 
 pub const TASK_ID: &str = "Surprise-Mimic-Unitree-G1-Grounded-v0";
@@ -82,6 +82,7 @@ pub fn runner_cfg() -> RunnerCfg {
         default_data: Some("datasets/retargeted/unitree_g1".into()),
         lr_schedule: LrScheduleCfg::from_scratch()
             .with_leaf_optim(LeafOptim::AdamW { weight_decay: 1e-3 }),
+        arch: ArchCfg::custom("dual_stream"),
         ..RunnerCfg::humanoid_default()
     }
 }
